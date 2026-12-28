@@ -22,6 +22,7 @@
 - 支持按域名把上游连接交给 HTTP、HTTPS 或 SOCKS5 代理。
 - 支持按设备启用的 TLS 兼容插件，处理近期证书链和 CA 信任变化引发的 HTTPS 故障。
 - 通过 LuCI 管理设备、策略、flows、上游代理、插件与证书。
+- 通过独立的只读 MCP 端点，让内网 AI 查询已捕获 flow 并分析对应请求；不提供写操作。
 
 实现从零开始，传输层不沿用现有 `../proxySupport` 的正向代理模型。扩展能力采用第 10 节的 Go 编译期插件模型，不引入 JavaScript 或脚本引擎。
 
@@ -31,7 +32,8 @@
 - IPv6 捕获与 IPv6 QUIC 拒绝。
 - HTTP/2 明文（h2c）与 HTTP/2 Extended CONNECT（WebSocket over h2）。
 - 非 `proxy.capture_ports` 端口。
-- HTTP 请求/响应改写插件、MCP。
+- HTTP 请求/响应改写插件。
+- MCP 写操作、脚本执行、配置/证书管理、resources、prompts 与 stdio 传输；MCP 不按设备或域名分权，也不提供 TLS 终止。
 - 证书 pinning 绕过、ECH 解密。
 - CA 在线轮换与匿名公开证书下载端点。
 
@@ -60,6 +62,7 @@
 | TLS 修复插件 | 在源站 TLS 校验阶段介入的编译期插件 |
 | 插件数据 | 带版本号、随包分发、由插件读取的只读数据文件 |
 | flow | 一条被记录的 HTTP 请求/响应；HTTP/2 下对应一个 stream |
+| MCP | Model Context Protocol；本项目的只读分析端点，只提供一个 `flows` 工具 |
 | 租约 | fake IP 与设备、host 的绑定在策略失效后的残留有效期，长度与 `dns.fake_ttl` 相同 |
 
 ## 3. 默认参数
@@ -83,6 +86,9 @@
 | `plugins.emudhra_guard.default_enabled` | `true` | 选中设备默认执行 eMudhra 平台封禁匹配 |
 | `flows.body_sample_max` | `64 KiB` | flow 请求/响应体采样上限；允许范围不超过 128 KiB |
 | `flows.retention` | `24h` | flows 保留期 |
+| `mcp.enabled` | `false` | 只读 MCP 端点开关 |
+| `mcp.listen` | `127.0.0.1:8787` | 只读 MCP 的 Streamable HTTP 监听；仅 IPv4 `host:port` |
+| `mcp.token` | 空 | MCP Bearer 令牌；启用时必填、只写不读，长度与字符集由 `internal/config` 的常量约束 |
 | `limits.websocket_idle_timeout` | `10m` | WebSocket 升级后双向空闲超时 |
 | `limits.max_devices` | `256` | 可分配独立端口槽位的设备上限 |
 | `limits.max_connections_per_device` | `1024` | 单设备并发连接上限 |
@@ -125,6 +131,7 @@ nft（仅选中 MAC；IPv4 TCP HTTP/HTTPS、DNS、UDP 443）
 - 策略与配置存储：持久分区；flows 默认放易失分区。
 - CA 服务：根证书、叶子证书缓存、经认证的根证书下载。
 - 后台进程：manager（配置/数据面/RPC）与 guard（看护与清理）。
+- MCP 只读端点：独立 HTTP 监听，复用 manager 的 flow 查询与校验，按访问快照鉴权；默认关闭。
 - LuCI：设备、flows、上游、插件、设置、诊断。
 
 ## 5. nft 数据面
@@ -413,9 +420,9 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 
 - manager：加载策略、监听每设备端口、DNS、代理、RPC、FLOW 写入、上游连接、插件执行。
 - guard：心跳检测 manager；异常时撤销自有 nft 表、恢复 `route_localnet`；manager 不在时不能维持抓包。
-- 启动：加载持久配置 → 打开监听 → 应用 nft → 宣告就绪。
-- 停止：撤 nft → 关闭监听 → 恢复系统状态；崩溃清理由 guard 完成。
-- 配置/策略更新采用事务；失败保留旧策略并报告。
+- 启动：加载持久配置 → 打开监听 → 应用 nft → 管理 RPC 就绪 → 按配置尝试启动 MCP。MCP 绑定失败只记录错误与运行状态，不阻止抓包核心启动。
+- 停止：撤 nft → 关闭监听与 MCP → 恢复系统状态；崩溃清理由 guard 完成。
+- 配置/策略更新采用事务；失败保留旧策略并报告。成功应用后更新运行中 MCP 的访问快照，令牌轮换与关闭访问立即生效；MCP 监听的启停或地址切换仍需重启。
 
 ### 11.2 存储
 
@@ -423,6 +430,7 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 - 易失分区（`/var`，可配置）：flows、运行时统计、采样正文。
 - CA 私钥文件权限 0600，所在目录 0700；私钥永不通过 RPC/UI 返回。
 - 上游代理密码只写不读，RPC 只返回是否已设置，导出与日志默认剔除；eMudhra leaf SPKI pin 是公开校验值，属于配置并随 `get_config` 返回。
+- MCP 令牌只写入持久配置，管理面只返回 `token_set`；不以明文进入日志或状态。
 - `limits.flow_queue_size` 只影响启动时创建的异步 flow 队列，运行时保存该字段后需要重启 manager 才生效；flows 的保留期支持运行时更新。
 - flows 默认可丢弃；保留期与正文采样上限可配置。
 
@@ -433,14 +441,22 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 - **Flows**：设备、协议（HTTP/1.1、h2、websocket）、host 来源（fake/SNI/Host/IP-SAN）、上游（直连或代理名）、方法、路径、状态、耗时、上下行字节、请求/响应头、采样正文；按设备/域名/时间/上游过滤。
 - **上游**：代理列表、域名路由、优先级、设备作用域、`fallback_direct`、测试连接；凭据掩码。
 - **插件**：当前二进制按 build tag 编译进来的插件列表、构建 tag、数据版本与默认值（含 eMudhra 默认安全基线）；未编译插件显示为不可用；设备可覆盖；每插件命中/失败计数。
-- **设置**：LAN 接口、排除网段、端口基址、捕获端口协议声明、fake 池/参数、资源限制、flows 保留、CA 根证书下载与证书信息（经认证的 LuCI/rpcd）。
+- **设置**：LAN 接口、排除网段、端口基址、捕获端口协议声明、fake 池/参数、资源限制、flows 保留、MCP 启用/监听/令牌生成与运行状态/重启提示、CA 根证书下载与证书信息（经认证的 LuCI/rpcd）。
 - **诊断**：输入设备、目的地址/端口、SNI/Host、ALPN、ECH 标记，输出路径判定（fake/SNI/IP-SAN/原始直通）、命中的策略、启用的插件、选定的上游。
 
 ### 11.4 RPC 与 ACL
 
-- 管理面仅走本机 Unix socket + rpcd，配置读写分权。
+- 管理 RPC 仅走本机 Unix socket + rpcd，配置读写分权；MCP 是独立的只读 HTTP 端点，不提供配置写方法。
 - CA 根证书仅通过认证后的 LuCI/rpcd 下载；本版不提供匿名 LAN 端点；私钥永不通过 RPC/UI 返回。
 - 配置应用记录操作日志；flows 清理、上游测试等辅助操作当前不写审计日志；不记录上游认证信息与采样正文以外的敏感内容。
+
+### 11.5 MCP 只读端点
+
+- 传输：无状态 Streamable HTTP，仅 `POST /mcp` 与 JSON 响应，不提供 GET SSE；请求要求 JSON 媒体类型，非 POST 返回 405，未知路径返回 404。客户端 POST 必须带 `Accept: application/json, text/event-stream`，否则 SDK 返回 400。HTTP 超时与请求体上限在 `internal/mcp` 中以常量约束。
+- 认证：独立 `mcp.token` 通过 `Authorization: Bearer` 传入，常量时间比较；缺失、错误、关闭或监听配置不一致统一 401。令牌只写不读，长度与字符集由 `internal/config` 校验；令牌轮换和关闭立即生效，启用状态或监听地址变化后旧监听在重启前持续拒绝请求（即使配置改回原值），运行状态通过 `status.mcp` 暴露。
+- 工具面：仅一个只读、幂等工具 `flows`。`action=list` 复用 `Manager.ListFlows` 的过滤、归一化与上限，返回轻量摘要；`action=get` 复用 `Manager.GetFlow`，返回头部、路由与正文样本。MCP 层只负责 action、正文预算、时间格式与输出投影，不重复 flow 存储与业务校验。显式 `limit`、`body_bytes` 必须为正数。
+- 正文：先按完整存储样本判定是否为压缩、有效 UTF-8 且控制字符符合阈值的文本，再按预算截断；压缩或二进制正文只报告类型、样本长度与截断标记，不返回 base64。`get` 支持 `body_bytes`，默认预算较小、可显式调大，最大不超过存储样本；存储样本本身受 `flows.body_sample_max` 限制。
+- 访问控制：单个令牌可读取全部保留 flow；不按设备、域名或调用者分权。端点默认仅监听回环，不自动修改防火墙；直连内网时必须显式改监听地址并自行限制来源。HTTP 明文传输，不提供 TLS。
 
 ## 12. 安全、隐私与性能
 
@@ -450,6 +466,7 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 - IP-SAN 会先解密无 SNI 的连接才能得知 Host；仅对显式启用的设备生效，非策略请求也不记录但已被本地终结。
 - 原始直通不解密、不缓存 body、不执行插件。
 - ECH 不尝试降级或 MITM。
+- MCP 只读端点返回已捕获 flow 的头部与正文样本；持有令牌即等于读取保留期内全部策略命中请求，不按设备或域名隔离。默认关闭且仅监听回环，启用前应确认内网信任边界。
 
 ### 12.2 安全约束
 
@@ -458,6 +475,8 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 - AIA 下载受 SSRF、大小、超时和证书链校验约束；eMudhra 兼容需 pin 或显式 unsafe。
 - eMudhra 平台封禁匹配是选中设备的默认安全基线；只有显式关闭并确认风险后才退回 Go 信任库校验。
 - 上游代理默认不回退直连，凭据不回显；HTTPS 代理证书默认校验。
+- MCP 令牌只写不回显、常量时间比较；缺失、错误、关闭或监听配置不一致统一 401。令牌轮换和关闭立即生效，旧监听释放或地址切换需要重启。
+- MCP 端点不提供 TLS，Bearer 与捕获内容在 LAN 上以明文传输；直连内网时只允许可信来源访问并设置防火墙限制，禁止暴露到公网。
 - 不包含遥测、远程更新代码或时间炸弹。
 - 仅操作自有 nft 表；不 flush 其他防火墙规则，不删除其他 conntrack。
 
@@ -722,6 +741,77 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 - Then guard 撤销自有 nft 表并恢复 `route_localnet`
 - And 新连接按普通路由处理
 
+### 场景：MCP 默认关闭与最小工具面
+
+- Given 默认配置
+- When manager 启动
+- Then 不创建 MCP 监听，`status.mcp.running=false` 且不需要重启
+- Given 启用 MCP 并设置有效令牌
+- When MCP 客户端初始化并列出工具
+- Then 只列出只读、幂等的 `flows` 工具，不提供 resources、prompts 或写工具
+
+### 场景：AI 从问题定位请求
+
+- Given 已捕获设备甲的 flow，用户询问该设备最近访问 `example.com` 的请求内容，AI 已知或已从列表获得设备 MAC
+- When AI 调用 `flows list`，以设备 MAC 和 Host 过滤
+- Then 返回不含头部与正文的摘要；过滤、归一化与分页上限沿用管理面，`limit` 省略时使用比管理面更小的默认页
+- When 显式传入非正 `limit` 或 `body_bytes`
+- Then 工具返回参数错误
+- When AI 取摘要中的 ID 调用 `flows get`
+- Then 返回头部、路由与正文样本，AI 可在两次工具调用内定位并分析该请求
+- And 不修改配置、flow 或捕获状态
+
+### 场景：MCP 鉴权与 HTTP 方法边界
+
+- Given MCP 已启用
+- When 请求未带令牌、令牌错误或访问已关闭
+- Then 返回 401 与 `WWW-Authenticate: Bearer`，不返回 flow 数据
+- When 使用 GET、PUT 或 DELETE 请求 `/mcp`
+- Then 返回 405 并带 `Allow: POST`
+- When 已鉴权但 POST 的媒体类型不是 JSON
+- Then 返回 415
+- When 已鉴权且媒体类型为 JSON，但 POST 缺少 `Accept` 双值
+- Then 返回 400
+
+### 场景：MCP 令牌校验与只写
+
+- Given 配置启用 MCP
+- When 未提供令牌、令牌短于最低长度或包含 RFC 6750 之外的字符
+- Then 配置校验拒绝
+- When 通过 `get_config` 或 `apply_config` 返回配置
+- Then 不包含 `token`，只返回 `token_set`
+- And 声明 `token_set=true` 且 `token` 为空时沿用旧令牌；旧配置不存在令牌时拒绝
+- When 设置页提交清除已保存令牌
+- Then 保存后 `token` 为空且 `token_set=false`；启用状态下继续提交会被拒绝
+
+### 场景：MCP 令牌轮换与关闭立即生效
+
+- Given manager 运行中，MCP 使用令牌 A
+- When 应用包含令牌 B 的配置
+- Then 旧令牌立即返回 401，新令牌可完成初始化并调用工具，且本次变化不要求重启
+- When 应用关闭 MCP 的配置
+- Then 所有 MCP 请求立即被拒绝，`status.mcp.restart_required` 为真直到重启释放监听
+- When 在重启前把启用状态或监听地址改回原值或重新启用
+- Then 旧监听仍拒绝所有请求，`restart_required` 保持为真
+
+### 场景：MCP 监听变更与绑定失败
+
+- Given MCP 已在地址 A 运行
+- When 应用监听地址 B
+- Then 地址 A 上的旧监听在重启前拒绝请求，`status.mcp` 报告实际地址 A、最近错误与需要重启
+- When 重启 manager
+- Then 地址 B 开始监听，状态不再要求重启
+- Given MCP 端口已被占用
+- When manager 启动
+- Then 抓包核心与管理 RPC 仍启动，MCP 启动失败进入日志和 `status.mcp.last_error`
+
+### 场景：MCP 正文分类与预算
+
+- Given 一个文本 flow、一个压缩 flow 和一个二进制 flow
+- When AI 调用 `flows get`，文本调用可指定 `body_bytes`
+- Then 文本按预算截断并标记 `text_truncated`；存储样本小于 flow 字节数时标记 `sample_truncated`
+- And 压缩或二进制正文只返回类型、样本长度与截断标记，不返回 base64 或内容
+
 ## 14. 阶段与未决事项
 
 ### 14.1 当前版本范围
@@ -733,11 +823,12 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 - HTTP、HTTPS、SOCKS5 上游代理与域名路由；代理失败默认不回退。
 - Go 编译期插件体系：Go build tag 选择插件集合；TLS 修复插件包含 eMudhra 过渡（官方构建默认安全基线）与 AIA 补链；按设备启用/关闭、握手一次生效。
 - 单个持久 CA 根与叶子证书缓存；不提供 CA 在线轮换。
+- 只读 MCP 端点：单个 `flows` 工具提供 list/get，Bearer 令牌、默认回环监听、正文文本预算；不提供写操作、resources、prompts、stdio 或按设备分权。
 - LuCI 管理页、CA、flows、guard、nft、验收测试。
 
 ### 14.2 后续阶段
 
-- HTTP 请求/响应改写插件（Go 编译期插件，h1/h2）、MCP。
+- HTTP 请求/响应改写插件（Go 编译期插件，h1/h2）。
 - IPv6 捕获与 IPv6 QUIC 拒绝。
 - 非捕获端口、h2c、h2 Extended CONNECT。
 - 额外信任锚管理、凭证/代理健康检查增强。
@@ -767,6 +858,10 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 - 心跳周期写入失败时 manager 通过致命通道上报，命令行入口随即停止并清理；guard 仍只按心跳新鲜度清理，不以 `ManagerPID` 存活作为前置条件，避免心跳停摆后无法清理。
 - 配置应用在 fake 映射事务持有 Catalog 锁期间执行 nft 应用；最坏情况下约在 nft 操作超时时间内阻塞该设备的 DNS 映射查询与租约更新，当前未解耦。
 - 仓库测试入口为 `scripts/test.sh`，默认带官方 build tags；`GO_TAGS="" sh scripts/test.sh` 覆盖无插件构建。
+- MCP 使用官方 Go SDK，版本固定在仍支持 Go 1.23 的 v1.3.1；采用无状态 Streamable HTTP 与 JSON 响应，不自行实现协议。
+- MCP 监听在 manager 启动时按配置创建；启用状态与监听地址变化需要重启。令牌轮换和关闭通过访问快照立即生效，`status.mcp` 报告实际监听、最近错误与 `restart_required`。MCP 绑定失败只影响 MCP。
+- MCP 仅提供只读 `flows` 工具的 list/get；查询复用 `Manager.ListFlows`/`Manager.GetFlow`。正文只返回可读文本，压缩与二进制仅报告元数据，不输出 base64；默认预算与列表默认值由 `internal/mcp` 常量约束。
+- MCP 令牌只写不读，请求鉴权失败统一 401；单个令牌可读全部保留 flow，不按设备或域名分权，端点不提供 TLS。
 - Flows 页列表通过不含 headers 与正文样本的轻量 `list_flows` 读取，进入详情时再用 `get_flow` 按 ID 获取完整记录；列表对长文本摘要截断且分页上限与默认值一致，配置校验限制头部、正文采样上限与上游名称长度，使最大允许配置下的完整详情仍低于 ubus 单条消息上限。
 - flow 详情按 ID 扫描全表并解码完整记录，列表摘要同样解码完整记录后再裁剪字段；大记录集下的列表与详情延迟随保留集线性增长，当前未建立独立索引或摘要分桶。
 - flow 错误摘要写入时按 `flow.MaxErrorBytes` 截断；`get_flow` 的其余文本字段受请求读取上限、SNI 上限与配置上限约束。
@@ -777,6 +872,8 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 
 ## 15. 参考资料
 
+- [MCP Go SDK](https://github.com/modelcontextprotocol/go-sdk)
+- [Model Context Protocol](https://modelcontextprotocol.io/)
 - [Chrome 安全公告：eMudhra 中间 CA 事件](https://blog.google/security/protecting-chrome-and-android-users-from-compromised-emudhra-intermediate-ca-certificates/)
 - [Apple iOS 27.4 Beta 发布说明](https://developer.apple.com/documentation/ios-ipados-release-notes/ios-ipados-27_4-release-notes)
 - [Apple：准备满足更严格网络安全的网络环境](https://support.apple.com/en-us/126655)

@@ -781,6 +781,161 @@ await (async function settingsLimitsTest() {
 	ok('设置页 SNI/正文上限包含 max 属性与准确提示文本');
 })();
 
+await (async function settingsMCPTest() {
+	function fillInputs(view, mcp) {
+		view.captureInput.checked = false;
+		view.lanInput.value = '';
+		view.excludeInput.value = '';
+		view.fakePrefixInput.value = '198.18.0.0/16';
+		view.fakeTtlInput.value = '30s';
+		view.negativeTtlInput.value = '0s';
+		view.dnsPortBaseInput.value = '1536';
+		view.proxyPortBaseInput.value = '15360';
+		view.sniTimeoutInput.value = '5s';
+		view.sniLimitInput.value = '32768';
+		view.wsIdleInput.value = '10m';
+		view.maxDevicesInput.value = '8';
+		view.maxConnsPerDeviceInput.value = '64';
+		view.maxConnsTotalInput.value = '256';
+		view.maxH2StreamsInput.value = '16';
+		view.maxDnsQpsInput.value = '100';
+		view.flowQueueInput.value = '1024';
+		view.dialTimeoutInput.value = '10s';
+		view.flowRetentionInput.value = '24h';
+		view.bodySampleMaxInput.value = '65536';
+		view.pluginsDefaultInput.checked = false;
+		view.emudhraDefaultInput.checked = false;
+		view.mcpEnabledInput.checked = !!mcp.enabled;
+		view.mcpListenInput.value = mcp.listen || '';
+		view.mcpTokenInput.value = '';
+	}
+
+	const loaded = loadView('settings', function() { return { result: null }; });
+	const mcpConfig = {
+		enabled: true,
+		listen: '192.168.1.1:8787',
+		token_set: true
+	};
+	loaded.view.store = {
+		status: {
+			mcp: {
+				running: true,
+				listen: '192.168.1.1:8787',
+				restart_required: false
+			}
+		},
+		config: {
+			network: {},
+			dns: {},
+			proxy: { capture_ports: [] },
+			limits: {},
+			flows: {},
+			plugins: {},
+			mcp: mcpConfig
+		}
+	};
+	let nodes = loaded.view.build();
+	fillInputs(loaded.view, mcpConfig);
+	let text = textOf(nodes);
+	assert.ok(text.indexOf('MCP 只读分析') >= 0, '设置页缺少 MCP 分区');
+	assert.ok(text.indexOf('监听中：192.168.1.1:8787') >= 0, '运行状态需显示实际监听');
+	assert.equal(loaded.view.mcpTokenInput.attrs.value, '', '令牌输入不得回显');
+	assert.ok(String(loaded.view.mcpTokenInput.attrs.placeholder).indexOf('已设置令牌') >= 0,
+		'已设置令牌时应提示留空保持不变');
+
+	let config = loaded.view.collect();
+	assert.equal(config.mcp.token, '', '留空提交不应带回旧令牌');
+	assert.equal(config.mcp.token_set, true, '留空提交必须保留已设置标记');
+
+	loaded.view.store.status.mcp = {
+		running: false,
+		restart_required: true,
+		last_error: 'listen tcp4: bind failed'
+	};
+	nodes = loaded.view.build();
+	fillInputs(loaded.view, mcpConfig);
+	text = textOf(nodes);
+	assert.ok(text.indexOf('当前未监听') >= 0 && text.indexOf('需重启') >= 0, '需重启状态应明确提示');
+	assert.ok(text.indexOf('listen tcp4: bind failed') >= 0, '运行状态应透出最近错误');
+
+	let generateButton = null;
+	walk(nodes, function(node) {
+		if (!generateButton && node.tag === 'button' && textOf(node) === '生成令牌')
+			generateButton = node;
+	});
+	assert.ok(generateButton, '设置页缺少生成令牌按钮');
+	generateButton.attrs.click({ currentTarget: generateButton });
+	await flushTasks();
+	const generatedToken = loaded.view.mcpTokenInput.value;
+	assert.match(generatedToken, /^[0-9a-f]{64}$/, '生成的令牌应为足够长度的随机十六进制文本');
+	config = loaded.view.collect();
+	assert.equal(config.mcp.token, generatedToken, '新生成令牌应进入提交配置');
+	assert.equal(config.mcp.token_set, false, '显式新令牌应清除沿用标记');
+	ok('设置页 MCP 令牌只写不回显、可生成且状态区分重启');
+
+	const unmet = loadView('settings', function() { return { result: null }; });
+	unmet.view.store = {
+		status: {},
+		config: {
+			network: {},
+			dns: {},
+			proxy: { capture_ports: [] },
+			limits: {},
+			flows: {},
+			plugins: {},
+			mcp: { enabled: false, listen: '127.0.0.1:8787', token_set: false }
+		}
+	};
+	unmet.view.build();
+	fillInputs(unmet.view, { enabled: false, listen: '127.0.0.1:8787' });
+	unmet.view.mcpEnabledInput.checked = true;
+	assert.throws(function() { unmet.view.collect(); }, /访问令牌/, '启用 MCP 但没有令牌时应阻止保存');
+	ok('设置页启用 MCP 但无令牌时拒绝提交');
+
+	const clearable = loadView('settings', function() { return { result: null }; });
+	clearable.view.store = {
+		status: {},
+		config: {
+			network: {},
+			dns: {},
+			proxy: { capture_ports: [] },
+			limits: {},
+			flows: {},
+			plugins: {},
+			mcp: { enabled: false, listen: '127.0.0.1:8787', token_set: true }
+		}
+	};
+	clearable.view.build();
+	fillInputs(clearable.view, { enabled: false, listen: '127.0.0.1:8787' });
+	assert.ok(clearable.view.mcpClearTokenInput, '已保存令牌时应提供清除选项');
+	clearable.view.mcpClearTokenInput.checked = true;
+	const clearedMCP = clearable.view.collect();
+	assert.equal(clearedMCP.mcp.token, '', '清除令牌不应提交旧令牌');
+	assert.equal(clearedMCP.mcp.token_set, false, '清除令牌必须清除已设置标记');
+	clearable.view.mcpEnabledInput.checked = true;
+	assert.throws(function() { clearable.view.collect(); }, /访问令牌/, '清除令牌后启用 MCP 应阻止保存');
+	ok('设置页可清除已保存的 MCP 令牌');
+
+	const saveOptions = [];
+	clearable.common.saveConfig = function(store, candidate, options) {
+		saveOptions.push({ store: store, candidate: candidate, options: options });
+		return Promise.resolve();
+	};
+	clearable.view.mcpClearTokenInput.checked = false;
+	clearable.view.mcpTokenInput.value = generatedToken;
+	clearable.view.mcpEnabledInput.checked = false;
+	await clearable.view.save();
+	assert.equal(saveOptions[0].options.successMessage, '设置已保存并应用');
+	clearable.view.mcpEnabledInput.checked = true;
+	await clearable.view.save();
+	assert.match(saveOptions[1].options.successMessage, /MCP 启用或监听地址变更需重启/);
+	clearable.view.store.config.mcp.enabled = true;
+	clearable.view.mcpListenInput.value = '127.0.0.1:8788';
+	await clearable.view.save();
+	assert.match(saveOptions[2].options.successMessage, /MCP 启用或监听地址变更需重启/);
+	ok('设置页 MCP 启停或监听变更保存时提示重启');
+})();
+
 await (async function conflictWaitTest() {
 	let resolveRefresh;
 	const gate = new Promise(function(resolve) { resolveRefresh = resolve; });

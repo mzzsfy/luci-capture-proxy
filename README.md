@@ -1,8 +1,8 @@
 # luci-capture-proxy
 
-面向 OpenWrt 24.10 x86_64 的透明 HTTP/TLS 抓包代理与 LuCI 管理界面。按 MAC 选择 LAN 设备，为每台设备建立独立的本地代理与 DNS 监听；策略域名进入 MITM，策略外流量原样直通。项目包含 fake-IP DNS、HTTP/1.1 与 HTTP/2、HTTP/1.1 WebSocket、HTTP/HTTPS/SOCKS5 上游代理、按域名路由与回退、bbolt flows、nft 规则、崩溃清理 guard、Unix socket 管理面、rpcd/LuCI，以及 AIA 补链与 eMudhra 安全基线两个 Go build tag 插件。
+面向 OpenWrt 24.10 x86_64 的透明 HTTP/TLS 抓包代理与 LuCI 管理界面。按 MAC 选择 LAN 设备，为每台设备建立独立的本地代理与 DNS 监听；策略域名进入 MITM，策略外流量原样直通。项目包含 fake-IP DNS、HTTP/1.1 与 HTTP/2、HTTP/1.1 WebSocket、HTTP/HTTPS/SOCKS5 上游代理、按域名路由与回退、bbolt flows、nft 规则、崩溃清理 guard、Unix socket 管理面、rpcd/LuCI、供内网 AI 使用的只读 MCP 端点，以及 AIA 补链与 eMudhra 安全基线两个 Go build tag 插件。
 
-设计文档见 [docs/capture-plugin-design.md](docs/capture-plugin-design.md)，管理接口与错误码见 [docs/management-api.md](docs/management-api.md)。
+设计文档见 [docs/capture-plugin-design.md](docs/capture-plugin-design.md)，管理接口、错误码与 MCP 契约见 [docs/management-api.md](docs/management-api.md)。
 
 ## 快速安装
 
@@ -30,6 +30,7 @@ opkg install /tmp/luci-capture-proxy_0.1.0-r1_x86_64.ipk
 3. 在“设置”页或概览页启用全局捕获。也可以在设置页先调整 DNS、端口、资源限制和 flows 选项。
 4. 在概览或设置页下载 CA 根证书，分发给客户端并设为受信根。iOS 还需要在证书信任设置中完成手动完全信任；Android 7 及以上默认不信任用户 CA，需要应用自身配置或其他前提。
 5. 在“Flows”页确认请求记录；在“诊断”页可模拟某次连接的分类和路由结果。
+6. 需要让内网 AI 分析已捕获请求时，在“设置 → MCP 只读分析”启用 MCP，设置监听地址与访问令牌并保存；启用状态或监听地址变更后按页面提示重启服务。默认只监听本机回环；局域网 AI 直连需显式改为路由器 LAN IP 或通配 IPv4 地址，并自行限制防火墙来源。
 
 如路由器没有安装 `luci-base`、`rpcd`，IPK 的依赖会要求补装。IPK 依赖：`luci-base`、`rpcd`、`kmod-nft-core`、`kmod-nft-nat`、`nftables-json`、`ca-bundle`。
 
@@ -54,6 +55,7 @@ opkg remove luci-capture-proxy
 - nft 自有表 `inet capture_proxy` 统一管理重定向、QUIC 拒绝和 lease 保持；guard 在 manager 崩溃后清理自有表和 `route_localnet`。
 - 捕获自动排除 LAN 网段与路由器本机地址；如需额外排除网段，在设置页填写 `network.exclude_cidrs`。
 - 管理面通过本机 Unix socket 提供 JSON RPC；rpcd 包装、ACL 读写分权和 7 个 LuCI 页面。
+- 只读 MCP 端点：单个 `flows` 工具，支持列表与详情；独立 Bearer 令牌，令牌只写不读；与抓包核心解耦，MCP 绑定失败不阻止抓包启动。
 - Go 编译期插件：AIA 补链（`plugin_tls_aia`）与 eMudhra 安全基线（`plugin_tls_emudhra`）。
 
 当前版本明确不做：
@@ -63,11 +65,13 @@ opkg remove luci-capture-proxy
 - 非 `proxy.capture_ports` 端口；
 - QUIC/HTTP/3 解析，客户端发 ECH 时解密或降级；
 - 运行时加载 Go 插件、脚本插件、JS 插件；
+- MCP 写操作、脚本执行、配置/证书管理、resources、prompts 与 stdio 传输；MCP 不按设备或域名分权；
+- MCP 自带 TLS 终止或反向代理；MCP 端点只提供明文 HTTP；
 - 证书 pinning 绕过、CA 在线轮换、匿名公网证书下载端点。
 
 ## 构建与测试
 
-需要 Go 1.23 或更高版本。`go.mod` 使用 Go 1.23。IPK 脚本需要 Linux 或 Git Bash 下的 GNU tar、GNU sort、gzip、sha256sum/shasum，并可访问 Go 模块缓存。
+需要 Go 1.23 或更高版本。`go.mod` 使用 Go 1.23.0。IPK 脚本需要 Linux 或 Git Bash 下的 GNU tar、GNU sort、gzip、sha256sum/shasum，并可访问 Go 模块缓存。
 
 ```sh
 sh scripts/test.sh
@@ -76,7 +80,7 @@ go test -race -p 1 -tags "plugin_tls_aia plugin_tls_emudhra" ./...
 sh scripts/build-ipk.sh
 ```
 
-`scripts/test.sh` 默认用官方 build tags 运行 `go test`、`go vet` 和 `node scripts/test-ui.mjs`；Go 包串行执行，避免多个测试包同时探测/绑定本机端口造成偶发占用；`GO_TAGS=""` 运行无插件构建的测试。`scripts/test-ui.mjs` 是零外部依赖的 Node 静态与模拟测试，覆盖 rpcd list/call 白名单、ACL 覆盖、菜单与视图、init 启动/停止顺序、RPC 参数名一致性、风险确认重试、revision 冲突与真实页面刷新失败传播、密码语义、MAC/插件 JSON/正文解码、通知 API 兼容、弹窗作用域、诊断表单和捕获状态；需从仓库根目录运行。
+`scripts/test.sh` 默认用官方 build tags 运行 `go test`、`go vet` 和 `node scripts/test-ui.mjs`；Go 包串行执行，避免多个测试包同时探测/绑定本机端口造成偶发占用；`GO_TAGS=""` 运行无插件构建的测试。`scripts/test-ui.mjs` 是零外部依赖的 Node 静态与模拟测试，覆盖 rpcd list/call 白名单、ACL 覆盖、菜单与视图、init 启动/停止顺序、RPC 参数名一致性、风险确认重试、revision 冲突与真实页面刷新失败传播、密码语义、MAC/插件 JSON/正文解码、通知 API 兼容、弹窗作用域、诊断表单、MCP 令牌只写与设置页状态提示、捕获状态；需从仓库根目录运行。
 
 真实内核 nft 测试（Linux，需 `nft` 命令与 `NET_ADMIN` 能力）：
 
@@ -133,6 +137,18 @@ capture-proxy rpc get_flow '{"id":"f-..."}'
 
 `limits.flow_queue_size` 只在 manager 启动时生效；运行时保存该字段不会改变已创建队列的容量，修改后需要重启 manager。flows 的 `retention` 支持运行时更新。
 
+### MCP 只读分析
+
+MCP 是独立于管理 RPC 的可选只读 HTTP 端点，配置键为 `mcp.enabled`、`mcp.listen`、`mcp.token` 与只写回显标记 `mcp.token_set`。默认关闭且仅监听回环地址；监听地址必须是 IPv4 `host:port`。启用时必须设置令牌，令牌只写入配置，`get_config` 只返回 `token_set`；令牌至少为 `config.MinMCPTokenBytes` 个 RFC 6750 b64token 字符。
+
+传输为无状态 Streamable HTTP，只接受 `POST /mcp`，返回 JSON，不提供 GET SSE；其他方法返回 405，未知路径返回 404，鉴权失败返回 401 与 `WWW-Authenticate: Bearer`。客户端 POST 还必须带 `Accept: application/json, text/event-stream`（MCP SDK 通常自动处理），否则 Streamable HTTP 校验返回 400。端点只暴露一个只读工具 `flows`，`action=list` 返回不含头部与正文的轻量摘要，`action=get` 按 ID 返回头部、路由信息与正文样本。正文只返回符合文本阈值且未压缩的 UTF-8 文本；压缩或二进制正文不返回 `text`，只返回 `encoding`、`sample_bytes`、`sample_truncated` 与 `text_truncated`（false）元数据。`get` 可用 `body_bytes` 调整每侧文本预算，完整契约见 [管理接口文档](docs/management-api.md)。
+
+令牌轮换和关闭 MCP 在 `apply_config` 成功后立即生效；启用状态或监听地址变更需要重启 manager 才能重建/释放监听。`status.mcp` 返回运行时监听、最近错误与 `restart_required`，设置页同步展示。MCP 监听绑定失败只记录日志，不阻止抓包核心启动。设置页与 LuCI 只通过认证后的管理面读写配置，MCP 本身不提供管理写操作。
+
+在支持 Streamable HTTP 的 AI 客户端中新增 MCP 服务器。URL 形状为 `http://<路由器 LAN IPv4>:<端口>/mcp`，端口取 `mcp.listen`；主机必须填 AI 所在机器可达的路由器 LAN IPv4（例如占位地址 `192.0.2.10`），不能填监听通配地址 `0.0.0.0`；只有 AI 与路由器同机时才用 `127.0.0.1`。
+
+认证使用 `Authorization: Bearer <令牌>`。客户端若提供“Bearer 令牌”字段，只填原始令牌；若改用自定义请求头，才填完整的 `Authorization: Bearer <令牌>`，两种方式不要同时使用，也不要重复添加前缀。DSH Connectors 中，自定义服务器的连接方式选择 URL（对应配置 `streamable-http`），认证选择“Bearer 令牌”并填原始令牌；只有没有该认证选项时才选择“无认证”并添加完整请求头。具体地址、端口和令牌不要写入共享脚本或文档。
+
 ## TLS 插件数据边界
 
 - AIA 补链在标准校验返回 `UnknownAuthorityError` 时触发（缺少中间证书或根不受信任）；AIA URL 只允许 HTTP(S)，解析结果必须全部为公网地址，逐跳重新解析并固定 IP，限制重定向次数、证书数量和响应大小；HTTPS AIA 取链校验证书链与主机名。`offline_bundle` 可配置本地中间证书包作为离线兜底。当前未访问真实公网 AIA 端点，测试使用本地服务与受控注入。
@@ -143,8 +159,9 @@ capture-proxy rpc get_flow '{"id":"f-..."}'
 ## 安全与隐私
 
 - 默认不启用捕获、不配置设备；安装不会自动开启全局开关。
-- 管理 socket 仅在路由器本机，目录 `0700`、socket `0600`；外部只通过 rpcd/LuCI ACL 访问，不监听 LAN HTTP 管理端口。
-- 上游密码只写不读；配置和 CA 私钥目录仅 root 可访问。上游密码在本地配置文件中为明文存储，依赖文件权限保护。
+- 管理 RPC 只通过路由器本机 Unix socket，目录 `0700`、socket `0600`；外部管理只通过 rpcd/LuCI ACL 访问。MCP 是单独启用的只读 HTTP 端点，不是管理 RPC 的 LAN 暴露；默认只监听回环，局域网直连需显式修改并自行设置防火墙来源限制。
+- 上游密码与 MCP 令牌都只写不读；配置和 CA 私钥目录仅 root 可访问。二者均以明文保存在 `/etc/capture-proxy/config.json`（`0600`），依赖文件权限保护，备份时应按敏感文件处理。
+- MCP 令牌缺失、错误或访问已关闭时统一 401；令牌可读取全部已捕获 flow 的头部与正文样本，没有按设备/域名分权。MCP 无 TLS，Bearer 令牌在 HTTP 明文传输，只应在可信内网使用；泄漏后应立即轮换或清除令牌并关闭 MCP，`status.mcp` 提示是否需要重启释放监听。
 - flows 正文样本默认上限 64 KiB、保留期 24 小时，样本与头部上限受配置校验约束；请按隐私要求调整或清空。只记录策略命中且进入 MITM 的请求。
 - 不改变系统根证书库；客户端必须主动信任本插件 CA。CA 仅本地生成，私钥不通过 RPC/UI 返回。
 - eMudhra 默认拒绝是安全基线；关闭操作需要风险确认，概览页通过 `status.risks` 持续显示风险状态，配置应用和启动加载风险配置时记录 warning 日志。
@@ -155,9 +172,10 @@ capture-proxy rpc get_flow '{"id":"f-..."}'
 
 - Go 1.27（Windows）下 `sh scripts/test.sh`（默认 tags）与 `GO_TAGS="" sh scripts/test.sh` 均通过，覆盖全仓 `go test`、`go vet` 与 UI 测试；Go 1.23（Linux 容器）下官方 tags 全仓 `go test -race -p 1` 通过；proxy 覆盖率为 88.1%。
 - proxy 测试使用真实本地 TCP/TLS/HTTP/1.1/HTTP/2/WebSocket 服务、本地假 CONNECT/SOCKS5 代理、本地假 DNS 与可控 TLS 校验器，覆盖直通、MITM、fake 映射、上游/回退、AIA 安全、h2、并发与 flow。
-- 在 OpenWrt 24.10.0 x86_64 rootfs（`r28427-6df0e3d02a`）上用 opkg 实际安装 IPK：`capture-proxy version` 输出 `0.1.0`；启用捕获并配置一个设备时 manager 启动、RPC、rpcd/ubus 注册与调用通过；`list_flows`/`get_flow` 包装调用通过；真实 nft 规则包含自动推导的 LAN 网段排除，LAN 网关诊断返回 `not_captured`，非规范 MAC 形式仍能匹配设备并判定公开地址策略；真实 nft 表创建/撤销与 `route_localnet` 开启/恢复通过；正常停止清理通过；manager 被 SIGKILL 后 guard 清理通过。
+- 在 OpenWrt 24.10.0 x86_64 rootfs（`r28427-6df0e3d02a`）上用 opkg 实际安装 IPK：`capture-proxy version` 输出 `0.1.0`；启用捕获并配置一个设备时 manager 启动、RPC、rpcd/ubus 注册与调用通过；`list_flows`/`get_flow` 包装调用通过；真实 nft 规则包含自动推导的 LAN 网段排除，LAN 网关诊断返回 `not_captured`，非规范 MAC 形式仍能匹配设备并判定公开地址策略；真实 nft 表创建/撤销与 `route_localnet` 开启/恢复通过；正常停止清理通过；manager 被 SIGKILL 后 guard 清理通过。同一 rootfs 回归中启用 MCP：`status.mcp` 正确，无令牌返回 401，带令牌完成 initialize 与 `tools/list`，只暴露只读/幂等的 `flows`，GET 返回 405。
 - 在 OpenWrt 24.10 rootfs 中运行真实 nft 集成测试（含捕获设备、lease 设备、QUIC 拒绝、其他表隔离和幂等清理），全部通过。
-- `node scripts/test-ui.mjs` 30 组检查全部通过；8 个前端 JS 与测试脚本通过 `node --check`。
+- `node scripts/test-ui.mjs` 34 组检查全部通过；8 个前端 JS 与测试脚本通过 `node --check`。
+- Node `@modelcontextprotocol/sdk` 1.32.1 真实客户端联调通过：Bearer 初始化、`tools/list` 只有 `flows`、`list`/`get`、错误令牌 401、GET 405。
 - 额外边界测试覆盖最大允许配置下的 `get_flow` 与 100 条最大文本 `list_flows` 响应体积、运行期接口变化后的排除项刷新与失败保留、跨类型端口复用，以及真实页面刷新失败时的冲突重载；两类响应均保持在 ubus 单条消息上限内。
 - IPK 解包检查：control 字段、control scripts、数据归档条目和权限正确；二进制、init、rpcd 包装为可执行，数据与视图为 `0644`。
 
@@ -165,6 +183,8 @@ capture-proxy rpc get_flow '{"id":"f-..."}'
 
 - 未在真实 OpenWrt 24.10 路由器/虚拟机上进行带真实终端的透明捕获端到端测试；真实内核 nft 规则和 manager/guard 已在 OpenWrt rootfs 环境验证，但 MAC 级流量、DHCP/DNS 客户端和浏览器行为未做硬件/VM 联调。
 - 未在真实浏览器中渲染 LuCI；前端验证为 Node 模拟/静态测试与 rpcd/ubus 注册调用验证。
+- 未在真实内网 AI 客户端/真实模型上验证从提问到 `flows list`→`get` 的完整分析路径；已用 Node SDK 客户端和 manager 集成测试验证协议、工具与真实 flow 读取。
+- 未在真实路由器的 LAN 防火墙下验证 MCP 的局域网访问来源限制，也未做 TLS、公网暴露或多客户端并发压力测试；MCP 默认仅回环，改为 LAN 或通配监听后需自行限制来源。
 - 未提供 OpenWrt SDK/feed 的 package Makefile，也未在 OpenWrt SDK 中构建；当前交付物通过 `scripts/build-ipk.sh` 生成标准 IPK。
 - 未访问真实公网 AIA 端点；AIA 路径使用本地服务与可控注入，设备端仍需验证其实际出口网络。
 - 未做长时间 soak、吞吐/内存基准和浏览器大响应压力测试。
@@ -175,7 +195,7 @@ capture-proxy rpc get_flow '{"id":"f-..."}'
 
 ```text
 cmd/capture-proxy/         CLI 入口与进程装配
-internal/                  配置、DNS、CA、TLS、插件、代理、上游、flow、nft、guard、manager、RPC
+internal/                  配置、DNS、CA、TLS、插件、代理、上游、flow、nft、guard、manager、RPC、MCP
 root/                      init、rpcd、ACL、menu、LuCI 视图、插件数据
 packaging/                 IPK control scripts
 scripts/build-ipk.sh       静态 Linux 二进制与 IPK 构建

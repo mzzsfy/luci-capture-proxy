@@ -37,6 +37,11 @@ func NormalizeMAC(input string) (string, error) {
 
 func (c *Config) Normalize() error {
 	c.Network.LANInterface = strings.TrimSpace(c.Network.LANInterface)
+	if listen, err := parseMCPListen(c.MCP.Listen); err == nil {
+		c.MCP.Listen = listen
+	} else {
+		c.MCP.Listen = strings.TrimSpace(c.MCP.Listen)
+	}
 	for i, cidr := range c.Network.ExcludeCIDRs {
 		if prefix, err := netip.ParsePrefix(strings.TrimSpace(cidr)); err == nil {
 			c.Network.ExcludeCIDRs[i] = prefix.Masked().String()

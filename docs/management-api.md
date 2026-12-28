@@ -1,11 +1,13 @@
 # 管理接口
 
-管理面只监听本机 Unix 套接字，不暴露 LAN HTTP 端口。配置、运行时状态与事务语义见代码：
+管理 RPC 通过本机 Unix 套接字；MCP 是独立的可选只读 HTTP 端点，配置、运行时状态与事务语义见代码：
 
 - `internal/manager/rpc.go`：协议、方法与 HTTP 状态映射。
 - `internal/manager/status.go`：`status` 响应结构。
 - `internal/manager/apply.go`：配置应用事务与错误码。
 - `internal/manager/diagnose.go`：诊断输入与输出。
+- `internal/manager/mcp.go`：MCP 启动、访问快照与运行状态。
+- `internal/mcp/server.go`、`internal/mcp/tool.go`：MCP HTTP 鉴权、协议与 `flows` 工具。
 - `internal/config/types.go`：完整配置结构。
 
 ## 1. 传输与包装
@@ -59,6 +61,7 @@ HTTP 状态码用于粗粒度区分，调用方应以 `error.code` 为准。映�
 - 设备运行时列表、插件可用性与命中/失败计数。
 - 风险列表：`emudhra_disabled`、`unsafe_compat`。
 - 计数器快照、连接数、上次配置应用结果。
+- MCP 运行状态 `mcp`：`running`、实际监听 `listen`、最近一次启动/服务错误 `last_error`、配置与运行是否需要重启 `restart_required`。`last_error` 在配置修改后仍保留，成功启动后清空。令牌轮换不触发重启提示；配置启用状态或监听地址变化可能触发。
 
 ### `get_config`
 
@@ -68,7 +71,7 @@ HTTP 状态码用于粗粒度区分，调用方应以 `error.code` 为准。映�
 {"revision": 1, "config": {}}
 ```
 
-`config` 是脱敏副本。上游 `password` 字段不返回（`omitempty`，按空处理）；`password_set=true` 表示服务端仍保存着旧密码。eMudhra 的 leaf SPKI `pin_sha256` 是公开校验值，不脱敏并随配置返回。插件数据是只读文件，不在此处返回。
+`config` 是脱敏副本。上游 `password` 字段不返回（`omitempty`，按空处理）；`password_set=true` 表示服务端仍保存着旧密码。MCP 的 `token` 同样不返回；`token_set=true` 表示服务端仍保存着旧令牌。eMudhra 的 leaf SPKI `pin_sha256` 是公开校验值，不脱敏并随配置返回。插件数据是只读文件，不在此处返回。
 
 ### `apply_config`
 
@@ -102,6 +105,14 @@ HTTP 状态码用于粗粒度区分，调用方应以 `error.code` 为准。映�
 - 设置新密码：提交非空 `password`。
 - 清除密码：`password` 为空且 `password_set=false`。
 - 给不存在的旧上游，或给旧配置中本来没有密码的上游声明 `password_set=true`，会被拒绝。
+
+MCP 令牌提交规则：
+
+- 保留旧令牌：`token` 为空且 `token_set=true`。
+- 设置新令牌：提交非空 `token`；至少 `config.MinMCPTokenBytes` 个 RFC 6750 b64token 字符。
+- 清除令牌：`token` 为空且 `token_set=false`；启用 MCP 时无令牌会被拒绝。
+- 令牌轮换和关闭 MCP 在应用成功后立即影响鉴权；启用状态或监听地址变化需要重启 manager 才改变监听。运行中的旧监听会在重启前拒绝访问，`status.mcp.restart_required` 表示是否仍有差异。
+- 一旦关闭或修改监听地址，即使重启前把配置改回原值，旧监听也继续拒绝访问，避免配置与运行状态不一致。
 
 ### `list_flows`
 
@@ -219,7 +230,67 @@ HTTP 状态码用于粗粒度区分，调用方应以 `error.code` 为准。映�
 
 `sources` 的取值为 `lease`（DHCP 租约）与 `arp`（ARP 邻居），同时命中时为排序后的两项。任一来源不存在视为空；其他读取错误返回 `internal_error`。
 
-## 3. 命令行与 rpcd
+## 3. MCP 只读端点
+
+MCP 不改变上面的 RPC 方法，也不通过 Unix socket；它是可选的、独立的只读 HTTP 端点。配置位于顶层 `mcp`：
+
+| 键 | 默认 | 说明 |
+| --- | --- | --- |
+| `enabled` | `false` | 是否在 manager 启动时创建监听 |
+| `listen` | 回环 IPv4 `host:port` | 仅 IPv4；直连内网时显式改为路由器 LAN IP 或通配地址 |
+| `token` | 空 | 仅写入；启用时必填，至少 `config.MinMCPTokenBytes` 字节，字符集对齐 RFC 6750 b64token |
+| `token_set` | `false` | 脱敏输出标记，不持久化到运行配置 |
+
+监听地址和启用状态在 manager 启动时应用；绑定失败只记录日志，不影响抓包核心，`status.mcp` 报告错误。即使配置已关闭、改为其他地址或在重启前改回原值，旧监听在重启前仍可能保持已绑定状态；一旦配置关闭 MCP 或修改监听地址，端点会锁存重启需求并拒绝所有请求。
+
+### 3.1 传输与认证
+
+- 仅 `POST /mcp`；Streamable HTTP，无状态，JSON 响应，不提供 GET SSE。其他方法返回 `405` 并带 `Allow: POST`；其他路径返回 `404`；已鉴权后非 JSON 媒体类型返回 `415`。
+- 客户端 POST 必须带 `Accept: application/json, text/event-stream`（`*/*` 也可）；官方 SDK 自动设置。缺少该头由 Streamable HTTP 处理返回 `400`；不支持的 `MCP-Protocol-Version` 或无法解析的 JSON-RPC 报文也返回 `400`。
+- 请求必须有 `Authorization: Bearer <mcp.token>`。未带、错误、已关闭或配置监听与运行监听不一致时统一返回 `401`，并带 `WWW-Authenticate: Bearer`。鉴权使用常量时间比较；不记录 Authorization 或令牌。
+- 请求体上限与 HTTP 超时由 `internal/mcp` 固定常量和 HTTP server 约束；端点不提供 CORS，不主动修改防火墙。
+- 服务端只暴露一个只读工具 `flows`，不提供 resources、prompts 或写工具。工具注解为只读、幂等。
+
+### 3.2 `flows` 工具
+
+输入 schema：
+
+| 字段 | 类型 | 适用 | 说明 |
+| --- | --- | --- | --- |
+| `action` | string | list/get | 必填，只能是 `list` 或 `get` |
+| `id` | string | get | flow ID |
+| `device_mac`、`host`、`upstream` | string | list | 与管理面 `list_flows` 同语义、同归一化 |
+| `since`、`until` | string | list | RFC 3339；左闭右开 |
+| `offset` | integer | list | 默认 0 |
+| `limit` | integer | list | 省略时使用 `internal/mcp` 的默认页，小于管理面 `list_flows` 的默认页；显式值必须为正，上限和归一化沿用管理面 |
+| `body_bytes` | integer | get | 请求与响应各侧返回的文本预算；省略时使用 `internal/mcp` 的默认预算；显式值必须为正 |
+
+`list` 调用 `Manager.ListFlows`，返回 `{"flows": [...]}`；元素为不含头部、正文与 `route_id` 的摘要。没有 `next_offset`；调用方用 `offset + len(flows)` 继续。`get` 调用 `Manager.GetFlow`，返回 `{"flow": {...}}`，包含头部、路由与正文样本。
+
+正文样本不再是管理面 `get_flow` 的 base64 字节数组，而是：
+
+```json
+{
+  "encoding": "text",
+  "text": "sample prefix",
+  "sample_bytes": 11,
+  "sample_truncated": false,
+  "text_truncated": true
+}
+```
+
+- `encoding` 为 `text`、`binary` 或 `empty`。
+- 先按完整存储样本判定：仅当没有非 identity 的 `Content-Encoding`、样本可解释为 UTF-8 且控制字符符合文本阈值时返回 `text`；存储样本因采样上限被截断且尾部只缺一个不完整 UTF-8 编码时，允许去掉该尾部后判定，未截断样本中的非法 UTF-8 视为二进制。判定后再按 `body_bytes` 截断，尾部被切断的不完整 UTF-8 字符会被裁掉。
+- 压缩正文与二进制正文不返回 `text`，报告 `encoding`、`sample_bytes`、`sample_truncated` 与 `text_truncated`（false）；不返回 base64。
+- `sample_bytes` 是存储样本的字节数；`sample_truncated=true` 表示 flow 的 `request_bytes`/`response_bytes` 大于存储样本，样本不是完整正文。
+- `text_truncated=true` 表示返回文本短于存储样本，可用更大的 `body_bytes` 重试（上限仍为存储样本）。
+- 工具参数、flow 不存在等返回 MCP 工具错误（`isError=true`）；schema 校验失败由 MCP 协议错误返回。
+
+### 3.3 安全边界
+
+一个 MCP 令牌即可读取当前保留期内所有已捕获 flow 的头部与正文样本，包括可能的 Cookie、Authorization 与业务数据；没有按设备、域名或调用者的细粒度授权。端点不提供 TLS，Bearer 令牌与返回内容均为明文 HTTP。默认回环监听不暴露到 LAN；改为 LAN 地址或通配地址后，必须用防火墙只允许可信内网来源。令牌只写不回显，轮换、清除与关闭立即生效；若需要完整释放旧监听，按 `restart_required` 重启 manager。令牌与上游密码一样以明文保存在权限受控的配置文件中。
+
+## 4. 命令行与 rpcd
 
 CLI：
 
@@ -241,9 +312,11 @@ rpcd 包装脚本 `/usr/libexec/rpcd/luci-capture-proxy`：
 - `call <method>` 原样转发标准输入和标准输出，不做 JSON 解析。
 - rpcd 对象名为 `luci-capture-proxy`，ACL 位于 `/usr/share/rpcd/acl.d/luci-capture-proxy.json`。
 
-## 4. 安全边界
+## 5. 安全边界
 
-- 仅 root 通过本机 Unix 套接字访问；LuCI 侧由 rpcd ACL 控制读写方法。
+- 管理 RPC 仅 root 通过本机 Unix 套接字访问；LuCI 侧由 rpcd ACL 控制读写方法；MCP 是单独启用的只读 HTTP 端点，认证为 `mcp.token`。
 - 不记录上游密码；配置日志和错误尽量不包含敏感值。
+- MCP 令牌不记录、不回显；错误日志不包含 Authorization 或令牌。MCP 不把请求内容写入日志，但持有令牌即可读取已捕获的头部与样本正文。
+- MCP 令牌与上游密码均以明文保存于 `/etc/capture-proxy/config.json`（仅 root 可读）；备份和导出时按敏感文件处理。
 - 正文采样只存在于本机 FLOW 存储，大小受配置限制。
 - CA 私钥文件权限 `0600`，目录 `0700`，不进入 RPC 响应。

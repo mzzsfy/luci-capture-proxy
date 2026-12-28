@@ -4,8 +4,10 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/netip"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -13,6 +15,8 @@ import (
 )
 
 var interfacePattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,64}$`)
+
+var mcpTokenPattern = regexp.MustCompile(`^[A-Za-z0-9._~+/-]+=*$`)
 
 func (c Config) Validate() error {
 	if c.SchemaVersion != DefaultSchemaVersion {
@@ -50,6 +54,44 @@ func (c Config) Validate() error {
 	}
 	if time.Duration(c.Flows.Retention) <= 0 {
 		return fmt.Errorf("flows.retention 必须为正")
+	}
+	if err := validateMCP(c); err != nil {
+		return err
+	}
+	return nil
+}
+
+func parseMCPListen(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	host, portText, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("mcp.listen 必须为 IPv4 host:port: %q", trimmed)
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil || !addr.Is4() {
+		return "", fmt.Errorf("mcp.listen 主机必须为 IPv4 地址: %q", host)
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port <= 0 || port > 65535 {
+		return "", fmt.Errorf("mcp.listen 端口非法: %q", portText)
+	}
+	return net.JoinHostPort(addr.String(), strconv.Itoa(port)), nil
+}
+
+func validateMCP(c Config) error {
+	if _, err := parseMCPListen(c.MCP.Listen); err != nil {
+		return err
+	}
+	if c.MCP.Token != "" {
+		if len(c.MCP.Token) < MinMCPTokenBytes {
+			return fmt.Errorf("mcp.token 至少需要 %d 字节", MinMCPTokenBytes)
+		}
+		if !mcpTokenPattern.MatchString(c.MCP.Token) {
+			return fmt.Errorf("mcp.token 包含 RFC 6750 之外的字符")
+		}
+	}
+	if c.MCP.Enabled && c.MCP.Token == "" {
+		return fmt.Errorf("启用 MCP 需要设置 mcp.token")
 	}
 	return nil
 }

@@ -8,6 +8,8 @@ func (c Config) Redacted() Config {
 		out.Upstreams[i].PasswordSet = out.Upstreams[i].Password != ""
 		out.Upstreams[i].Password = ""
 	}
+	out.MCP.TokenSet = out.MCP.Token != ""
+	out.MCP.Token = ""
 	return out
 }
 
@@ -32,6 +34,19 @@ func (c *Config) RehydrateSecrets(existing Config) error {
 			upstream.Password = ""
 			upstream.PasswordSet = false
 		}
+	}
+	switch {
+	case c.MCP.Token != "":
+		c.MCP.TokenSet = false
+	case c.MCP.TokenSet:
+		if existing.MCP.Token == "" {
+			return fmt.Errorf("MCP 声明已设置令牌，但原配置中不存在令牌")
+		}
+		c.MCP.Token = existing.MCP.Token
+		c.MCP.TokenSet = false
+	default:
+		c.MCP.Token = ""
+		c.MCP.TokenSet = false
 	}
 	return nil
 }

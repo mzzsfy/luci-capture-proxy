@@ -187,6 +187,7 @@ func (m *Manager) ApplyConfig(expectedRevision uint64, candidate config.Config, 
 	// 先发布新状态再释放 Catalog 锁，避免 DNS 读到“新 revision、旧快照”而走真实上游。
 	m.state.Store(newState)
 	m.revision.Store(newConfig.Revision)
+	m.updateMCPAccessLocked(newConfig.MCP)
 	if err := tx.Commit(); err != nil {
 		m.logger.Error("提交 fake 映射事务失败", "error", err)
 		m.metrics.Inc(metrics.ConfigFailure)

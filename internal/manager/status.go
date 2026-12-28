@@ -91,6 +91,7 @@ func (m *Manager) Status(ctx context.Context) (*Status, error) {
 		LANInterface:   cfg.Network.LANInterface,
 		Metrics:        metricsSnapshot,
 	}
+	status.MCP = m.mcpRuntimeStatus(cfg)
 	root := m.ca.RootCertificate()
 	if root != nil {
 		status.CA = caStatus{
@@ -270,7 +271,15 @@ type Status struct {
 	Risks          []riskStatus     `json:"risks"`
 	Metrics        map[string]int64 `json:"metrics"`
 	Connections    connectionStatus `json:"connections"`
+	MCP            mcpStatus        `json:"mcp"`
 	LastApply      lastApplyInfo    `json:"last_apply"`
+}
+
+type mcpStatus struct {
+	Running         bool   `json:"running"`
+	Listen          string `json:"listen,omitempty"`
+	LastError       string `json:"last_error,omitempty"`
+	RestartRequired bool   `json:"restart_required"`
 }
 
 // Config 返回当前配置的脱敏副本。

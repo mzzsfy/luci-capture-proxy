@@ -47,6 +47,7 @@ type Config struct {
 	Plugins        Plugins      `json:"plugins"`
 	Flows          Flows        `json:"flows"`
 	Limits         Limits       `json:"limits"`
+	MCP            MCP          `json:"mcp"`
 }
 
 type Network struct {
@@ -134,6 +135,13 @@ type EmudhraConfig struct {
 type Flows struct {
 	BodySampleMax int      `json:"body_sample_max"`
 	Retention     Duration `json:"retention"`
+}
+
+type MCP struct {
+	Enabled  bool   `json:"enabled"`
+	Listen   string `json:"listen"`
+	Token    string `json:"token,omitempty"`
+	TokenSet bool   `json:"token_set,omitempty"`
 }
 
 type Limits struct {

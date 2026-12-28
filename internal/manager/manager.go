@@ -23,6 +23,7 @@ import (
 	"github.com/mzzsfy/luci-capture-proxy/internal/flow"
 	"github.com/mzzsfy/luci-capture-proxy/internal/guardstate"
 	"github.com/mzzsfy/luci-capture-proxy/internal/heartbeat"
+	mcpserver "github.com/mzzsfy/luci-capture-proxy/internal/mcp"
 	"github.com/mzzsfy/luci-capture-proxy/internal/metrics"
 	"github.com/mzzsfy/luci-capture-proxy/internal/nft"
 	"github.com/mzzsfy/luci-capture-proxy/internal/origdst"
@@ -62,19 +63,23 @@ type Options struct {
 
 // Manager 是后台服务的管理者。
 type Manager struct {
-	opts        Options
-	now         func() time.Time
-	logger      *slog.Logger
-	metrics     *metrics.Registry
-	interfaces  InterfaceProvider
-	tcpResolver origdst.Resolver
-	dnsResolver origdst.Resolver
-	systemRoots *x509.CertPool
-	plugins     *pluginCatalog
-	ca          *ca.Authority
-	flows       *flow.Store
-	catalog     *dns.Catalog
-	proxy       *proxy.Server
+	opts         Options
+	now          func() time.Time
+	logger       *slog.Logger
+	metrics      *metrics.Registry
+	interfaces   InterfaceProvider
+	tcpResolver  origdst.Resolver
+	dnsResolver  origdst.Resolver
+	systemRoots  *x509.CertPool
+	plugins      *pluginCatalog
+	ca           *ca.Authority
+	flows        *flow.Store
+	catalog      *dns.Catalog
+	proxy        *proxy.Server
+	mcpServer    *mcpserver.Server
+	mcpListen    string
+	mcpLastError string
+	mcpStale     bool
 
 	mu       sync.Mutex
 	stopping atomic.Bool
@@ -317,6 +322,7 @@ func (m *Manager) Start() error {
 	m.started = true
 	started = true
 	m.startReaper()
+	m.startMCPLocked(cfg)
 	return nil
 }
 
@@ -688,11 +694,15 @@ func (m *Manager) Stop(ctx context.Context) error {
 		m.cancel()
 	}
 	m.state.Store(nil)
+	mcpServer := m.detachMCPLocked()
 	for _, listener := range m.listeners {
 		listener.close()
 	}
 	m.mu.Unlock()
 
+	if err := closeMCP(teardownCtx, mcpServer); err != nil {
+		failures = append(failures, err)
+	}
 	m.serveWG.Wait()
 	if m.proxy != nil {
 		m.proxy.Wait()

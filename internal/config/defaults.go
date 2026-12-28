@@ -23,6 +23,7 @@ const (
 	defaultDNSRate         = 256
 	defaultFlowQueueSize   = 1024
 	defaultDialTimeout     = 10 * time.Second
+	defaultMCPListen       = "127.0.0.1:8787"
 )
 
 // 头部与正文样本的配置上限共同约束单个 flow 详情的传输体积。
@@ -31,6 +32,8 @@ const (
 	MaxBodySampleMax = 128 * 1024
 	// MaxUpstreamNameBytes 限制上游名称，避免长标签放大 flow 视图。
 	MaxUpstreamNameBytes = 128
+	// MinMCPTokenBytes 限制 MCP Bearer 令牌的最短长度。
+	MinMCPTokenBytes = 16
 )
 
 func Default() Config {
@@ -82,6 +85,10 @@ func Default() Config {
 			MaxDNSQueriesPerSecond:  defaultDNSRate,
 			FlowQueueSize:           defaultFlowQueueSize,
 			DialTimeout:             Duration(defaultDialTimeout),
+		},
+		MCP: MCP{
+			Enabled: false,
+			Listen:  defaultMCPListen,
 		},
 	}
 }

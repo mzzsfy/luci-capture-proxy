@@ -7,6 +7,9 @@
 // 与后端 config 校验上限对应，确保 get_flow 详情体积可控。
 var MAX_SNI_READ_LIMIT = 32 * 1024;
 var MAX_BODY_SAMPLE_MAX = 128 * 1024;
+// 与后端 config.MinMCPTokenBytes 对齐；生成 256 位随机令牌并以十六进制表示。
+var MIN_MCP_TOKEN_BYTES = 16;
+var MCP_TOKEN_RANDOM_BYTES = 32;
 
 function intValue(input, label) {
 	var text = String(input.value === undefined || input.value === null ? '' : input.value).trim();
@@ -29,6 +32,32 @@ function ensureObject(parent, key) {
 	if (!parent[key] || typeof(parent[key]) !== 'object')
 		parent[key] = {};
 	return parent[key];
+}
+
+function generateMCPToken() {
+	var cryptoApi = typeof crypto !== 'undefined' ? crypto : null;
+	if (!cryptoApi || typeof cryptoApi.getRandomValues !== 'function')
+		throw new Error('浏览器不支持安全随机数，无法生成令牌');
+	var bytes = new Uint8Array(MCP_TOKEN_RANDOM_BYTES);
+	cryptoApi.getRandomValues(bytes);
+	return Array.prototype.map.call(bytes, function(value) {
+		return ('0' + value.toString(16)).slice(-2);
+	}).join('');
+}
+
+function describeMCPStatus(config, runtime) {
+	var running = !!(runtime && runtime.running);
+	var restart = !!(runtime && runtime.restart_required);
+	if (!config.enabled && !running)
+		return '未启用';
+	if (running && !restart)
+		return '监听中：' + runtime.listen;
+	var parts = [running ? '当前监听：' + runtime.listen : '当前未监听'];
+	if (restart)
+		parts.push('配置变化需重启服务后生效');
+	if (runtime.last_error)
+		parts.push('最近错误：' + runtime.last_error);
+	return parts.join('；');
 }
 
 return view.extend({
@@ -87,6 +116,8 @@ return view.extend({
 		var proxy = config.proxy || {};
 		var limits = config.limits || {};
 		var flows = config.flows || {};
+		var mcp = config.mcp || {};
+		var mcpStatus = status.mcp || {};
 		var plugins = config.plugins || {};
 		var emudhra = plugins.emudhra_guard || {};
 		var ca = status.ca || {};
@@ -125,6 +156,34 @@ return view.extend({
 		this.flowRetentionInput = common.input(flows.retention || '');
 		this.bodySampleMaxInput = common.numberInput(flows.body_sample_max, { min: 0, max: MAX_BODY_SAMPLE_MAX });
 
+		this.mcpEnabledInput = common.checkbox(mcp.enabled);
+		this.mcpListenInput = common.input(mcp.listen || '', {
+			placeholder: 'IPv4 地址:端口'
+		});
+		this.mcpTokenInput = common.input('', {
+			placeholder: mcp.token_set ? '已设置令牌，留空保持不变' : '至少 ' + MIN_MCP_TOKEN_BYTES + ' 个 RFC 6750 令牌字符',
+			autocomplete: 'off',
+			spellcheck: 'false'
+		});
+		var hasSavedToken = !!mcp.token_set;
+		this.mcpClearTokenInput = hasSavedToken ? common.checkbox(false, {
+			'click': function(ev) {
+				var checked = !!ev.currentTarget.checked;
+				self.mcpTokenInput.disabled = checked;
+				if (checked)
+					self.mcpTokenInput.value = '';
+			}
+		}) : null;
+		var generateTokenButton = common.button('生成令牌', {}, function(ev) {
+			common.press(ev.currentTarget, function() {
+				if (self.mcpClearTokenInput && self.mcpClearTokenInput.checked) {
+					self.mcpClearTokenInput.checked = false;
+					self.mcpTokenInput.disabled = false;
+				}
+				self.mcpTokenInput.value = generateMCPToken();
+			});
+		});
+
 		this.pluginsDefaultInput = common.checkbox(plugins.default_enabled);
 		this.emudhraDefaultInput = common.checkbox(emudhra.default_enabled);
 
@@ -148,6 +207,18 @@ return view.extend({
 				});
 			});
 		});
+
+		var mcpRows = [
+			common.formRow('启用 MCP', this.mcpEnabledInput, '单工具只读分析已捕获的 flow，需 Bearer 令牌。'),
+			common.formRow('监听地址', this.mcpListenInput, 'IPv4 host:port；默认仅回环。供局域网 AI 直连时改为局域网可路由的 IPv4 地址或通配地址，并自行限制防火墙来源。'),
+			common.formRow('访问令牌', E('div', {}, [
+				this.mcpTokenInput,
+				generateTokenButton
+			]), '令牌只写不回显，至少 ' + MIN_MCP_TOKEN_BYTES + ' 个 RFC 6750 令牌字符，修改后立即生效；保存时生成新的随机令牌会更可靠。')
+		];
+		if (hasSavedToken)
+			mcpRows.push(common.formRow('清除已保存令牌', this.mcpClearTokenInput, '勾选后提交空令牌并清除已保存令牌，此时忽略令牌输入。'));
+		mcpRows.push(common.formRow('运行状态', E('span', {}, [ describeMCPStatus(mcp, mcpStatus) ]), '启用或监听地址变化需重启服务；令牌与关闭访问立即生效。HTTP 明文传输，只应在可信内网使用。'));
 
 		var nodes = [
 			E('h2', {}, '设置'),
@@ -193,6 +264,8 @@ return view.extend({
 				common.formRow('保留期', this.flowRetentionInput, 'Go duration，例如 24h。'),
 				common.formRow('正文采样上限', this.bodySampleMaxInput, '请求与响应各自最多采样的字节数；0 表示不采样；上限 ' + MAX_BODY_SAMPLE_MAX + ' 字节。')
 			]),
+
+			common.section('MCP 只读分析', mcpRows),
 
 			common.section('插件默认', [
 				common.formRow('除 eMudhra 外的插件默认启用', this.pluginsDefaultInput, '未在设备上覆盖启用状态时生效。'),
@@ -282,6 +355,27 @@ return view.extend({
 		flows.retention = requiredText(this.flowRetentionInput, 'Flows 保留期');
 		flows.body_sample_max = intValue(this.bodySampleMaxInput, '正文采样上限');
 
+		var mcp = ensureObject(cfg, 'mcp');
+		mcp.enabled = !!this.mcpEnabledInput.checked;
+		mcp.listen = requiredText(this.mcpListenInput, 'MCP 监听地址');
+		var mcpToken = String(this.mcpTokenInput.value || '').trim();
+		var mcpClearToken = !!(this.mcpClearTokenInput && this.mcpClearTokenInput.checked);
+		if (mcpClearToken) {
+			mcp.token = '';
+			mcp.token_set = false;
+		} else if (mcpToken) {
+			if (!/^[A-Za-z0-9._~+/-]+=*$/.test(mcpToken))
+				throw new Error('MCP 令牌包含非法字符');
+			if (mcpToken.length < MIN_MCP_TOKEN_BYTES)
+				throw new Error('MCP 令牌至少需要 ' + MIN_MCP_TOKEN_BYTES + ' 个字符');
+			mcp.token = mcpToken;
+			mcp.token_set = false;
+		} else {
+			mcp.token = '';
+		}
+		if (mcp.enabled && !mcp.token && !mcp.token_set)
+			throw new Error('启用 MCP 前必须设置访问令牌');
+
 		var plugins = ensureObject(cfg, 'plugins');
 		plugins.default_enabled = !!this.pluginsDefaultInput.checked;
 		var emudhra = ensureObject(plugins, 'emudhra_guard');
@@ -293,8 +387,12 @@ return view.extend({
 	save: function() {
 		var self = this;
 		var candidate = this.collect();
+		var currentMCP = (this.store.config || {}).mcp || {};
+		var nextMCP = candidate.mcp || {};
+		var mcpRestartNeeded = !!currentMCP.enabled !== !!nextMCP.enabled ||
+			(!!currentMCP.enabled && !!nextMCP.enabled && (currentMCP.listen || '') !== (nextMCP.listen || ''));
 		return common.saveConfig(this.store, candidate, {
-			successMessage: '设置已保存并应用',
+			successMessage: mcpRestartNeeded ? '设置已保存；MCP 启用或监听地址变更需重启服务后生效' : '设置已保存并应用',
 			onApplied: function() { return self.refresh(); },
 			onConflictReload: function() { return self.refresh(); }
 		});
