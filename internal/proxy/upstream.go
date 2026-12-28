@@ -1,0 +1,239 @@
+package proxy
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"strconv"
+	"sync/atomic"
+	"time"
+
+	"github.com/mzzsfy/luci-capture-proxy/internal/config"
+	"github.com/mzzsfy/luci-capture-proxy/internal/flow"
+	"github.com/mzzsfy/luci-capture-proxy/internal/upstream"
+)
+
+var upstreamALPN = []string{"h2", "http/1.1"}
+
+type transportKey struct {
+	routeID    string
+	upstreamID string
+	fallback   bool
+	host       string
+	port       int
+	scheme     string
+}
+
+type transportEntry struct {
+	session   *connSession
+	decision  config.RouteDecision
+	host      string
+	port      int
+	transport *http.Transport
+	upstream  atomic.Value
+}
+
+type egress struct {
+	useProxy bool
+	upstream config.Upstream
+	name     string
+}
+
+func (s *connSession) transportFor(decision config.RouteDecision, host string, port int) *transportEntry {
+	key := transportKey{
+		routeID:    decision.RouteID,
+		upstreamID: decision.UpstreamID,
+		fallback:   decision.FallbackDirect,
+		host:       host,
+		port:       port,
+		scheme:     s.scheme,
+	}
+	s.transportMu.Lock()
+	defer s.transportMu.Unlock()
+	if entry, ok := s.transports[key]; ok {
+		return entry
+	}
+	entry := &transportEntry{
+		session:  s,
+		decision: decision,
+		host:     host,
+		port:     port,
+	}
+	entry.upstream.Store(defaultUpstreamName(decision))
+	entry.transport = s.newHTTPTransport(entry)
+	s.transports[key] = entry
+	return entry
+}
+
+func defaultUpstreamName(decision config.RouteDecision) string {
+	if !decision.Matched {
+		return flow.UpstreamDirect
+	}
+	if decision.UpstreamName != "" {
+		return decision.UpstreamName
+	}
+	return decision.UpstreamID
+}
+
+func (s *connSession) newHTTPTransport(entry *transportEntry) *http.Transport {
+	base, _ := http.DefaultTransport.(*http.Transport)
+	var transport *http.Transport
+	if base != nil {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
+	transport.Proxy = nil
+	transport.DisableCompression = true
+	transport.ForceAttemptHTTP2 = s.scheme == "https"
+	transport.TLSClientConfig = &tls.Config{NextProtos: append([]string(nil), upstreamALPN...)}
+	// 上游响应头与请求头共用同一上限，保证 flow 头部能被管理面完整读取。
+	transport.MaxResponseHeaderBytes = int64(s.admission.Config.ProxySettings().SNIReadLimit)
+
+	if s.scheme == "https" {
+		transport.DialTLSContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			raw, used, err := s.dialRawForTarget(ctx, entry.decision, entry.host, entry.port)
+			if err != nil {
+				return nil, err
+			}
+			entry.upstream.Store(used.name)
+			verifyHost := entry.host
+			if !used.useProxy && s.ipSan {
+				verifyHost = s.dest.Addr().String()
+			}
+			conn, err := s.upgrade(ctx, raw, verifyHost, upstreamALPN, used)
+			if err != nil {
+				return nil, err
+			}
+			return conn, nil
+		}
+	} else {
+		transport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			conn, used, err := s.dialRawForTarget(ctx, entry.decision, entry.host, entry.port)
+			if err != nil {
+				return nil, err
+			}
+			entry.upstream.Store(used.name)
+			return conn, nil
+		}
+	}
+	return transport
+}
+
+func (s *connSession) roundTrip(
+	ctx context.Context,
+	request *http.Request,
+	decision config.RouteDecision,
+	host string,
+	port int,
+) (*http.Response, string, error) {
+	entry := s.transportFor(decision, host, port)
+	response, err := entry.transport.RoundTrip(request)
+	name, _ := entry.upstream.Load().(string)
+	if name == "" {
+		name = defaultUpstreamName(decision)
+	}
+	return response, name, err
+}
+
+func (s *connSession) closeIdleConnections() {
+	s.transportMu.Lock()
+	defer s.transportMu.Unlock()
+	for _, entry := range s.transports {
+		entry.transport.CloseIdleConnections()
+	}
+}
+
+// dialRawForTarget 建立到目标端口或上游代理的明文连接；代理建连失败时才可能回退直连。
+func (s *connSession) dialRawForTarget(
+	ctx context.Context,
+	decision config.RouteDecision,
+	host string,
+	port int,
+) (net.Conn, egress, error) {
+	cfg := s.admission.Config
+	timeout := time.Duration(cfg.Limits().DialTimeout)
+	if !decision.Matched {
+		conn, err := s.dialDirect(ctx, host, port)
+		if err != nil {
+			return nil, egress{name: flow.UpstreamDirect}, err
+		}
+		return conn, egress{name: flow.UpstreamDirect}, nil
+	}
+	upstreamConfig, ok := cfg.UpstreamByID(decision.UpstreamID)
+	if !ok {
+		return nil, egress{name: defaultUpstreamName(decision)},
+			fmt.Errorf("路由引用的上游不存在: %s", decision.UpstreamID)
+	}
+	name := decision.UpstreamName
+	if name == "" {
+		name = upstreamConfig.ID
+	}
+	conn, err := upstream.DialTunnel(ctx, upstreamConfig, upstream.Target{Host: host, Port: port}, timeout)
+	if err == nil {
+		return conn, egress{useProxy: true, upstream: upstreamConfig, name: name}, nil
+	}
+	if !decision.FallbackDirect {
+		return nil, egress{name: name}, err
+	}
+	direct, directErr := s.dialDirect(ctx, host, port)
+	if directErr != nil {
+		return nil, egress{name: flow.UpstreamDirect},
+			errors.Join(fmt.Errorf("上游代理失败: %w", err), fmt.Errorf("直连回退失败: %w", directErr))
+	}
+	return direct, egress{name: flow.UpstreamDirect}, nil
+}
+
+func (s *connSession) dialDirect(ctx context.Context, host string, port int) (net.Conn, error) {
+	timeout := time.Duration(s.admission.Config.Limits().DialTimeout)
+	target := s.dest.Addr()
+	if s.mapping != nil {
+		resolved, err := resolveViaMapping(ctx, s.mapping.Server, host, s.admission.Config.FakePrefix(), timeout)
+		if err != nil {
+			return nil, err
+		}
+		target = resolved
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	dialer := &net.Dialer{}
+	conn, err := dialer.DialContext(dialCtx, "tcp", net.JoinHostPort(target.String(), strconv.Itoa(port)))
+	if err != nil {
+		return nil, fmt.Errorf("直连 %s:%d 失败: %w", target, port, err)
+	}
+	return conn, nil
+}
+
+func (s *connSession) upgrade(
+	ctx context.Context,
+	raw net.Conn,
+	verifyHost string,
+	nextProtos []string,
+	used egress,
+) (*tls.Conn, error) {
+	if s.admission.Upgrader == nil {
+		_ = raw.Close()
+		return nil, errors.New("缺少上游 TLS 校验器")
+	}
+	timeout := time.Duration(s.admission.Config.Limits().DialTimeout)
+	handshakeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	_ = raw.SetDeadline(time.Now().Add(timeout))
+	fetch := func(callCtx context.Context, rawURL string) ([]byte, error) {
+		return s.fetchAIA(callCtx, used, rawURL)
+	}
+	conn, err := s.admission.Upgrader.Handshake(handshakeCtx, raw, verifyHost, nextProtos, fetch)
+	if err != nil {
+		_ = raw.Close()
+		return nil, err
+	}
+	if conn == nil {
+		_ = raw.Close()
+		return nil, errors.New("上游 TLS 校验器未返回连接")
+	}
+	_ = conn.SetDeadline(time.Time{})
+	return conn, nil
+}

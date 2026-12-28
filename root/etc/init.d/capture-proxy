@@ -1,0 +1,73 @@
+#!/bin/sh /etc/rc.common
+
+USE_PROCD=1
+START=90
+STOP=10
+
+PROG=/usr/bin/capture-proxy
+GUARD_STATE=/var/run/capture-proxy/guard-state.json
+MANAGER_STOP_WAIT_SECONDS=25
+GUARD_CLEANUP_WAIT_SECONDS=15
+# procd 默认终止等待短于 manager 内部停止预算与脚本清理等待，需显式放宽并留余量。
+TERM_TIMEOUT_SECONDS=20
+
+service_name() {
+	local target
+	target="$(readlink "$initscript" 2>/dev/null)"
+	basename "${target:-$initscript}"
+}
+
+manager_pid_running() {
+	local path cmd
+	for path in /proc/[0-9]*; do
+		[ -r "$path/cmdline" ] || continue
+		cmd="$(tr '\0' ' ' < "$path/cmdline" 2>/dev/null)"
+		case "$cmd" in
+			"$PROG run"|"$PROG run "*|*/capture-proxy\ run|*/capture-proxy\ run\ *)
+				return 0
+				;;
+		esac
+	done
+	return 1
+}
+
+start_service() {
+	procd_open_instance manager
+	procd_set_param command "$PROG" run
+	procd_set_param respawn 3600 5 5
+	procd_set_param term_timeout "$TERM_TIMEOUT_SECONDS"
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_set_param limits nofile="4096 4096"
+	procd_close_instance
+
+	procd_open_instance guard
+	procd_set_param command "$PROG" guard
+	procd_set_param respawn 3600 5 0
+	procd_set_param term_timeout "$TERM_TIMEOUT_SECONDS"
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+stop_service() {
+	local name i
+	name="$(service_name)"
+
+	# 先停 manager，等待它撤销 nft、恢复 sysctl 并写出停止心跳；guard 继续监视直到 manager 退出。
+	procd_kill "$name" manager
+	i=0
+	while [ "$i" -lt "$MANAGER_STOP_WAIT_SECONDS" ] && manager_pid_running; do
+		sleep 1
+		i=$((i + 1))
+	done
+
+	# manager 未能完成清理时会保留 guard 状态文件；此时等 guard 重试清理（带上限）再停 guard。
+	i=0
+	while [ "$i" -lt "$GUARD_CLEANUP_WAIT_SECONDS" ] && [ -e "$GUARD_STATE" ]; do
+		sleep 1
+		i=$((i + 1))
+	done
+
+	procd_kill "$name" guard
+}

@@ -1,0 +1,90 @@
+{
+	"admin/capture-proxy": {
+		"title": "抓包代理",
+		"order": 60,
+		"action": {
+			"type": "alias",
+			"path": "admin/capture-proxy/overview"
+		},
+		"depends": {
+			"acl": [ "luci-capture-proxy" ]
+		}
+	},
+	"admin/capture-proxy/overview": {
+		"title": "概览",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "capture-proxy/overview"
+		},
+		"depends": {
+			"acl": [ "luci-capture-proxy" ]
+		}
+	},
+	"admin/capture-proxy/devices": {
+		"title": "设备",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "capture-proxy/devices"
+		},
+		"depends": {
+			"acl": [ "luci-capture-proxy" ]
+		}
+	},
+	"admin/capture-proxy/flows": {
+		"title": "Flows",
+		"order": 30,
+		"action": {
+			"type": "view",
+			"path": "capture-proxy/flows"
+		},
+		"depends": {
+			"acl": [ "luci-capture-proxy" ]
+		}
+	},
+	"admin/capture-proxy/upstreams": {
+		"title": "上游与路由",
+		"order": 40,
+		"action": {
+			"type": "view",
+			"path": "capture-proxy/upstreams"
+		},
+		"depends": {
+			"acl": [ "luci-capture-proxy" ]
+		}
+	},
+	"admin/capture-proxy/plugins": {
+		"title": "插件",
+		"order": 50,
+		"action": {
+			"type": "view",
+			"path": "capture-proxy/plugins"
+		},
+		"depends": {
+			"acl": [ "luci-capture-proxy" ]
+		}
+	},
+	"admin/capture-proxy/settings": {
+		"title": "设置",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "capture-proxy/settings"
+		},
+		"depends": {
+			"acl": [ "luci-capture-proxy" ]
+		}
+	},
+	"admin/capture-proxy/diagnose": {
+		"title": "诊断",
+		"order": 70,
+		"action": {
+			"type": "view",
+			"path": "capture-proxy/diagnose"
+		},
+		"depends": {
+			"acl": [ "luci-capture-proxy" ]
+		}
+	}
+}

@@ -1,0 +1,249 @@
+# 管理接口
+
+管理面只监听本机 Unix 套接字，不暴露 LAN HTTP 端口。配置、运行时状态与事务语义见代码：
+
+- `internal/manager/rpc.go`：协议、方法与 HTTP 状态映射。
+- `internal/manager/status.go`：`status` 响应结构。
+- `internal/manager/apply.go`：配置应用事务与错误码。
+- `internal/manager/diagnose.go`：诊断输入与输出。
+- `internal/config/types.go`：完整配置结构。
+
+## 1. 传输与包装
+
+- 套接字默认 `/var/run/capture-proxy/manager.sock`，目录权限 `0700`，套接字权限 `0600`。
+- 请求为 `POST /rpc`，`Content-Type: application/json`，请求体上限 `8 MiB`。
+- 外层请求：
+
+```json
+{
+  "method": "apply_config",
+  "params": {}
+}
+```
+
+- 成功响应始终为：
+
+```json
+{"result": {}}
+```
+
+- 失败响应为：
+
+```json
+{"error": {"code": "revision_conflict", "message": "...", "details": {}}}
+```
+
+HTTP 状态码用于粗粒度区分，调用方应以 `error.code` 为准。映射关系：
+
+| code | HTTP |
+|---|---|
+| `bad_request`、`invalid_config`、`method_not_found` | 400 |
+| `not_found` | 404 |
+| `revision_conflict`、`risk_acknowledgement_required` | 409 |
+| `not_ready` | 503 |
+| `upstream_test_failed` | 502 |
+| `apply_failed`、`internal_error` | 500 |
+
+配置写入会校验已知字段，未知字段被拒绝。`get_config` 返回完整配置；`apply_config` 必须提交完整配置，不支持局部补丁。
+
+## 2. 方法
+
+### `status`
+
+无参数。返回 `Status`：
+
+- 版本、修订号、全局捕获开关、构建 tag、监听地址、LAN 接口。
+- CA 指纹与证书时间。
+- nft 是否已应用、规则统计、最近错误、QUIC 拒绝计数。
+- 监听器数量、fake 映射条数（`mapping_count`）与存在租约的设备数（`lease_count`）；设备项内的 `lease_count` 是该设备租约条数。
+- 设备运行时列表、插件可用性与命中/失败计数。
+- 风险列表：`emudhra_disabled`、`unsafe_compat`。
+- 计数器快照、连接数、上次配置应用结果。
+
+### `get_config`
+
+无参数。返回：
+
+```json
+{"revision": 1, "config": {}}
+```
+
+`config` 是脱敏副本。上游 `password` 字段不返回（`omitempty`，按空处理）；`password_set=true` 表示服务端仍保存着旧密码。eMudhra 的 leaf SPKI `pin_sha256` 是公开校验值，不脱敏并随配置返回。插件数据是只读文件，不在此处返回。
+
+### `apply_config`
+
+参数：
+
+```json
+{
+  "expected_revision": 1,
+  "config": {},
+  "risk_acknowledged": false
+}
+```
+
+行为：
+
+1. `expected_revision` 必须等于当前版本，否则 `revision_conflict`，`details.current_revision` 给出当前值。
+2. 归一化、回填密码、分配新增设备槽位并编译配置。
+3. 若本次关闭了设备的 eMudhra 默认安全基线，且未确认风险，返回 `risk_acknowledgement_required`，`details.devices` 列出涉及设备。
+4. 绑定新增监听器、扩展 LAN sysctl、保存候选配置、开启 fake 映射事务、生成并应用 nft。
+5. 任一步失败则回滚映射、配置文件、sysctl 与新增监听器，并保留旧运行时；回滚错误会包装在错误响应的 `message` 中，`details` 仅用于 `revision_conflict` 与 `risk_acknowledgement_required`。
+
+成功返回：
+
+```json
+{"revision": 2, "config": {}}
+```
+
+错误 `details` 可能包含包装后的回滚错误。密码提交规则：
+
+- 保留旧密码：保持 `password` 为空且 `password_set=true`。
+- 设置新密码：提交非空 `password`。
+- 清除密码：`password` 为空且 `password_set=false`。
+- 给不存在的旧上游，或给旧配置中本来没有密码的上游声明 `password_set=true`，会被拒绝。
+
+### `list_flows`
+
+参数对应 `flow.Query`，所有字段可省略：
+
+```json
+{
+  "device_mac": "aa:bb:cc:dd:ee:01",
+  "host": "example.com",
+  "upstream": "direct",
+  "since": "2026-01-01T00:00:00Z",
+  "until": "2026-01-02T00:00:00Z",
+  "offset": 0,
+  "limit": 100
+}
+```
+
+- `since` 包含，`until` 不包含，时间格式为 RFC 3339。
+- `limit` 省略或非正时使用默认值 100，上限 100。
+- `device_mac` 与 `host` 精确匹配并忽略大小写；`upstream` 精确匹配。
+
+返回：
+
+```json
+{"flows": []}
+```
+
+`flows` 的每个元素是轻量列表视图，只包含：
+
+`id`、`device_mac`、`protocol`、`host_source`、`host`、`method`、`path`、`status`、`duration_ms`、`request_bytes`、`response_bytes`、`upstream`、`started_at`、`completed_at`、`error`。
+
+列表不包含 `request_headers`、`response_headers`、`request_body_sample`、`response_body_sample` 与 `route_id`，并对 `host`、`method`、`path`、`upstream`、`error` 等摘要文本按列表上限截断，避免大字段进入列表；需要完整文本、头部、正文样本或路由时用 `get_flow` 按 ID 读取。
+
+### `get_flow`
+
+参数：
+
+```json
+{"id": "f-..."}
+```
+
+按 Flow ID 返回完整 flow：
+
+```json
+{"flow": {}}
+```
+
+- `id` 为空或只含空白字符时返回 `bad_request`（HTTP 400）。
+- Flow 不存在时返回 `not_found`（HTTP 404）；不对 ID 格式做额外限制。
+- `flow` 包含列表视图字段，以及 `route_id`、`request_headers`、`response_headers`、`request_body_sample`、`response_body_sample`。`request_body_sample`、`response_body_sample` 是字节数组的 JSON base64 编码。
+- `error` 在写入 flow 存储时按错误摘要上限截断；其他字段保持完整值。
+- 完整详情包含头部与样本，其规模受 `proxy.sni_read_limit` 与 `flows.body_sample_max` 的配置校验上限约束；`proxy.sni_read_limit` 同时限制 MITM 上游响应头。上限值见 [设计文档的配置表](capture-plugin-design.md)，默认及最大允许配置下完整详情保持在 ubus 单条消息上限内。
+- 列表分页或过期清理删除记录后，同一 ID 也可能返回 `not_found`。
+
+### `clear_flows`
+
+无参数。成功返回 `{"cleared": true}`。
+
+### `ca_cert`
+
+无参数。成功返回：
+
+```json
+{"pem": "-----BEGIN CERTIFICATE-----...", "fingerprint_sha256": "..."}
+```
+
+只返回根证书公钥材料；私钥永不通过 RPC 返回。
+
+### `diagnose`
+
+参数：
+
+```json
+{
+  "device_mac": "aa:bb:cc:dd:ee:01",
+  "destination_ip": "93.184.216.34",
+  "port": 443,
+  "sni": "example.com",
+  "host": "example.com",
+  "method": "GET",
+  "alpn": ["h2", "http/1.1"],
+  "ech": false
+}
+```
+
+`diagnose` 只模拟当前配置，不访问网络、不改变映射。输出：
+
+- `path`：`close`、`raw`、`mitm_tls`、`mitm_http`、`dns`、`not_captured`。
+- `reason`、`protocol`、`host`、`host_source`、策略命中、捕获开关、ECH。
+- fake 映射是否存在、租约到期时间。
+- 设备启用的插件与预计应用插件。
+- 上游路由选择。
+
+对进入 MITM 的连接，最终上游路由以解密后的请求 authority 为准；初始 `route` 字段是按当前可用于分类的 host（SNI、映射或 IP）计算的预判。IPv6 目的地址当前固定返回 `not_captured`。
+
+捕获路径的判断使用与 nft 相同的有效排除集合：LAN 接口 IPv4 子网、本机全部 IPv4 地址与 `network.exclude_cidrs`；目的地址命中时返回 `not_captured`。DNS 端口 53 不受该排除影响，仍按 DNS 路径判断。
+
+### `test_upstream`
+
+参数：
+
+```json
+{"upstream_id": "local", "target_host": "example.com", "target_port": 80}
+```
+
+经指定上游建立到目标的隧道后立即关闭，不发送应用数据。返回上游名称、方案、目标与耗时（毫秒）；失败返回 `upstream_test_failed`，未知上游返回 `not_found`。
+
+### `list_clients`
+
+无参数。合并 `/tmp/dhcp.leases` 与 `/proc/net/arp`，返回：
+
+```json
+{"clients": [{"mac": "...", "ip": "...", "hostname": "...", "sources": ["lease"], "configured": false}]}
+```
+
+`sources` 的取值为 `lease`（DHCP 租约）与 `arp`（ARP 邻居），同时命中时为排序后的两项。任一来源不存在视为空；其他读取错误返回 `internal_error`。
+
+## 3. 命令行与 rpcd
+
+CLI：
+
+```sh
+capture-proxy rpc status
+capture-proxy rpc get_config
+capture-proxy rpc --stdin apply_config < apply.json
+capture-proxy rpc --socket /var/run/capture-proxy/manager.sock list_flows
+capture-proxy rpc get_flow '{"id":"f-..."}'
+```
+
+- 方法名必填；参数可为 JSON 字符串或通过 `--stdin` 提供。
+- 只要收到管理接口的 JSON 响应，应用层错误也以退出码 0 输出，便于 rpcd/LuCI 读取 `error`。
+- 传输失败、参数解析失败或非 JSON 响应返回非 0。
+
+rpcd 包装脚本 `/usr/libexec/rpcd/luci-capture-proxy`：
+
+- `list` 输出方法及参数名。
+- `call <method>` 原样转发标准输入和标准输出，不做 JSON 解析。
+- rpcd 对象名为 `luci-capture-proxy`，ACL 位于 `/usr/share/rpcd/acl.d/luci-capture-proxy.json`。
+
+## 4. 安全边界
+
+- 仅 root 通过本机 Unix 套接字访问；LuCI 侧由 rpcd ACL 控制读写方法。
+- 不记录上游密码；配置日志和错误尽量不包含敏感值。
+- 正文采样只存在于本机 FLOW 存储，大小受配置限制。
+- CA 私钥文件权限 `0600`，目录 `0700`，不进入 RPC 响应。
