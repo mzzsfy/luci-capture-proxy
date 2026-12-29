@@ -338,7 +338,7 @@
 		const generation = viewGeneration;
 		const session = CP.session;
 		function checkCurrent() {
-			if (session !== CP.session || (path === '/api/rpc' && generation !== viewGeneration)) {
+			if (session !== CP.session || ((path === '/api/rpc' || options.viewScoped) && generation !== viewGeneration)) {
 				const error = apiError('cancelled', '页面或会话已变更');
 				error.cancelled = true;
 				throw error;

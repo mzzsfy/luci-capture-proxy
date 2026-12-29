@@ -2,7 +2,7 @@
 
 面向 OpenWrt 24.10 x86_64 的透明 HTTP/TLS 抓包代理，由 manager 托管独立 Web 管理控制台，LuCI 仅保留“基础设置”单页。按 MAC 选择 LAN 设备，为每台设备建立独立的本地代理与 DNS 监听；策略域名进入 MITM，策略外流量原样直通。项目包含 fake-IP DNS、HTTP/1.1 与 HTTP/2、HTTP/1.1 WebSocket、HTTP/HTTPS/SOCKS5 上游代理、按域名路由与回退、bbolt flows、nft 规则、崩溃清理 guard、Unix socket 管理面、独立 Web 控制台、rpcd/LuCI 基础设置、供内网 AI 使用的只读 MCP 端点，以及四个 Go build tag 插件：AIA 补链、eMudhra 安全基线、WebSocket 内容解析与 SSE 事件解析。
 
-当前管理面见 [独立 Web 与精简 LuCI 设计](docs/standalone-web-design.md) 和 [管理接口、错误码与 MCP 契约](docs/management-api.md)。[旧版抓包代理设计](docs/capture-plugin-design.md) 仅作数据面参考，其中的 LuCI 页面、rpcd 方法与证书下载方式已过时。
+当前管理面见 [独立 Web 与精简 LuCI 设计](docs/standalone-web-design.md) 和 [管理接口、错误码与 MCP 契约](docs/management-api.md)；客户端的接入步骤见 [MCP 客户端接入教程](docs/mcp-client-setup.md)。[旧版抓包代理设计](docs/capture-plugin-design.md) 仅作数据面参考，其中的 LuCI 页面、rpcd 方法与证书下载方式已过时。
 
 ## 快速安装
 
@@ -31,9 +31,9 @@ opkg install /tmp/luci-capture-proxy_0.1.0-r1_x86_64.ipk
 2. **确认登录凭据。** 初次启动即使失败，也可能已经保存密码哈希；有哈希时重启不会重新生成或打印密码。等 manager 就绪后刷新 LuCI，进入“抓包代理 → 基础设置”。若日志丢失或忘记密码，在此重置 Web 管理员密码。修改用户名或密码会使所有 Web 会话立即失效。
 3. 在 LuCI“基础设置”点击“打开独立 Web”，用首次日志中的凭据或重置后的凭据登录。LuCI 根据 `get_basic.web_status.bound_listen` 和当前 LuCI 主机生成入口；Web 未运行、实际监听地址无效，或仅监听回环而 LuCI 主机不是回环时，页面显示原因而不提供链接。控制台默认监听所有接口，使用 HTTP 明文，务必将访问限制在可信网络内。
 4. 在独立 Web 设置页的“网络”区块确认 LAN 接口，在“设备”页添加获授权的终端 MAC 和策略域名；按需在“上游与路由”页配置上游代理与域名路由，在“设置”页调整 DNS、捕获端口、资源限制、Flows、插件默认值等业务选项。
-5. 从已登录的独立 Web“概览”或“设置”页下载 CA 根证书，通过可信渠道分发给相关客户端，安装并设为受信根。iOS 还需在证书信任设置中手动开启完全信任；Android 7 及以上默认不信任用户 CA，需要应用自身配置或其他前提。
+5. 从已登录的独立 Web“概览”或“设置”页下载 CA 根证书，或打开页面上的“扫码下载 CA 根证书”，用手机扫描短时二维码下载。二维码链接只用于下载根证书，手机需能访问当前控制台使用的 LAN 地址；链接到期、重新生成二维码、退出登录、Web 凭据变更或重启 manager 后失效。下载后通过可信渠道分发给相关客户端，安装并设为受信根。iOS 还需在证书信任设置中手动开启完全信任；Android 7 及以上默认不信任用户 CA，需要应用自身配置或其他前提。
 6. 确认客户端已信任 CA 后，回到 LuCI“基础设置”启用全局捕获并保存。
-7. 在“Flows”页确认请求记录，在“诊断”页模拟某次连接的分类和路由结果。需要让内网 AI 分析已捕获请求时，在独立 Web 设置页的“MCP 只读分析”区块启用 MCP，设置监听地址与访问令牌并保存；启用状态或监听地址变更后按页面提示重启服务。默认只监听本机回环；局域网 AI 直连需显式改为路由器 LAN IP 或通配 IPv4 地址，并自行限制防火墙来源。
+7. 在“Flows”页确认请求记录，在“诊断”页模拟某次连接的分类和路由结果。需要让内网 AI 分析已捕获请求时，在独立 Web 设置页的“MCP 只读分析”区块启用 MCP，设置监听地址与访问令牌并保存；启用状态或监听地址变更后按页面提示重启服务。默认只监听本机回环；局域网 AI 直连需显式改为路由器 LAN IP 或通配 IPv4 地址，并自行限制防火墙来源。设置页内提供可复制的接入教程，完整步骤与排错见 [MCP 客户端接入教程](docs/mcp-client-setup.md)。
 
 如路由器没有安装 `luci-base`、`rpcd`，IPK 的依赖会要求补装。IPK 依赖：`luci-base`、`rpcd`、`kmod-nft-core`、`kmod-nft-nat`、`nftables-json`、`ca-bundle`。
 
@@ -71,7 +71,7 @@ opkg remove luci-capture-proxy
 - 运行时加载 Go 插件、脚本插件、JS 插件；
 - MCP 写操作、脚本执行、配置/证书管理、resources、prompts 与 stdio 传输；MCP 不按设备或域名分权；
 - MCP 自带 TLS 终止或反向代理；MCP 端点只提供明文 HTTP；
-- 证书 pinning 绕过、CA 在线轮换、匿名证书下载端点。页面下载需登录独立 Web；本机 root 也可经 Unix socket 调用 `ca_cert` 读取根证书。
+- 证书 pinning 绕过、CA 在线轮换、无凭证的匿名证书下载端点。页面下载需登录独立 Web；扫码下载使用登录后签发、短时有效的下载链接，仅返回 CA 根证书。本机 root 也可经 Unix socket 调用 `ca_cert` 读取根证书。
 
 ## 构建与测试
 
@@ -157,19 +157,21 @@ manager 启动时在抓包核心与 Unix socket 管理 RPC 之后启动内嵌的
 - 页面：登录后提供概览、设备、上游与路由、Flows、插件、诊断与设置。设置页承载网络、DNS、代理/捕获端口、资源限制、Flows、插件默认值与 MCP；捕获总开关与 Web 凭据只在 LuCI 基础设置中修改。未登录时只显示登录页，所有管理数据都经认证 API 读取。
 - 登录与会话：首次启动无密码哈希时生成随机管理员密码，仅在本次启动日志打印一次，配置只保存 bcrypt 哈希，没有默认明文密码；之后可在 LuCI 基础设置中修改或重置。管理员用户名或密码变化会使所有 Web 会话立即失效；会话只保存在 manager 内存，重启即全部失效。登录失败按远端地址限流，达到上限后返回 429 与 `Retry-After`，用户名错误与密码错误返回同一错误且耗时相近。
 - API：`GET /` 与 `GET /assets/*` 提供应用壳与内嵌静态资源，无需登录且无目录列表；`GET /api/session` 查询会话；`POST /api/login` 登录；`POST /api/logout` 退出；`POST /api/rpc` 在会话 Cookie 与 `X-CSRF-Token` 校验后调用完整管理 RPC。认证错误使用 JSON 错误包。会话 Cookie 使用 `HttpOnly`、`SameSite=Strict`、`Path=/`，因 HTTP 不设置 `Secure`。接口不返回 CORS 允许头，依赖同源页面与 CSRF 令牌；响应带 CSP、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer` 与 `Cache-Control: no-store`。完整接口与错误码见管理接口文档。
-- 证书：已登录的概览或设置页经 `/api/rpc` 调用 `ca_cert` 下载 CA 根证书。本机 root 可通过 Unix socket 执行 `capture-proxy rpc ca_cert` 读取证书 PEM 与指纹。rpcd 不提供该方法，也没有匿名下载端点。
+- 证书：已登录的概览或设置页经 `/api/rpc` 调用 `ca_cert` 下载 CA 根证书，也可点击“扫码下载 CA 根证书”，由 `POST /api/certificate/qr` 生成短时下载链接与二维码。手机扫描后用 `GET /api/certificate/<token>` 下载 PEM，该请求不依赖 Cookie/CSRF，但只返回 CA 根证书，不提供任何管理方法；无效、过期、重新申请、退出登录、Web 凭据变更或重启 manager 后的链接统一返回 404。二维码响应包含带下载凭证的短时地址，不包含证书正文；服务端日志不记录凭证或证书正文。本机 root 可通过 Unix socket 执行 `capture-proxy rpc ca_cert` 读取证书 PEM 与指纹。rpcd 不提供该方法，也没有无凭证的匿名下载端点。
 
 ### MCP 只读分析
 
 MCP 是独立于管理 RPC 的可选只读 HTTP 端点，配置键为 `mcp.enabled`、`mcp.listen`、`mcp.token` 与只写回显标记 `mcp.token_set`。默认关闭且仅监听回环地址；监听地址必须是 IPv4 `host:port`。启用时必须设置令牌，令牌只写入配置，`get_config` 只返回 `token_set`；令牌至少为 `config.MinMCPTokenBytes` 个 RFC 6750 b64token 字符。
 
+完整接入步骤、Claude Code/Cursor/DSH Connectors 示例和排错见 [MCP 客户端接入教程](docs/mcp-client-setup.md)；设置页的“MCP 接入教程”也会根据当前监听地址生成可复制的地址与配置。
+
 传输为无状态 Streamable HTTP，只接受 `POST /mcp`，返回 JSON，不提供 GET SSE；其他方法返回 405，未知路径返回 404，鉴权失败返回 401 与 `WWW-Authenticate: Bearer`。客户端 POST 还必须带 `Accept: application/json, text/event-stream`（MCP SDK 通常自动处理），否则 Streamable HTTP 校验返回 400。端点只暴露一个只读工具 `flows`，`action=list` 返回不含头部、正文与协议内容的轻量摘要，`action=get` 按 ID 返回头部、路由信息、正文样本与 `protocol_content` 数组。正文与协议内容只返回符合文本阈值且未压缩的 UTF-8 文本；压缩或二进制内容不返回 `text`，只返回 `encoding`、`sample_bytes`、`sample_truncated` 与 `text_truncated`（false）元数据。`get` 可用 `body_bytes` 调整请求、响应各自与协议内容合计的文本预算，完整契约见 [管理接口文档](docs/management-api.md)。
 
-令牌轮换和关闭 MCP 在 `apply_config` 成功后立即生效；启用状态或监听地址变更需要重启 manager 才能重建/释放监听。`status.mcp` 返回运行时监听、最近错误与 `restart_required`，独立 Web 设置页同步展示。MCP 监听绑定失败只记录日志，不阻止抓包核心启动。独立 Web 设置页经已认证的 `/api/rpc`、LuCI 基础设置经 rpcd 的 `apply_basic` 读写配置，MCP 本身不提供管理写操作。
+当 MCP 运行监听已与配置一致时，令牌轮换在 `apply_config` 成功后立即影响鉴权；停用 MCP 立即拒绝请求，但启用状态或监听地址变更需要重启 manager 才能重建/释放监听。启用 MCP 时不能清空令牌，须先停用并保存。`status.mcp` 返回运行时监听、最近错误与 `restart_required`，独立 Web 设置页同步展示。MCP 监听绑定失败只记录日志，不阻止抓包核心启动。独立 Web 设置页经已认证的 `/api/rpc`、LuCI 基础设置经 rpcd 的 `apply_basic` 读写配置，MCP 本身不提供管理写操作。
 
-在支持 Streamable HTTP 的 AI 客户端中新增 MCP 服务器。URL 形状为 `http://<路由器 LAN IPv4>:<端口>/mcp`，端口取 `mcp.listen`；主机必须填 AI 所在机器可达的路由器 LAN IPv4（例如占位地址 `192.0.2.10`），不能填监听通配地址 `0.0.0.0`；只有 AI 与路由器同机时才用 `127.0.0.1`。
+在支持 Streamable HTTP 的 AI 客户端中新增 MCP 服务器。URL 形状为 `http://<路由器 LAN IPv4>:<端口>/mcp`，端口取 `mcp.listen`；主机必须填 AI 所在机器可达的路由器 LAN IPv4（例如占位地址 `192.0.2.10`），不能填监听通配地址 `0.0.0.0`；只有 AI 与路由器同机时才用 `127.0.0.1`。重启 manager 的命令为 `/etc/init.d/capture-proxy restart`；重启会清空 Web 会话，已有证书二维码链接也会失效。
 
-认证使用 `Authorization: Bearer <令牌>`。客户端若提供“Bearer 令牌”字段，只填原始令牌；若改用自定义请求头，才填完整的 `Authorization: Bearer <令牌>`，两种方式不要同时使用，也不要重复添加前缀。DSH Connectors 中，自定义服务器的连接方式选择 URL（对应配置 `streamable-http`），认证选择“Bearer 令牌”并填原始令牌；只有没有该认证选项时才选择“无认证”并添加完整请求头。具体地址、端口和令牌不要写入共享脚本或文档。
+认证使用 `Authorization: Bearer <令牌>`。客户端若提供“Bearer 令牌”字段，只填原始令牌；若改用自定义请求头，才填完整的 `Authorization: Bearer <令牌>`，两种方式不要同时使用，也不要重复添加前缀。DSH 连接器（Connectors）中，在“插件”页的“连接器”标签添加 MCP 服务器（若未显示，先在“实验性插件”下启用“连接器”），连接方式选择 URL，认证选择“Bearer 令牌”并填原始令牌；只有认证选择“无”时才添加完整请求头。保存后用“测试连接”确认工具数为 1。具体地址、端口和令牌不要写入共享脚本或文档。
 
 ## TLS 插件数据边界
 
@@ -184,9 +186,9 @@ MCP 是独立于管理 RPC 的可选只读 HTTP 端点，配置键为 `mcp.enabl
 - 管理 RPC 入口为：本机 Unix socket（目录 `0700`、socket `0600`，仅 root）、独立 Web 的已认证 `POST /api/rpc`（会话 Cookie + CSRF，HTTP 明文）与 rpcd/LuCI 的 `get_basic`/`apply_basic` 白名单；完整业务方法只经前两者。MCP 是单独启用的只读 HTTP 端点，不提供管理 RPC；默认只监听回环，局域网直连需显式修改并自行设置防火墙来源限制。
 - Web 管理员密码只以 bcrypt 哈希保存在配置 `web` 中。配置与基础设置接口用 `password_set` 表示密码设置状态，不回显哈希或明文。启动时若没有哈希才生成随机密码，仅在本次启动日志打印一次，没有默认明文密码。Web 控制台为 HTTP 明文，默认监听所有接口，不得暴露到不可信网络；修改管理员用户名或密码会使所有 Web 会话失效。
 - 上游密码与 MCP 令牌都只写不读；配置和 CA 私钥目录仅 root 可访问。二者均以明文保存在 `/etc/capture-proxy/config.json`（`0600`），依赖文件权限保护，备份时应按敏感文件处理。
-- MCP 令牌缺失、错误或访问已关闭时统一 401；令牌可读取全部已捕获 flow 的头部与正文样本，没有按设备/域名分权。MCP 无 TLS，Bearer 令牌在 HTTP 明文传输，只应在可信内网使用；泄漏后应立即轮换或清除令牌并关闭 MCP，`status.mcp` 提示是否需要重启释放监听。
+- MCP 令牌缺失、错误或访问已关闭时统一 401；令牌可读取全部已捕获 flow 的头部与正文样本，没有按设备/域名分权。MCP 无 TLS，Bearer 令牌在 HTTP 明文传输，只应在可信内网使用；泄漏后应立即轮换令牌，或停用 MCP 并按需清除令牌，`status.mcp` 提示是否需要重启释放监听。
 - flows 正文样本默认上限 64 KiB，同时按该数值提供独立的协议内容总数据预算；协议内容记录数受 `plugin.MaxCaptureRecords` 限制，WebSocket 双向各分得约一半数据与记录预算。样本、协议内容与保留期受配置校验约束，协议内容与正文样本处于同一隐私边界；请按隐私要求调整或清空。只记录策略命中且进入 MITM 的请求。
-- 不改变系统根证书库；客户端必须主动信任本插件 CA。CA 仅本地生成，私钥不通过 RPC/UI 返回；CA 根证书只在已认证的独立 Web 控制台或本机 Unix socket 取得，不提供匿名下载端点。
+- 不改变系统根证书库；客户端必须主动信任本插件 CA。CA 仅本地生成，私钥不通过 RPC/UI 返回；CA 根证书只在已认证的独立 Web 控制台或本机 Unix socket 取得，或通过登录后签发的短时下载链接经手机下载。下载链接仅返回 CA 根证书，到期、重新生成、退出登录、凭据变更或重启 manager 后失效，不提供无凭证的开放下载端点。
 - eMudhra 默认拒绝是安全基线；关闭操作需要风险确认，概览页通过 `status.risks` 持续显示风险状态，配置应用和启动加载风险配置时记录 warning 日志。
 
 ## 已验证范围
@@ -194,13 +196,14 @@ MCP 是独立于管理 RPC 的可选只读 HTTP 端点，配置键为 `mcp.enabl
 独立 Web 与 LuCI 基础设置的验证范围：
 
 - Go 1.23（Linux 容器）下四个官方 tags 的全仓 `go test -race -p 1` 与 `go vet` 通过。
-- `node scripts/test-ui.mjs` 覆盖独立 Web 登录门禁、会话失效、模态框、七个业务页、自动刷新与暂停、跨标签页常用筛选、跨页统计、请求对比及弹窗乱序、LuCI 基础设置保存与版本冲突，以及菜单、rpcd 和 ACL 白名单。
-- 有头浏览器验证了独立 Web 登录、错误密码与限流、会话过期后重新登录、退出、七页导航、设备删除确认、键盘焦点、设置保存与窄屏布局。
+- `node scripts/test-ui.mjs` 覆盖独立 Web 登录门禁、会话失效、模态框、七个业务页、自动刷新与暂停、跨标签页常用筛选、跨页统计、请求对比及弹窗乱序、证书扫码入口与回环/异常响应处理、MCP 教程地址推导与复制回退、LuCI 基础设置保存与版本冲突，以及菜单、rpcd 和 ACL 白名单。
+- 有头浏览器验证了独立 Web 登录、错误密码与限流、会话过期后重新登录、退出、七页导航、设备删除确认、键盘焦点、设置保存与窄屏布局；在通配监听的临时 manager 上经 LAN 地址验证了二维码弹窗、二维码内容解码、无 Cookie 证书下载、非安全上下文复制回退、关闭弹窗焦点恢复，以及 MCP 接入教程的地址、示例与窄屏布局。
 - 使用安装包和合成记录，在浏览器中验证了 LuCI 基础设置读取、重置密码、用新凭据登录独立 Web、跨页关键字查询、组合过滤、页内排序、P95、瀑布图、JSON 原文切换及长详情键盘滚动。LuCI 采用原版 Bootstrap 主题；测试容器只为缺失的系统板卡信息提供了模拟 `system.board` 响应，基础设置经真实 rpcd、ubus 和 manager 读写。
 - 在合成会话上验证了 Flows 两条请求对比：实际勾选两条后弹窗展示状态、请求头与 JSON 正文的增删差异，相同的响应头折叠，勾选第三条被拦截，查询会清空选择；360px 视口下页面不横溢且表格可内部滚动。
 - 在 OpenWrt 24.10.0 x86_64 rootfs 中用 opkg 安装 IPK，确认仅安装 LuCI 基础设置页，rpcd/ubus 仅注册 `get_basic` 和 `apply_basic`，旧业务调用被拒绝。用首次启动日志中的随机密码登录，验证静态资源与响应头、匿名访问限制、会话和 CSRF 校验，并经已认证 Web `/api/rpc` 调用 `flow_stats` 确认统计字段返回。经 `apply_basic` 重置密码后，旧会话和旧密码失效，新密码可登录，注销后会话失效。
 - 同一 rootfs 中启用捕获并配置设备，验证 manager 启动、四个官方 tag、LAN 网段排除、网关诊断、MAC 规范化、真实 nft 表及 `route_localnet` 的设置和还原、正常停止与 SIGKILL 后 guard 清理。MCP 无令牌返回 401，带令牌完成初始化与 `tools/list`，只暴露只读的 `flows`，GET 返回 405。
 - IPK 解包检查：control 字段、control scripts、数据归档条目和权限正确；二进制、init、rpcd 包装为可执行，数据与视图为 `0644`。
+- 重建 IPK 并确认嵌入二进制的 Web 资源包含证书二维码路由与扫码入口、MCP 接入教程及其设置页示例。
 
 代理与分析功能的测试覆盖及既有联调记录：
 

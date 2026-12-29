@@ -90,6 +90,7 @@ func newTestWeb(t *testing.T) (*Server, *rpcRecorder, *testClock, string) {
 		Username:     testWebUsername,
 		PasswordHash: hash,
 		RPC:          rpc,
+		Certificate:  func() ([]byte, error) { return []byte(testCertificatePEM), nil },
 		Now:          clock.Now,
 	})
 	if err != nil {
@@ -219,6 +220,9 @@ func TestNew_RejectsIncompleteOptions(t *testing.T) {
 	}
 	if _, err := New(Options{PasswordHash: hash, RPC: rpc}); err == nil {
 		t.Fatal("缺少用户名时应拒绝")
+	}
+	if _, err := New(Options{Username: testWebUsername, PasswordHash: hash, RPC: rpc}); err == nil {
+		t.Fatal("缺少 CA 根证书读取器时应拒绝")
 	}
 }
 

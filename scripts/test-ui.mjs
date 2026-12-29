@@ -1911,6 +1911,255 @@ await test('设置页 MCP：令牌只写不回显、生成/清空、无令牌拒
 	assert.match(saveOptions[3].options.successMessage, /MCP 启用或监听地址变更需重启/);
 });
 
+await test('证书扫码：入口、二维码、有效时间与无登录下载说明', async function() {
+	const link = 'http://192.168.1.1:9876/api/certificate/token-value';
+	const qrPNG = 'data:image/png;base64,AAAA';
+	const env = createViewEnv({
+		view: 'overview',
+		hostname: '192.168.1.1',
+		respond: function(record) {
+			if (record.url !== '/api/certificate/qr')
+				return Promise.reject(new Error('未预期的请求: ' + record.url));
+			return Promise.resolve(jsonResponse(200, {
+				url: link,
+				qr_png: qrPNG,
+				expires_at: '2099-01-01T00:00:00Z'
+			}));
+		}
+	});
+	env.CP.session = { authenticated: true, username: 'admin', csrf: 'csrf-test' };
+	const modals = stubModal(env, null);
+	const view = makeView(env, 'overview');
+	const root = view.render({ status: { ca: {} } });
+	const button = findButtonByText(root, '扫码下载 CA 根证书');
+	assert.ok(button, '概览缺少扫码下载证书入口');
+	click(button);
+	await settle(6);
+
+	assert.equal(env.fetchCalls.length, 1);
+	assert.equal(env.fetchCalls[0].url, '/api/certificate/qr');
+	assert.equal(env.fetchCalls[0].init.method, 'POST');
+	assert.equal(env.fetchCalls[0].init.headers['X-CSRF-Token'], 'csrf-test');
+	assert.deepEqual(env.fetchCalls[0].body, {});
+	assert.equal(modals.length, 1);
+	assert.equal(modals[0].title, '扫码下载 CA 根证书');
+	const modalText = textOf(modals[0].content);
+	assert.ok(modalText.indexOf(link) >= 0, '弹窗应显示可复制的下载地址');
+	assert.ok(modalText.indexOf('局域网') >= 0 && modalText.indexOf('iOS') >= 0 &&
+		modalText.indexOf('Android') >= 0, '弹窗应说明扫码网络前提与平台信任要求');
+	assert.ok(modalText.indexOf('到期') >= 0, '弹窗应说明短时有效时间');
+	const image = findElement(modals[0].content, function(el) { return el.localName === 'img'; });
+	assert.ok(image, '弹窗缺少二维码图像');
+	assert.equal(image.getAttribute('src'), qrPNG);
+	assert.ok(String(image.getAttribute('alt')).indexOf('二维码') >= 0);
+
+	const settings = createSettingsEnv();
+	settings.view.store = {
+		status: {},
+		config: makeSettingsConfig(),
+		revision: 1
+	};
+	const settingsNodes = settings.view.build();
+	assert.ok(findButtonByText(settingsNodes, '扫码下载 CA 根证书'), '设置页缺少扫码下载证书入口');
+});
+
+await test('证书扫码：回环地址不申请不可达链接，异常响应不弹二维码', async function() {
+	const loopback = createViewEnv({
+		view: 'overview',
+		hostname: '127.0.0.1',
+		respond: function() {
+			return Promise.resolve(jsonResponse(200, {
+				url: 'http://127.0.0.1:9876/api/certificate/token',
+				qr_png: 'data:image/png;base64,AAAA',
+				expires_at: '2099-01-01T00:00:00Z'
+			}));
+		}
+	});
+	loopback.CP.session = { authenticated: true, username: 'admin', csrf: 'csrf-test' };
+	const loopbackModals = stubModal(loopback, null);
+	const loopbackNotifications = recordNotifications(loopback);
+	const loopbackView = makeView(loopback, 'overview');
+	const loopbackRoot = loopbackView.render({ status: { ca: {} } });
+	const loopbackButton = findButtonByText(loopbackRoot, '扫码下载 CA 根证书');
+	assert.ok(loopbackButton, '概览缺少扫码下载证书入口');
+	click(loopbackButton);
+	await settle(6);
+	assert.equal(loopback.fetchCalls.length, 0, '回环地址不应申请手机无法访问的下载链接');
+	assert.equal(loopbackModals.length, 0);
+	assert.ok(loopbackNotifications.some(function(item) {
+		return item.type === 'error' && item.message.indexOf('局域网') >= 0;
+	}), '回环地址应提示改用局域网地址');
+
+	const malformed = createViewEnv({
+		view: 'overview',
+		respond: function() {
+			return Promise.resolve(jsonResponse(200, {
+				url: 'http://192.168.1.1:9876/api/certificate/token',
+				qr_png: 'not-an-image',
+				expires_at: '2099-01-01T00:00:00Z'
+			}));
+		}
+	});
+	malformed.CP.session = { authenticated: true, username: 'admin', csrf: 'csrf-test' };
+	const malformedModals = stubModal(malformed, null);
+	const malformedNotifications = recordNotifications(malformed);
+	const malformedView = makeView(malformed, 'overview');
+	const malformedRoot = malformedView.render({ status: { ca: {} } });
+	const malformedButton = findButtonByText(malformedRoot, '扫码下载 CA 根证书');
+	assert.ok(malformedButton, '概览缺少扫码下载证书入口');
+	click(malformedButton);
+	await settle(6);
+	assert.equal(malformedModals.length, 0, '无效二维码响应不应打开弹窗');
+	assert.ok(malformedNotifications.some(function(item) { return item.type === 'error'; }));
+	assert.equal(malformedButton.disabled, false, '失败后应恢复按钮可用');
+});
+
+await test('证书扫码：切页后迟到的二维码响应不打开弹窗', async function() {
+	let release = null;
+	const env = createViewEnv({
+		view: 'overview',
+		respond: function() {
+			return new Promise(function(resolve) { release = resolve; });
+		}
+	});
+	env.CP.session = { authenticated: true, username: 'admin', csrf: 'csrf-test' };
+	const modals = stubModal(env, null);
+	const view = makeView(env, 'overview');
+	const root = view.render({ status: { ca: {} } });
+	const button = findButtonByText(root, '扫码下载 CA 根证书');
+	assert.ok(button, '概览缺少扫码下载证书入口');
+	click(button);
+	await settle(2);
+	assert.equal(env.fetchCalls.length, 1);
+	env.CP.runtime.resetView();
+	release(jsonResponse(200, {
+		url: 'http://192.168.1.1:9876/api/certificate/token',
+		qr_png: 'data:image/png;base64,AAAA',
+		expires_at: '2099-01-01T00:00:00Z'
+	}));
+	await settle(6);
+	assert.equal(modals.length, 0, '已经切页时不得打开旧页面的二维码弹窗');
+});
+
+await test('设置页 MCP 接入教程：可用地址、客户端示例、必备动作与状态提示', function() {
+	const mcp = { enabled: true, listen: '0.0.0.0:8787', token_set: true };
+	const env = createSettingsEnv({ mcp: mcp });
+	env.view.store = {
+		status: { mcp: { running: true, listen: '0.0.0.0:8787', restart_required: false } },
+		config: makeSettingsConfig({ mcp: mcp }),
+		revision: 1
+	};
+	const nodes = env.view.build();
+	const text = textOf(nodes);
+	const endpoint = 'http://192.168.1.1:8787/mcp';
+	const details = findElement(nodes, function(el) { return el.localName === 'details'; });
+	assert.ok(details, '设置页应使用折叠式教程');
+	assert.equal(details.hasAttribute('open'), false, '教程默认不应展开占用设置页');
+	assert.equal(textOf(details.querySelector('summary')).trim(), 'MCP 接入教程');
+	assert.ok(text.indexOf('MCP 接入教程') >= 0);
+	assert.ok(text.indexOf('Streamable HTTP') >= 0);
+	assert.ok(text.indexOf(endpoint) >= 0, '教程应给出可从当前页面推出的 MCP 地址');
+	assert.ok(text.indexOf('claude mcp add --transport http capture-proxy ' + endpoint) >= 0);
+	assert.ok(text.indexOf('--header "Authorization: Bearer <MCP 令牌>"') >= 0);
+	assert.ok(text.indexOf('"mcpServers"') >= 0);
+	assert.ok(text.indexOf('"Authorization": "Bearer <MCP 令牌>"') >= 0);
+	assert.ok(text.indexOf('flows') >= 0 && text.indexOf('list') >= 0 && text.indexOf('get') >= 0);
+	assert.ok(text.indexOf('重启') >= 0 && text.indexOf('防火墙') >= 0);
+	assert.ok(text.indexOf('/etc/init.d/capture-proxy restart') >= 0, '教程应给出可执行的重启命令');
+	assert.ok(text.indexOf('重启后需重新登录') >= 0);
+	assert.ok(text.indexOf('只放行该 AI 或隧道来源地址到该 TCP 端口') >= 0, '教程应说明需要限制来源时的防火墙动作');
+	assert.ok(text.indexOf('连接方式选择 URL') >= 0 && text.indexOf('测试连接') >= 0,
+		'DSH 步骤应使用真实界面字段并提供连接测试');
+	assert.ok(text.indexOf('实验性插件') >= 0, '教程应说明 DSH 连接器默认未启用时的入口');
+	assert.ok(text.indexOf('停用 MCP 立即拒绝请求') >= 0 && text.indexOf('不能清空令牌') >= 0,
+		'教程应分别说明停用、清除令牌和重启的生效条件');
+	assert.ok(text.indexOf('MCP 已停用、监听地址变更后尚未重启') >= 0 &&
+		text.indexOf('已保存令牌不会回显') >= 0, '401 排错应覆盖停用、未重启与无法核对令牌');
+	assert.ok(text.indexOf('已保存的令牌不会回显') >= 0, '教程应明确已保存令牌不可读取');
+	assert.equal(env.view.mcpTokenInput.value, '', '教程不得回显令牌');
+
+	env.view.store.status.mcp = { running: false, restart_required: true, listen: '0.0.0.0:8787' };
+	const stoppedText = textOf(env.view.build());
+	assert.ok(stoppedText.indexOf('当前未监听') >= 0 && stoppedText.indexOf('重启 manager') >= 0,
+		'未监听时教程应提示重启后连接');
+
+	const loopbackEnv = createViewEnv({
+		view: 'settings',
+		hostname: '127.0.0.1',
+		respond: function() { return Promise.resolve(jsonResponse(500, {})); }
+	});
+	loopbackEnv.view = makeView(loopbackEnv, 'settings');
+	loopbackEnv.view.store = {
+		status: { mcp: { running: true, listen: '0.0.0.0:8787', restart_required: false } },
+		config: makeSettingsConfig({ mcp: mcp }),
+		revision: 1
+	};
+	const loopbackText = textOf(loopbackEnv.view.build());
+	assert.ok(loopbackText.indexOf('http://<路由器 LAN IP>:8787/mcp') >= 0,
+		'通配监听且页面在回环地址时，教程应要求替换为 LAN IP');
+	assert.ok(loopbackText.indexOf('替换') >= 0);
+
+	const ipv6Env = createViewEnv({
+		view: 'settings',
+		hostname: '[fd00::1]',
+		respond: function() { return Promise.resolve(jsonResponse(500, {})); }
+	});
+	ipv6Env.view = makeView(ipv6Env, 'settings');
+	ipv6Env.view.store = {
+		status: { mcp: { running: true, listen: '0.0.0.0:8787', restart_required: false } },
+		config: makeSettingsConfig({ mcp: mcp }),
+		revision: 1
+	};
+	const ipv6Text = textOf(ipv6Env.view.build());
+	assert.ok(ipv6Text.indexOf('http://<路由器 LAN IP>:8787/mcp') >= 0,
+		'IPv6 页面主机不能生成 IPv4 监听不可达的地址');
+	assert.ok(ipv6Text.indexOf('IPv4 地址') >= 0 && ipv6Text.indexOf('替换') >= 0);
+});
+
+await test('MCP 教程复制地址与非安全上下文复制回退', async function() {
+	const mcp = { enabled: true, listen: '0.0.0.0:8787', token_set: true };
+	const created = createSettingsEnv({ mcp: mcp });
+	const env = created.env;
+	created.view.store = {
+		status: { mcp: { running: true, listen: '0.0.0.0:8787', restart_required: false } },
+		config: makeSettingsConfig({ mcp: mcp }),
+		revision: 1
+	};
+	const nodes = created.view.build();
+	const clipboardWrites = [];
+	env.window.navigator = {
+		clipboard: {
+			writeText: function(text) {
+				clipboardWrites.push(text);
+				return Promise.resolve();
+			}
+		}
+	};
+	const addressButton = findButtonByText(nodes, '复制地址');
+	assert.ok(addressButton, '教程缺少复制地址按钮');
+	click(addressButton);
+	await settle(4);
+	assert.deepEqual(clipboardWrites, [ 'http://192.168.1.1:8787/mcp' ]);
+	const commandButton = findButtonByText(nodes, '复制 Claude Code 命令');
+	assert.ok(commandButton, '教程缺少复制 Claude Code 命令按钮');
+	click(commandButton);
+	await settle(4);
+	assert.match(clipboardWrites[1], /^claude mcp add --transport http capture-proxy http:\/\/192\.168\.1\.1:8787\/mcp/);
+	assert.ok(clipboardWrites[1].indexOf('--header "Authorization: Bearer <MCP 令牌>"') >= 0);
+	assert.ok(clipboardWrites[1].indexOf('browser-token') < 0, '复制的命令不得包含已保存令牌');
+
+	env.window.navigator = {};
+	let selected = '';
+	env.document.execCommand = function(command) {
+		if (command !== 'copy')
+			return false;
+		selected = env.document.selection;
+		return selected === 'fallback-copy-text';
+	};
+	await env.CP.common.copyText('fallback-copy-text');
+	assert.equal(selected, 'fallback-copy-text', '无 Clipboard API 时应使用可用的复制回退');
+});
+
 await test('插件页：捕获状态以 capture_active 为主并保留配置启用说明', function() {
 	const env = createViewEnv({ view: 'plugins' });
 	const view = makeView(env, 'plugins');
@@ -4217,6 +4466,36 @@ await test('LuCI 基础设置通知兼容新旧 addNotification 签名', async f
 		assert.equal(env.notifications[0].type, 'error', signature + ' 通知类型');
 		assert.ok(env.notifications[0].text.indexOf('读取失败') >= 0);
 	}
+});
+
+await test('文档：扫码证书下载与 MCP 接入教程覆盖操作步骤和安全边界', function() {
+	const setup = read('docs/mcp-client-setup.md');
+	const readme = read('README.md');
+	const api = read('docs/management-api.md');
+	const design = read('docs/standalone-web-design.md');
+
+	assert.ok(setup.indexOf('Streamable HTTP') >= 0 && setup.indexOf('POST /mcp') >= 0);
+	assert.ok(setup.indexOf('claude mcp add --transport http capture-proxy') >= 0);
+	assert.ok(setup.indexOf('"mcpServers"') >= 0);
+	assert.ok(setup.indexOf('DSH 连接器（Connectors）') >= 0);
+	assert.ok(setup.indexOf('<MCP 令牌>') >= 0);
+	assert.ok(setup.indexOf('重启 manager') >= 0 && setup.indexOf('防火墙') >= 0);
+	assert.ok(setup.indexOf('/etc/init.d/capture-proxy restart') >= 0);
+	assert.ok(setup.indexOf('MCP 已停用') >= 0 && setup.indexOf('尚未通过重启生效') >= 0,
+		'401 排错应覆盖停用和未重启');
+	assert.ok(setup.indexOf('启用状态下不能清空令牌') >= 0);
+	assert.ok(setup.indexOf('OpenWrt 默认 LAN 区域通常已放行') >= 0);
+	assert.ok(setup.indexOf('实验性插件') >= 0);
+	assert.ok(setup.indexOf('401') >= 0 && setup.indexOf('404') >= 0 &&
+		setup.indexOf('405') >= 0 && setup.indexOf('连接被拒绝') >= 0);
+	assert.ok(setup.indexOf('HTTP 明文') >= 0 && setup.indexOf('令牌轮换') >= 0 &&
+		setup.indexOf('按设备、域名或用户分权') >= 0);
+	assert.ok(readme.indexOf('docs/mcp-client-setup.md') >= 0);
+	assert.ok(readme.indexOf('POST /api/certificate/qr') >= 0 &&
+		readme.indexOf('扫码下载') >= 0);
+	assert.ok(api.indexOf('GET /api/certificate/<token>') >= 0 &&
+		api.indexOf('不包含证书正文') >= 0);
+	assert.ok(design.indexOf('WEB-16') >= 0 && design.indexOf('WEB-17') >= 0);
 });
 
 if (failed) {

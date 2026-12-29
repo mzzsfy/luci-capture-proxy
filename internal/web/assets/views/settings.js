@@ -61,6 +61,118 @@ function describeMCPStatus(config, runtime) {
 	return parts.join('；');
 }
 
+function parseMCPListen(raw) {
+	var match = /^(\d{1,3}(?:\.\d{1,3}){3}):(\d+)$/.exec(String(raw || '').trim());
+	if (!match)
+		return null;
+	var port = parseInt(match[2], 10);
+	if (!isFinite(port) || port < 1 || port > 65535)
+		return null;
+	return { host: match[1], port: port };
+}
+
+function mcpTutorialEndpoint(mcp, runtime) {
+	var listen = (runtime.running && !runtime.restart_required ? runtime.listen : '') || mcp.listen || runtime.listen;
+	var parsed = parseMCPListen(listen);
+	if (!parsed)
+		return { url: 'http://<路由器 LAN IP>:<MCP 端口>/mcp', needsLAN: true, loopbackOnly: false };
+	var host = parsed.host;
+	if (host === '0.0.0.0') {
+		var pageHost = String((window.location && window.location.hostname) || '');
+		if (!pageHost || common.isLoopbackHost(pageHost) || pageHost.indexOf(':') >= 0) {
+			host = '<路由器 LAN IP>';
+		} else {
+			host = pageHost;
+		}
+	}
+	return {
+		url: 'http://' + host + ':' + parsed.port + '/mcp',
+		needsLAN: host === '<路由器 LAN IP>',
+		loopbackOnly: host !== '<路由器 LAN IP>' && common.isLoopbackHost(host)
+	};
+}
+
+function mcpGuideBlock(title, code, copyLabel) {
+	var copy = common.button(copyLabel, {}, function() {
+		common.copyWithFeedback(code, '已复制：' + title);
+	});
+	return E('div', { 'class': 'cp-guide-copy' }, [
+		E('div', { 'class': 'cp-guide-copy-head' }, [
+			E('h4', {}, title),
+			copy
+		]),
+		E('pre', { 'class': 'cp-pre' }, [ code ])
+	]);
+}
+
+function buildMCPGuide(mcp, runtime) {
+	var endpoint = mcpTutorialEndpoint(mcp, runtime);
+	var bearer = 'Bearer <MCP 令牌>';
+	var authHeader = 'Authorization: ' + bearer;
+	var claudeCommand = 'claude mcp add --transport http capture-proxy ' + endpoint.url + ' \\\n  --header "' + authHeader + '"';
+	var cursorConfig = JSON.stringify({
+		mcpServers: {
+			'capture-proxy': {
+				url: endpoint.url,
+				headers: { Authorization: bearer }
+			}
+		}
+	}, null, 2);
+	var notes = [];
+	if (!mcp.enabled)
+		notes.push('MCP 当前未启用：先勾选“启用 MCP”、设置访问令牌并保存；启用状态或监听地址变化后需执行 /etc/init.d/capture-proxy restart 重启 manager。');
+	else if (!runtime.running || runtime.restart_required)
+		notes.push('MCP 当前未监听或配置尚未生效：请保存后执行 /etc/init.d/capture-proxy restart 重启 manager，再让客户端连接；重启后需重新登录。');
+	if (endpoint.needsLAN)
+		notes.push('当前页面无法确定 AI 所在机器可达的 IPv4 地址；请把地址中的 <路由器 LAN IP> 替换为路由器 LAN IPv4。');
+	if (endpoint.loopbackOnly)
+		notes.push('当前监听地址是回环地址，只有 AI 与路由器在同一台机器上时才能访问；跨机器请在监听地址和客户端地址中使用路由器 LAN IPv4，并限制防火墙来源。');
+	if (runtime.last_error)
+		notes.push('最近监听错误：' + runtime.last_error);
+
+	var addressCopy = common.button('复制地址', {}, function() {
+		common.copyWithFeedback(endpoint.url, 'MCP 客户端接入地址已复制');
+	});
+	return E('details', { 'class': 'cp-mcp-guide' }, [
+		E('summary', {}, 'MCP 接入教程'),
+		E('p', {}, 'MCP 使用独立的 Streamable HTTP 端口，不是控制台的 /api/rpc 地址。可按以下步骤为 AI 客户端接入只读抓包分析。'),
+		E('div', { 'class': 'cp-guide-endpoint' }, [
+			E('div', { 'class': 'cp-guide-copy-head' }, [
+				E('h4', {}, 'Streamable HTTP 地址'),
+				addressCopy
+			]),
+			E('code', { 'class': 'cp-cert-link' }, [ endpoint.url ])
+		]),
+		E('p', {}, '认证请求头：' + authHeader + '。使用客户端的“Bearer 令牌”字段时只填原始令牌，不要带 Bearer 前缀；两种方式不要同时使用。'),
+		notes.length ? E('ul', { 'class': 'cp-guide-errors' }, notes.map(function(note) {
+			return E('li', {}, note);
+		})) : null,
+		E('ol', { 'class': 'cp-guide-steps' }, [
+			E('li', {}, [
+				'确认 MCP 已启用、令牌已保存；启用状态或监听地址变化后执行 ',
+				E('code', {}, '/etc/init.d/capture-proxy restart'),
+				' 重启 manager，重启后需重新登录。'
+			]),
+			E('li', {}, '在支持 Streamable HTTP 且能自定义请求头或 Bearer 令牌的 AI 客户端中新增 MCP 服务器。'),
+			E('li', {}, '连接后只应看到工具 flows：先用 list 找到记录，再用 get 按 id 读取请求头、正文样本与协议内容。'),
+			E('li', {}, '在 AI 中验证：“用 flows 工具执行 list，列出最近 5 条抓包记录。”成功后可按 id 读取正文。'),
+			E('li', {}, '若防火墙已收紧，或 AI 经 VPN/内网隧道访问，只放行该 AI 或隧道来源地址到该 TCP 端口；不要把端口暴露到公网。')
+		]),
+		mcpGuideBlock('Claude Code 命令', claudeCommand, '复制 Claude Code 命令'),
+		mcpGuideBlock('Cursor 配置（.cursor/mcp.json）', cursorConfig, '复制 Cursor 配置'),
+		E('p', {}, 'DSH Connectors（插件页的“连接器”标签；若未显示，先在“实验性插件”下启用“连接器”）：添加 MCP 服务器，连接方式选择 URL，URL 填上方地址；认证选择“Bearer 令牌”并填原始令牌。只有认证选择“无”时才在“请求头”中添加完整的 Authorization；保存后可用“测试连接”验证。'),
+		E('p', { 'class': 'cp-muted' }, '已保存的令牌不会回显，教程中的占位符 <MCP 令牌> 不能直接使用。忘记令牌时，在“访问令牌”处重新生成并保存，再更新客户端。监听已按配置生效时，修改令牌立即影响鉴权；停用 MCP 立即拒绝请求，但释放监听需要重启；启用状态下不能清空令牌，须先停用并保存。'),
+		E('p', { 'class': 'cp-muted' }, '客户端只支持旧式 SSE 或 stdio、无法设置 Bearer 请求头时，不能直接接入。MCP 为 HTTP 明文，只应在可信内网使用；令牌可读取保留期内全部 flow 的头部和正文样本。'),
+		E('ul', { 'class': 'cp-guide-errors' }, [
+			E('li', {}, '401：MCP 已停用、监听地址变更后尚未重启，或令牌不一致/客户端仍在使用旧令牌。已保存令牌不会回显；无法确认时重新生成并保存，再更新客户端。'),
+			E('li', {}, '连接被拒绝或超时：确认监听状态和重启提示、客户端使用的路由器 LAN IP、端口以及防火墙来源限制；不要用 0.0.0.0 作为客户端地址。'),
+			E('li', {}, '400：客户端需支持 Streamable HTTP，并发送兼容的 Accept（application/json, text/event-stream）与合法 JSON-RPC 报文。'),
+			E('li', {}, '415：请求的 Content-Type 不是 application/json；客户端必须使用 MCP 的 POST JSON。'),
+			E('li', {}, '连接成功但没有记录：先在 Flows 页确认有保留期内的抓包记录，并检查 AI 的 list 过滤条件。')
+		])
+	]);
+}
+
 CP.views.define('settings', {
 	load: function() {
 		return this.fetch().catch(function(err) {
@@ -208,6 +320,11 @@ CP.views.define('settings', {
 				});
 			});
 		});
+		var scanCa = common.button('扫码下载 CA 根证书', {}, function(ev) {
+			common.press(ev.currentTarget, function() {
+				return common.openCertificateQR(ev.currentTarget);
+			});
+		});
 
 		var mcpRows = [
 			common.formRow('启用 MCP', this.mcpEnabledInput, '单工具只读分析已捕获的 flow，需 Bearer 令牌。'),
@@ -215,11 +332,12 @@ CP.views.define('settings', {
 			common.formRow('访问令牌', E('div', {}, [
 				this.mcpTokenInput,
 				generateTokenButton
-			]), '令牌只写不回显，至少 ' + MIN_MCP_TOKEN_BYTES + ' 个 RFC 6750 令牌字符，修改后立即生效；保存时生成新的随机令牌会更可靠。')
+			]), '令牌只写不回显，至少 ' + MIN_MCP_TOKEN_BYTES + ' 个 RFC 6750 令牌字符；监听已生效时修改立即影响鉴权。保存时生成新的随机令牌更可靠。')
 		];
 		if (hasSavedToken)
-			mcpRows.push(common.formRow('清除已保存令牌', this.mcpClearTokenInput, '勾选后提交空令牌并清除已保存令牌，此时忽略令牌输入。'));
-		mcpRows.push(common.formRow('运行状态', E('span', {}, [ describeMCPStatus(mcp, mcpStatus) ]), '启用或监听地址变化需重启服务；令牌与关闭访问立即生效。HTTP 明文传输，只应在可信内网使用。'));
+			mcpRows.push(common.formRow('清除已保存令牌', this.mcpClearTokenInput, '勾选后提交空令牌并清除已保存令牌；启用 MCP 时须先关闭启用并保存。'));
+		mcpRows.push(common.formRow('运行状态', E('span', {}, [ describeMCPStatus(mcp, mcpStatus) ]), '启用或监听地址变化需重启服务；监听已生效时修改令牌立即影响鉴权，停用 MCP 立即拒绝请求但释放监听需重启。HTTP 明文传输，只应在可信内网使用。'));
+		mcpRows.push(buildMCPGuide(mcp, mcpStatus));
 
 		var nodes = [
 			E('h2', {}, '设置'),
@@ -278,8 +396,8 @@ CP.views.define('settings', {
 					[ '生效时间', common.formatTime(ca.not_before) ],
 					[ '失效时间', common.formatTime(ca.not_after) ]
 				]),
-				E('div', { 'class': 'cp-actions' }, [ downloadCa ]),
-				E('p', { 'class': 'cp-muted' }, '根证书只经认证后的 Web 控制台下载，不提供匿名 LAN 端点；客户端必须信任该 CA。')
+				E('div', { 'class': 'cp-actions' }, [ downloadCa, scanCa ]),
+				E('p', { 'class': 'cp-muted' }, '扫码链接仅用于下载根证书、短时有效，并在重新申请、退出登录、Web 凭据变化或重启 manager 后失效。客户端必须信任该 CA。')
 			]),
 
 			E('div', { 'class': 'cp-actions' }, [ saveBottom, refreshBottom ])

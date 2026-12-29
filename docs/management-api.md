@@ -123,7 +123,7 @@ MCP 令牌提交规则：
 - 保留旧令牌：`token` 为空且 `token_set=true`。
 - 设置新令牌：提交非空 `token`；至少 `config.MinMCPTokenBytes` 个 RFC 6750 b64token 字符。
 - 清除令牌：`token` 为空且 `token_set=false`；启用 MCP 时无令牌会被拒绝。
-- 令牌轮换和关闭 MCP 在应用成功后立即影响鉴权；启用状态或监听地址变化需要重启 manager 才改变监听。运行中的旧监听会在重启前拒绝访问，`status.mcp.restart_required` 表示是否仍有差异。
+- MCP 运行监听与配置一致时，令牌轮换在应用成功后立即影响鉴权；停用 MCP 立即拒绝请求，但启用状态或监听地址变化需要重启 manager 才改变/释放监听。启用 MCP 时不能提交空令牌清除，须先停用并保存。运行中的旧监听会在重启前拒绝访问，`status.mcp.restart_required` 表示是否仍有差异。
 - 一旦关闭或修改监听地址，即使重启前把配置改回原值，旧监听也继续拒绝访问，避免配置与运行状态不一致。
 
 Web 凭据规则：
@@ -299,7 +299,7 @@ Web 凭据规则：
 {"pem": "-----BEGIN CERTIFICATE-----...", "fingerprint_sha256": "..."}
 ```
 
-只返回根证书 PEM 与 SHA-256 指纹；私钥永不通过 RPC 返回。本机 root 可通过 Unix socket 调用 `ca_cert`；独立 Web 的概览或设置页通过已认证的 `/api/rpc` 调用同一方法下载证书。`ca_cert` 不在 rpcd/ACL 白名单中，不提供匿名下载端点。
+只返回根证书 PEM 与 SHA-256 指纹；私钥永不通过 RPC 返回。本机 root 可通过 Unix socket 调用 `ca_cert`；独立 Web 的概览或设置页通过已认证的 `/api/rpc` 调用同一方法下载证书。扫码下载走第 3 节的证书二维码接口，不复用 `ca_cert`。`ca_cert` 不在 rpcd/ACL 白名单中，不提供无凭证的匿名下载端点。
 
 ### `diagnose`
 
@@ -360,6 +360,8 @@ manager 启动时在抓包核心与 Unix socket RPC 之后启动内嵌 Web 服�
 | `GET /api/session` | 无 | 未登录返回 `{"authenticated":false}`；已登录返回 `authenticated=true`、`username` 与 `csrf_token`。 |
 | `POST /api/login` | 无 | 提交含 `username`、`password` 的 JSON 对象；成功返回 `username`、`csrf_token` 并签发会话 Cookie。用户名或密码错误返回 401 `invalid_credentials`，不签发 Cookie。 |
 | `POST /api/logout` | 会话 + CSRF | 删除当前会话、清除 Cookie，返回 `{"logged_out":true}`。 |
+| `POST /api/certificate/qr` | 会话 + CSRF | 申请仅用于下载 CA 根证书的短时下载链接；请求体必须是 JSON 空对象，返回链接、PNG 二维码与 `expires_at`。 |
+| `GET /api/certificate/<token>` | 下载凭证 | 使用有效下载凭证返回 CA 根证书；不依赖会话 Cookie，不提供任何管理 RPC。 |
 | `POST /api/rpc` | 会话 + CSRF | 接受 `application/json` 的 `{method, params}`，调用完整管理 RPC 并返回第 1 节的 `{result}`/`{error}` 包装。 |
 
 - 静态入口无需登录只返回应用壳；页面数据均通过已认证接口读取。未知 `/api/*` 返回 404。
@@ -368,12 +370,23 @@ manager 启动时在抓包核心与 Unix socket RPC 之后启动内嵌 Web 服�
 - 认证层错误示例：`{"error":{"code":"unauthorized","message":"未登录或会话已过期"}}`。未登录返回 401 `unauthorized`，CSRF 校验失败 403 `csrf_failed`，登录失败 401 `invalid_credentials`，登录限流 429 `login_rate_limited`，非允许方法 405 `method_not_allowed`（带 `Allow`），非 JSON 请求 415 `unsupported_media_type`，登录请求体过大 413 `payload_too_large`，解析失败 400 `bad_request`，未知路径 404 `not_found`。进入 `/api/rpc` 后的业务错误沿用第 1 节的状态码映射。
 - 当前页面的 RPC 或退出请求收到 401 `unauthorized` 或 403 `csrf_failed` 时，独立 Web 会清空当前管理视图并回到登录页，不自动重放写入。切页后忽略旧页面在途 RPC 的响应，退出后忽略旧会话的迟到响应；这不撤销服务端已执行的操作。
 - 登录与 RPC 请求必须为 `application/json`；登录请求体有大小上限。Web 服务使用读头、读写与空闲超时；退出时在超时内关闭服务。
+- 证书二维码申请必须同时通过会话、CSRF 与 `application/json` 校验，请求体只允许空对象，未知字段返回 400；其他方法返回 405 并带 `Allow: POST`，非 JSON 返回 415。成功响应：
+
+```json
+{"url": "http://<当前请求 Host>/api/certificate/<token>", "qr_png": "data:image/png;base64,...", "expires_at": "<RFC 3339 时间>"}
+```
+
+- 二维码响应只包含下载地址、本地生成的 PNG data URI 与服务端到期时间，不包含证书正文；二维码由服务端本地生成，不依赖第三方服务。下载地址的 Host 取当前请求，拒绝空值、带路径、查询、用户信息或空白字符的 Host。
+- 下载凭证为加密随机值，仅存于 manager 内存，有效期短于会话固定有效期；同一会话重新申请二维码会使该会话旧凭证失效。退出登录、修改 Web 用户名或密码哈希、重启 manager 会撤销相关凭证；服务端按自身时钟判断过期。持有效凭证可不带 Cookie/CSRF 重复下载，因此可给多台设备扫描，但链接在到期前等同于 CA 根证书的读取凭证，不要发给无关人员。
+- `GET /api/certificate/<token>` 只返回 CA 根证书，成功时 `Content-Type: application/x-x509-ca-cert`、`Content-Disposition: attachment; filename="capture-proxy-ca.crt"`。无效、过期、重新申请、退出登录、凭据变更或重启 manager 后的凭证统一返回 404，不区分原因；该方法外的方法返回 405。下载响应仍带统一安全头与 `Cache-Control: no-store`，不设置 Cookie；凭证不写入日志。
 - 所有响应带 CSP（脚本仅同源、禁止内联脚本与 eval、禁止被框架嵌入）、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer` 与 `Cache-Control: no-store`。登录、退出与 RPC 不返回 `Access-Control-Allow-*`，依赖同源页面、`SameSite=Strict` 会话 Cookie 与 CSRF 令牌。
 - Web 管理员用户名与密码哈希保存在配置 `web` 中；配置和基础设置响应以 `password_set` 表示密码设置状态，不返回哈希或明文。首次启动无哈希时生成随机密码、保存哈希，并在本次启动日志打印一次明文；已有哈希时不再生成或打印。密码策略、哈希与启动流程见 [standalone-web-design.md](standalone-web-design.md) 与 `internal/config/web.go`。普通 `apply_config` 不能修改或清除密码哈希；Web 密码只能经 `apply_basic` 的新密码字段设置或重置。
 
 ## 4. MCP 只读端点
 
 MCP 不改变上面的 RPC 方法，也不通过 Unix socket；它是可选的、独立的只读 HTTP 端点。配置位于顶层 `mcp`：
+
+客户端配置步骤、Claude Code/Cursor/DSH Connectors 示例、验证与排错见 [MCP 客户端接入教程](mcp-client-setup.md)。设置页内提供同一流程的精简版本。
 
 | 键 | 默认 | 说明 |
 | --- | --- | --- |
@@ -391,6 +404,7 @@ MCP 不改变上面的 RPC 方法，也不通过 Unix socket；它是可选的�
 - 请求必须有 `Authorization: Bearer <mcp.token>`。未带、错误、已关闭或配置监听与运行监听不一致时统一返回 `401`，并带 `WWW-Authenticate: Bearer`。鉴权使用常量时间比较；不记录 Authorization 或令牌。
 - 请求体上限与 HTTP 超时由 `internal/mcp` 固定常量和 HTTP server 约束；端点不提供 CORS，不主动修改防火墙。
 - 服务端只暴露一个只读工具 `flows`，不提供 resources、prompts 或写工具。工具注解为只读、幂等。
+- 官方客户端示例中的 URL 主机必须填 AI 所在机器可达的路由器 LAN IPv4，端口取 `mcp.listen`；通配监听地址 `0.0.0.0` 只用于绑定，不能作为客户端地址。令牌通过 Bearer 字段或 `Authorization` 请求头提交，不通过 URL 查询参数传输。
 
 ### 4.2 `flows` 工具
 
@@ -454,7 +468,7 @@ MCP 不改变上面的 RPC 方法，也不通过 Unix socket；它是可选的�
 
 ### 4.3 安全边界
 
-一个 MCP 令牌即可读取当前保留期内所有已捕获 flow 的头部与正文样本，包括可能的 Cookie、Authorization 与业务数据；没有按设备、域名或调用者的细粒度授权。端点不提供 TLS，Bearer 令牌与返回内容均为明文 HTTP。默认回环监听不暴露到 LAN；改为 LAN 地址或通配地址后，必须用防火墙只允许可信内网来源。令牌只写不回显，轮换、清除与关闭立即生效；若需要完整释放旧监听，按 `restart_required` 重启 manager。令牌与上游密码一样以明文保存在权限受控的配置文件中。
+一个 MCP 令牌即可读取当前保留期内所有已捕获 flow 的头部与正文样本，包括可能的 Cookie、Authorization 与业务数据；没有按设备、域名或调用者的细粒度授权。端点不提供 TLS，Bearer 令牌与返回内容均为明文 HTTP。默认回环监听不暴露到 LAN；改为 LAN 地址或通配地址后，必须用防火墙只允许可信内网来源。令牌只写不回显；运行监听与配置一致时轮换令牌立即影响鉴权，停用 MCP 立即拒绝请求但释放监听需要重启；启用时不能清除令牌，须先停用。令牌与上游密码一样以明文保存在权限受控的配置文件中。
 
 ## 5. 命令行与 rpcd
 
@@ -483,10 +497,11 @@ rpcd 包装脚本 `/usr/libexec/rpcd/luci-capture-proxy`：
 
 ## 6. 安全边界
 
-- Unix socket 仅本机 root 可访问；独立 Web `/api/rpc` 需要已认证会话与 CSRF 令牌；rpcd/LuCI 只暴露 `get_basic`/`apply_basic`，完整业务方法不经过 LuCI ACL。MCP 是单独启用的只读 HTTP 端点，认证为 `mcp.token`。
+- Unix socket 仅本机 root 可访问；独立 Web `/api/rpc` 需要已认证会话与 CSRF 令牌；rpcd/LuCI 只暴露 `get_basic`/`apply_basic`，完整业务方法不经过 LuCI ACL。MCP 是单独启用的只读 HTTP 端点，认证为 `mcp.token`。证书扫码下载使用独立、短时、仅能读取 CA 根证书的下载凭证，不是管理会话替代品。
 - Web 管理员密码只保存 bcrypt 哈希，管理接口不返回哈希或明文。启动时若没有哈希才生成随机密码并仅在本次启动日志打印一次；修改用户名或密码会使所有 Web 会话失效。Web 控制台为 HTTP 明文且默认监听所有接口，不得暴露到不可信网络；会话仅存内存，重启后需重新登录。
 - 不记录上游密码；配置日志和错误尽量不包含敏感值。
 - MCP 令牌不记录、不回显；错误日志不包含 Authorization 或令牌。MCP 不把请求内容写入日志，但持有令牌即可读取已捕获的头部与样本正文。
+- 证书下载凭证与生成的链接不记录；凭证只返回 CA 根证书，不能用于管理 RPC。持有有效链接的任何设备都可下载根证书，因此链接按短时凭证管理，不能当作访问令牌使用。
 - MCP 令牌与上游密码均以明文保存于 `/etc/capture-proxy/config.json`（仅 root 可读）；备份和导出时按敏感文件处理。
 - 正文采样与协议内容只存在于本机 FLOW 存储，大小受配置限制。
-- CA 根证书只在已认证的独立 Web 控制台或本机 Unix socket 取得，不提供匿名下载端点；CA 私钥文件权限 `0600`，目录 `0700`，不进入 RPC 响应。
+- CA 根证书只在已认证的独立 Web 控制台、本机 Unix socket 或登录后签发的短时扫码链接取得，不提供无凭证的开放下载端点；CA 私钥文件权限 `0600`，目录 `0700`，不进入 RPC 或二维码响应。

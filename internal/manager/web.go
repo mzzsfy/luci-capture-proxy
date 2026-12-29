@@ -46,6 +46,10 @@ func (m *Manager) startWebLocked(cfg config.Config) {
 		Username:     cfg.Web.Username,
 		PasswordHash: cfg.Web.PasswordHash,
 		RPC:          http.HandlerFunc(m.serveRPC),
+		Certificate: func() ([]byte, error) {
+			pem, _, err := m.CACertificate()
+			return pem, err
+		},
 	})
 	if err != nil {
 		m.webLastError = err.Error()

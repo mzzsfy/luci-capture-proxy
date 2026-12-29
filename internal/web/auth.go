@@ -113,6 +113,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	s.purgeExpiredSessionsLocked(now)
 	if oldCookie, err := r.Cookie(sessionCookieName); err == nil && oldCookie.Value != "" {
 		delete(s.sessions, oldCookie.Value)
+		s.deleteCertificateLinksForSessionLocked(oldCookie.Value)
 	}
 	expires := now.Add(sessionTTL)
 	s.sessions[sessionID] = sessionState{
@@ -141,6 +142,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	delete(s.sessions, sessionID)
+	s.deleteCertificateLinksForSessionLocked(sessionID)
 	s.mu.Unlock()
 	clearSessionCookie(w)
 	writeJSON(w, http.StatusOK, logoutResponse{LoggedOut: true})

@@ -46,6 +46,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleLogin(w, r)
 	case r.URL.Path == "/api/logout":
 		s.handleLogout(w, r)
+	case r.URL.Path == certificateQRPath:
+		s.handleCertificateQR(w, r)
+	case strings.HasPrefix(r.URL.Path, certificateDownloadPrefix):
+		s.handleCertificateDownload(w, r)
 	case r.URL.Path == "/api/rpc":
 		s.handleRPC(w, r)
 	case strings.HasPrefix(r.URL.Path, "/api/"):

@@ -147,6 +147,11 @@ CP.views.define('overview', {
 				});
 			});
 		});
+		var scanCa = common.button('扫码下载 CA 根证书', {}, function(ev) {
+			common.press(ev.currentTarget, function() {
+				return common.openCertificateQR(ev.currentTarget);
+			});
+		});
 
 		return [
 			E('h2', {}, '抓包代理'),
@@ -201,8 +206,8 @@ CP.views.define('overview', {
 					[ '生效时间', common.formatTime(ca.not_before) ],
 					[ '失效时间', common.formatTime(ca.not_after) ]
 				]),
-				E('div', { 'class': 'cp-actions' }, [ downloadCa ]),
-				E('p', { 'class': 'cp-muted' }, '根证书只能经认证后的 Web 控制台下载；客户端必须信任该 CA，iOS 需要手动完全信任。')
+				E('div', { 'class': 'cp-actions' }, [ downloadCa, scanCa ]),
+				E('p', { 'class': 'cp-muted' }, '手机可扫描短时有效、仅用于下载根证书的二维码。客户端必须信任该 CA；iOS 需要手动完全信任。')
 			]),
 
 			common.section('指标摘要', [

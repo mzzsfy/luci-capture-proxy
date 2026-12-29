@@ -18,6 +18,7 @@ type Options struct {
 	Username     string
 	PasswordHash string
 	RPC          http.Handler
+	Certificate  func() ([]byte, error)
 	Now          func() time.Time
 }
 
@@ -25,11 +26,13 @@ type Server struct {
 	username     string
 	passwordHash string
 	rpc          http.Handler
+	certificate  func() ([]byte, error)
 	now          func() time.Time
 
-	mu       sync.Mutex
-	sessions map[string]sessionState
-	failures map[string]loginFailures
+	mu               sync.Mutex
+	sessions         map[string]sessionState
+	failures         map[string]loginFailures
+	certificateLinks map[string]certificateLink
 }
 
 type sessionState struct {
@@ -48,6 +51,9 @@ func New(opts Options) (*Server, error) {
 	if opts.RPC == nil {
 		return nil, errors.New("缺少管理 RPC 处理器")
 	}
+	if opts.Certificate == nil {
+		return nil, errors.New("缺少 CA 根证书读取器")
+	}
 	if opts.Username == "" || opts.PasswordHash == "" {
 		return nil, errors.New("Web 管理员凭据不完整")
 	}
@@ -56,12 +62,14 @@ func New(opts Options) (*Server, error) {
 		now = time.Now
 	}
 	return &Server{
-		username:     opts.Username,
-		passwordHash: opts.PasswordHash,
-		rpc:          opts.RPC,
-		now:          now,
-		sessions:     make(map[string]sessionState),
-		failures:     make(map[string]loginFailures),
+		username:         opts.Username,
+		passwordHash:     opts.PasswordHash,
+		rpc:              opts.RPC,
+		certificate:      opts.Certificate,
+		now:              now,
+		sessions:         make(map[string]sessionState),
+		failures:         make(map[string]loginFailures),
+		certificateLinks: make(map[string]certificateLink),
 	}, nil
 }
 
@@ -74,5 +82,6 @@ func (s *Server) UpdateCredentials(username, passwordHash string) bool {
 	s.username = username
 	s.passwordHash = passwordHash
 	clear(s.sessions)
+	clear(s.certificateLinks)
 	return true
 }

@@ -229,6 +229,10 @@ class FakeElement {
 	focus() {
 		this.ownerDocument.activeElement = this;
 	}
+
+	select() {
+		this.ownerDocument.selection = this.value;
+	}
 }
 
 class FakeDocument {

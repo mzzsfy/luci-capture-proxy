@@ -627,6 +627,106 @@ function downloadText(filename, text, mime) {
 	setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
 }
 
+function isLoopbackHost(hostname) {
+	var host = String(hostname || '').toLowerCase().replace(/\.$/, '');
+	return host === 'localhost' || host === '::1' || host === '[::1]' ||
+		host === '0.0.0.0' || host === '::' || host === '[::]' ||
+		/^127(?:\.\d{1,3}){3}$/.test(host) || /\.localhost$/.test(host);
+}
+
+function copyText(text) {
+	text = String(text);
+	var clipboard = window.navigator && window.navigator.clipboard;
+	if (clipboard && typeof(clipboard.writeText) === 'function') {
+		try {
+			return Promise.resolve(clipboard.writeText(text)).catch(function() {
+				return legacyCopyText(text);
+			});
+		} catch (_) {
+			return Promise.resolve().then(function() { return legacyCopyText(text); });
+		}
+	}
+	return Promise.resolve().then(function() { return legacyCopyText(text); });
+}
+
+function copyWithFeedback(text, successMessage) {
+	return copyText(text).then(function() {
+		notify('success', successMessage);
+	}).catch(function(err) {
+		notifyError(err);
+	});
+}
+
+function legacyCopyText(text) {
+	var previous = document.activeElement;
+	var area = document.createElement('textarea');
+	area.value = text;
+	area.setAttribute('readonly', '');
+	area.style.position = 'fixed';
+	area.style.top = '-1000px';
+	area.style.opacity = '0';
+	document.body.appendChild(area);
+	var copied = false;
+	try {
+		area.focus();
+		area.select();
+		copied = typeof(document.execCommand) === 'function' && document.execCommand('copy') === true;
+	} catch (_) {
+		copied = false;
+	} finally {
+		if (area.parentNode)
+			area.parentNode.removeChild(area);
+		if (previous && typeof(previous.focus) === 'function' && document.contains(previous))
+			previous.focus();
+	}
+	if (!copied)
+		throw makeError('copy_failed', '浏览器未允许复制，请手动选中文本复制');
+	return true;
+}
+
+function openCertificateQR(trigger) {
+	if (isLoopbackHost(window.location.hostname))
+		return Promise.reject(makeError('invalid_certificate_origin', '请改用手机可访问的局域网地址打开控制台后再生成二维码'));
+	return CP.api.fetch('/api/certificate/qr', {
+		method: 'POST',
+		viewScoped: true,
+		headers: { 'X-CSRF-Token': CP.session.csrf || '' },
+		body: {}
+	}).then(function(result) {
+		if (!result || typeof(result.url) !== 'string' ||
+			!/^https?:\/\/[^\s/?#]+\/api\/certificate\/[A-Za-z0-9_-]+$/.test(result.url) ||
+			typeof(result.qr_png) !== 'string' || result.qr_png.indexOf('data:image/png;base64,') !== 0 ||
+			typeof(result.expires_at) !== 'string' || !isFinite(Date.parse(result.expires_at)))
+			throw makeError('invalid_response', '证书二维码响应格式异常');
+		var expires = formatTime(result.expires_at);
+		var copy = button('复制下载链接', {}, function() {
+			copyWithFeedback(result.url, '证书下载链接已复制');
+		});
+		dialog('扫码下载 CA 根证书', [
+			E('div', { 'class': 'cp-cert-qr-layout' }, [
+				E('div', { 'class': 'cp-cert-qr-frame' }, [
+					E('img', {
+						'class': 'cp-cert-qr',
+						'src': result.qr_png,
+						'alt': 'CA 根证书下载二维码',
+						'width': '256',
+						'height': '256'
+					})
+				]),
+				E('div', { 'class': 'cp-cert-qr-help' }, [
+					E('p', {}, '用手机扫描二维码即可下载 CA 根证书。下载链接到期时间：' + expires + '；过期后请关闭并重新生成。链接到期前可用于下载根证书，请勿转发给无关人员；重启服务后链接会提前失效。'),
+					E('p', {}, '手机必须能访问本页使用的地址；通过 localhost 或回环地址打开控制台时，请先改用路由器的局域网 IP 地址。'),
+					E('p', {}, '下载后安装并信任根证书：iOS 还需在“证书信任设置”中开启完全信任；Android 7 及以上默认不信任用户 CA，需应用自身配置。'),
+					E('div', { 'class': 'cp-cert-link cp-code' }, [ result.url ]),
+					E('div', { 'class': 'cp-actions' }, [ copy ])
+				])
+			])
+		], [ { label: '关闭', value: null } ], function() {
+			return trigger;
+		});
+	});
+}
+
 CP.common = {
 	RPC_SPEC: RPC_SPEC,
 	call: call,
@@ -661,6 +761,10 @@ CP.common = {
 	kvTable: kvTable,
 	badge: badge,
 	pluginsEditor: pluginsEditor,
-	downloadText: downloadText
+	downloadText: downloadText,
+	copyText: copyText,
+	copyWithFeedback: copyWithFeedback,
+	openCertificateQR: openCertificateQR,
+	isLoopbackHost: isLoopbackHost
 };
 })(window.CaptureProxy);

@@ -3,6 +3,7 @@ module github.com/mzzsfy/luci-capture-proxy
 go 1.23.0
 
 require (
+	github.com/boombuler/barcode v1.1.0
 	github.com/google/jsonschema-go v0.4.2
 	github.com/miekg/dns v1.1.62
 	github.com/modelcontextprotocol/go-sdk v1.3.1
