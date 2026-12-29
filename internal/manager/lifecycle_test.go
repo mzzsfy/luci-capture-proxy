@@ -70,6 +70,8 @@ func TestManager_Start_BindFailureRestoresSystemState(t *testing.T) {
 	cfg.Limits.MaxDevices = maxDevices
 	cfg.Proxy.PortBase = proxyBase
 	cfg.DNS.PortBase = dnsBase
+	cfg.Web.Listen = "127.0.0.1:0"
+	cfg.Web.PasswordHash = testWebPasswordHash(t)
 	cfg.Devices = []config.Device{testDevice("占用端口设备", "example.com")}
 	dir, err := os.MkdirTemp("", "cp")
 	if err != nil {

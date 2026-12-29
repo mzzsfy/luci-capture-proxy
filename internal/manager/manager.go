@@ -233,6 +233,9 @@ func (m *Manager) Start() error {
 	if err != nil {
 		return err
 	}
+	if err := m.ensureWebPassword(&cfg); err != nil {
+		return err
+	}
 	compiled, err := config.Compile(cfg)
 	if err != nil {
 		return fmt.Errorf("编译配置: %w", err)

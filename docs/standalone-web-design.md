@@ -1,0 +1,254 @@
+# 独立 Web 控制台与精简 LuCI 设计
+
+## 目标
+
+将设备、上游、路由、Flows、插件、诊断与业务抓包参数迁入 manager 进程内托管的独立 Web 控制台，登录后才能管理。LuCI 只保留一个“基础设置”页面：捕获总开关、Web 监听地址、管理员用户名与密码、打开独立 Web 的入口。
+
+Web 管理员密码由 LuCI 管理。配置只保存 bcrypt 哈希；未配置密码时 manager 启动生成随机密码，只在本次启动日志打印一次明文。后续启动不再打印，任何管理接口都不能读回密码或哈希。
+
+## 范围
+
+- 独立 Web：概览、设备、上游与路由、Flows、插件、诊断、业务设置（网络、DNS、代理、限制、Flows、插件默认值、MCP）。
+- 独立 Web：登录、退出、会话、密码/用户名变更后的会话失效。
+- LuCI：一个基础设置页面与打开独立 Web 的入口；只暴露 `get_basic`、`apply_basic` 两个 rpcd 方法。
+- 管理面：保留 Unix socket JSON RPC，供 `capture-proxy rpc` 与外部本地管理使用；所有既有业务方法与 MCP、协议内容功能不变。
+- 打包：Web 静态资源嵌入 manager 二进制，不增加常驻进程，不修改 init 启停顺序。
+
+不在本次范围：Web HTTPS 与证书管理、反向代理子路径、多管理员/多角色、运行时加载协议插件、LuCI 继续承载业务页面。
+
+## 架构
+
+```text
+浏览器
+  ├─ LuCI 基础设置页（LuCI 会话）
+  │    └─ rpcd 白名单 get_basic / apply_basic
+  │         └─ /usr/bin/capture-proxy rpc --stdin
+  └─ 独立 Web 控制台（Web 会话 Cookie + CSRF）
+       ├─ 静态资源（manager 内嵌）
+       ├─ 认证接口 /api/login /api/logout /api/session
+       └─ POST /api/rpc ──> manager 既有 JSON RPC 分发
+
+manager
+  ├─ 配置与哈希（internal/config）
+  ├─ 认证会话与 HTTP 服务（internal/web）
+  └─ 既有抓包核心、flow、MCP、Unix socket RPC
+```
+
+`internal/config` 负责 Web 配置字段、密码策略、bcrypt 哈希与脱敏；`internal/web` 只负责 HTTP、登录、会话、CSRF、安全响应头与静态资源，不包含业务逻辑；`internal/manager` 负责线程安全地托管 Web 监听、复用既有 RPC 分发、把凭据变更同步给 Web 会话，并在状态与管理接口中暴露脱敏数据。
+
+新增依赖 `golang.org/x/crypto`（bcrypt）；不复用或手写密码哈希、不引入前端构建工具或不必要的框架。
+
+## 配置模型
+
+`Config` 新增：
+
+```text
+web:
+  listen         string  默认 ":9876"
+  username       string  默认 "admin"
+  password_hash  string  仅持久化与内部校验，API 永不返回
+  password_set   bool    仅 API 派生字段，不持久化
+```
+
+规则：
+
+- `listen` 允许空主机（绑定全部地址）、`localhost` 或 IPv4/IPv6 字面量，端口范围 0–65535；`0` 表示系统分配端口，状态接口返回实际监听地址。默认值是 `:9876`。
+- `username` 去除首尾空白后为 1–64 字节合法 UTF-8，不含控制字符。
+- 新密码至少 8 个字符、最多 72 字节、合法 UTF-8、不含控制字符且不能全为空白。使用 bcrypt 默认成本生成哈希；明文不写入配置。
+- 启动时若 `password_hash` 为空：生成随机密码（加密随机源，base64url），生成哈希，保存配置，然后以 warning 日志打印一次用户名、密码与监听地址。保存失败则启动失败，避免输出未保存的密码。已有哈希时不再生成、不再打印。
+- `Status`、`get_config`、`apply_config`、`get_basic` 只返回 `password_set`，不返回 `password_hash` 或明文。
+- 普通 `apply_config` 不能改变 Web 密码哈希：提交的 `password_hash` 若非空且与当前不同则拒绝，否则保留当前值。密码只能通过基础设置提交的新密码明文路径设置。
+- 基础设置提交时密码留空表示保持当前哈希；非空表示替换为新密码。用户名或哈希变化后，所有 Web 会话立即失效。
+- 旧配置文件没有 `web` 字段时按默认值解码，随后在首次启动生成随机密码并保存。
+
+## 管理接口
+
+### 基础设置专用方法
+
+`get_basic` 无参数，返回：
+
+```text
+revision, capture_enabled,
+web: { listen, username, password_set },
+web_status: { running, listen, bound_listen, last_error, restart_required }
+```
+
+`apply_basic` 参数：
+
+```text
+expected_revision, capture_enabled,
+web: { listen, username, password }
+```
+
+`apply_basic` 以当前完整配置为底稿，只替换捕获总开关、Web 监听、用户名与可选新密码，沿用既有配置事务、版本冲突与持久化流程。它不能修改设备、插件、网络等其它字段，因此关闭安全基线等风险确认不会经由 LuCI 基础页触发。
+
+`get_basic` 与 `apply_basic` 加入 manager RPC，同时只有这两个方法进入 rpcd 包装脚本与 LuCI ACL；独立 Web 的认证会话中的 `/api/rpc` 可调用完整管理 RPC，Unix socket 保持完整方法集。
+
+### 独立 Web HTTP API
+
+除静态资源外，所有接口返回 JSON 错误包 `{error:{code,message}}`。响应使用正确的 HTTP 状态码；业务 RPC 沿用 manager 的既有状态码映射。
+
+| 方法与路径 | 认证 | 说明 |
+|---|---|---|
+| `GET /`、`GET /assets/*` | 无 | 登录页/应用壳与静态资源；禁止目录列表 |
+| `GET /api/session` | 无 | 已登录返回用户名与 CSRF 令牌，未登录返回 `authenticated=false` |
+| `POST /api/login` | 无 | 校验用户名密码，签发会话 Cookie 与 CSRF 令牌；受失败限流 |
+| `POST /api/logout` | 会话 + CSRF | 删除当前会话并清除 Cookie |
+| `POST /api/rpc` | 会话 + CSRF | 复用 manager JSON RPC；调用方不需要 Unix socket |
+
+安全约束：
+
+- Cookie：`HttpOnly`、`SameSite=Strict`、`Path=/`、随会话过期清除；当前 Web 为 HTTP 明文，不设置 `Secure`，文档明确不得暴露到不可信网络。
+- 会话：随机 256 位标识，仅存于 manager 内存；固定有效期（24 小时），重启即全部失效。CSRF 令牌随会话生成，只能通过同源已认证接口读取。
+- 失败限流：按连接远端地址计数，短时间多次失败后返回 429 与 `Retry-After`，成功登录清除计数；用户名错误与密码错误返回同一错误与相近耗时。
+- 登录、RPC、退出均不使用 `Access-Control-Allow-*`。禁止缓存 API 与登录响应。
+- HTTP 服务设置读头超时、读写超时与空闲超时；登录请求限制请求体大小，避免占用资源。
+- 所有响应附加 CSP（脚本仅同源，禁止内联脚本与 eval）、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`。
+- 静态资源嵌入二进制；服务端只服务明确文件，不暴露目录，不缓存 HTML/API。
+
+## 监听生命周期
+
+- manager 启动时在抓包核心与管理 RPC 之后启动 Web 监听；绑定失败只记录错误并在状态中显示，不阻止抓包启动。独立 Web 是功能入口，但抓包与管理可用性不因端口冲突整体失效。
+- 状态中的 `web.listen` 是当前监听的生效配置，`web.bound_listen` 是实际套接字地址（`listen` 端口为 0 时用实际端口），`web.restart_required` 表示已保存配置与当前运行监听不一致。
+- 修改 Web 监听地址不热迁移监听器，保存后需要重启 manager；保存用户名或密码即时更新 Web 凭据并使旧会话失效。启动时读取当前配置监听。
+- manager 停止时先停止接收新请求，再在超时内关闭 Web 服务；进程退出不保留会话。
+
+## 独立 Web 前端
+
+- 保留现有原生 JS DOM 代码作为业务页基础，去掉 LuCI `require` 与 LuCI 全局依赖。新增自有轻量运行时提供元素构造、DOM 内容替换、通知、可访问模态框和页面视图注册；页面脚本作为自包含静态文件加载。
+- 不引入前端框架、TypeScript 构建链或打包器；静态资源直接嵌入 Go 二进制，保持 IPK 单进程与零 Node 运行时依赖。Node 仅用于测试。
+- `common.js` 改为通过同源 `/api/rpc` 发送 `{method, params}`，在请求头带 `X-CSRF-Token`；HTTP 401 或会话失效时清除当前页面并切回登录页。`get_config` / `apply_config` 等 RPC 参数名与后端结构保持一致。
+- 登录页不显示默认密码或当前密码，只提供用户名/密码输入；会话过期、密码被修改或退出时返回登录页。登录页说明忘记密码需在路由器 LuCI 基础设置中重置。
+- 顶部提供控制台导航、当前用户名与退出；使用哈希路由 `/overview`、`/devices`、`/upstreams`、`/flows`、`/plugins`、`/settings`、`/diagnose`，刷新可恢复页面。
+- 独立 Web 设置页保留业务配置，不含捕获总开关、Web 监听、用户名或密码；概览移除全局捕获开关，只保留状态展示。
+- 视图模块保持“加载数据 → 构建 DOM”的职责划分；错误态使用页面内提示并提供重载动作；删除/关闭安全基线等危险操作继续要求确认。
+
+## LuCI 精简
+
+- 菜单只剩一个视图：基础设置。页面展示捕获总开关、Web 监听地址、管理员用户名、密码设置状态与密码输入、Web 运行状态与“打开独立 Web”链接。
+- 密码输入留空不修改；显示 `password_set` 状态，不读取或回显密码。监听地址变化保存后提示需重启 manager；运行中的 Web 监听地址与已保存值不一致时也显示该提示。
+- “打开独立 Web”链接由运行中监听地址/端口与当前 LuCI 主机推导；Web 未运行或启动失败时显示原因并不提供无效链接。
+- 旧 LuCI 功能视图、菜单、rpcd/ACL 方法移除，旧文件先用 `mv` 备份到任务工作区再删除；静态测试同步改为断言仅一个基础设置页、rpcd 只列 `get_basic`/`apply_basic`。
+- 独立 Web 的所有页面即使绕过 LuCI 直接访问也必须经过 Web 会话认证。
+
+## BDD 验收场景
+
+### WEB-01 首次启动生成随机密码
+
+- Given 配置文件没有 Web 密码哈希
+- When manager 启动
+- Then 配置文件中保存的是有效 bcrypt 哈希且不含明文
+- And 启动日志只打印一次用户名与随机密码，日志中的密码可用于登录
+- And `get_config` 只返回 `password_set=true` 与空哈希
+
+### WEB-02 后续启动不重复打印
+
+- Given 配置文件已有 Web 密码哈希
+- When 再次启动 manager
+- Then 不生成新密码、日志不出现生成密码记录，原密码仍可登录
+
+### WEB-03 登录与会话
+
+- Given Web 服务已启动且配置了已知用户名和密码
+- When 用正确用户名密码调用登录接口
+- Then 返回 HttpOnly、SameSite=Strict 会话 Cookie 与 CSRF 令牌
+- And 会话接口返回当前用户，错密码返回统一 401 且不签发 Cookie
+- And 多次失败后返回 429 与重试时间，成功登录后清除失败计数
+
+### WEB-04 认证与 CSRF 边界
+
+- Given 未登录或 CSRF 令牌缺失/错误
+- When 调用 `/api/rpc` 或退出接口
+- Then 未登录返回 401，已登录但 CSRF 错误返回 403，不执行管理方法
+- And 合法会话与 CSRF 可从 `/api/rpc` 调用既有管理方法并得到原有结果
+
+### WEB-05 凭据变更与失效
+
+- Given 已有有效 Web 会话
+- When 通过基础设置或修改配置改变用户名或密码
+- Then 旧会话立即失效，旧密码不能登录，新凭据可登录
+- And 仅修改其它配置不会使有效会话失效
+
+### WEB-06 会话过期与退出
+
+- Given 已登录会话
+- When 超过会话有效期或调用退出
+- Then 后续 RPC 返回 401，Cookie 被清除，需要重新登录
+
+### WEB-07 启动绑定失败
+
+- Given 配置的 Web 监听地址已被占用
+- When manager 启动
+- Then 抓包核心与管理 RPC 继续就绪，Web 未运行
+- And 状态接口暴露最近错误，基础设置页可展示该错误
+
+### WEB-08 监听变更需重启
+
+- Given Web 已在旧地址监听
+- When 保存新的 Web 监听地址
+- Then 当前监听地址不变，状态标记需要重启，重启 manager 后使用新地址
+
+### WEB-09 密码只存哈希且不可经普通配置改写
+
+- Given Web 已有密码哈希
+- When 通过 `get_config` 读取或提交不含新密码的完整配置
+- Then 响应不包含哈希，密码哈希保持不变
+- And 提交不同的 `password_hash` 被拒绝
+- And 基础设置提交新密码后配置只保存新哈希，Web 登录使用新密码
+
+### WEB-10 基础设置权限收窄
+
+- Given rpcd 与 ACL 配置
+- When LuCI 查询方法列表或执行基础设置保存
+- Then 只暴露 `get_basic`、`apply_basic`，其它管理方法不可经由 rpcd 调用
+- And 基础设置保存不能改变设备、插件、上游或 MCP 配置
+
+### WEB-11 LuCI 单页与独立 Web 入口
+
+- Given manager 运行且 Web 正在监听
+- When 打开 LuCI 抓包代理页面
+- Then 只有一个基础设置页，展示捕获开关、Web 监听、用户名、密码设置状态、运行状态和打开独立 Web 的链接
+- And 监听地址或用户名变化后保存成功，密码留空不改变原密码
+- And Web 未运行时显示错误而不提供失效链接
+
+### WEB-12 静态资源与安全头
+
+- Given Web 服务运行
+- When 请求首页、脚本资源与 API
+- Then 首页与脚本可用、目录不可列出、API 与 HTML 禁止缓存
+- And 响应包含 CSP、nosniff、禁止 iframe 与 no-referrer
+
+### WEB-13 独立 Web 页面与登录门禁
+
+- Given 未登录的浏览器
+- When 访问独立 Web 页面或直接访问页面路由
+- Then 先显示登录页，不展示管理数据
+- And 登录后可进入概览、设备、上游、Flows、插件、诊断与设置页，退出后返回登录页
+
+### WEB-14 业务功能不丢失
+
+- Given 已登录独立 Web
+- When 打开原有七个业务页面并执行既有操作
+- Then 原有 Flows 协议内容展示、风险确认、版本冲突重载、MCP 令牌只写、上游密码保留等行为保持可用
+
+### WEB-15 监听异常与服务关闭
+
+- Given manager 正在运行并托管 Web
+- When manager 正常停止
+- Then 不再接受 Web 连接，服务等待在途请求退出，监听与 goroutine 释放
+
+## 测试与交付
+
+- Go 单元测试：配置默认值/校验/哈希与脱敏、会话与限流、HTTP 认证/CSRF/头/静态资源/并发、manager 启停与状态。
+- 集成测试：真实 manager 启动后通过 HTTP 登录并调用 RPC；密码变更导致旧会话失效；绑定失败降级；生成密码只打印一次。
+- Node 静态与模拟测试：rpcd/ACL/单页菜单、基础设置交互、独立 Web 运行时、现有页面行为回归。
+- 浏览器验收：有头浏览器走首次随机密码登录、改密、主要页面和移动端宽度；脚本自动化才用无头。
+- 打包与运行回归：重建 IPK，验证嵌入 Web 资源的安装文件、权限与 OpenWrt rootfs 下 manager 启动/停止、Web 登录、数据面清理。
+- 提交前执行默认与无标签全仓测试、Go 1.23 容器四标签 race/vet、独立审查；只提交计划内文件。
+
+## 已知边界
+
+- Web 使用 HTTP；管理员密码在局域网明文传输。默认监听所有接口，部署者需确保 9876 不被暴露到不受信网络。
+- 用户名或密码变更导致所有会话失效，包括当前浏览器之外的会话；监听地址变更需要重启 manager。
+- 会话仅存内存，manager 重启或崩溃后需要重新登录。
+- 基础设置通过 rpcd 调用 manager；manager 未运行时只能显示错误，不能离线修改配置。

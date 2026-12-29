@@ -20,6 +20,7 @@ import (
 	"github.com/mzzsfy/luci-capture-proxy/internal/nft"
 	"github.com/mzzsfy/luci-capture-proxy/internal/rpcclient"
 	"github.com/mzzsfy/luci-capture-proxy/internal/system"
+	"golang.org/x/crypto/bcrypt"
 )
 
 const (
@@ -303,7 +304,23 @@ func testBaseConfig(t *testing.T) config.Config {
 	cfg.Limits.MaxDevices = 8
 	cfg.Proxy.PortBase = proxyBase
 	cfg.DNS.PortBase = dnsBase
+	cfg.Web.Listen = "127.0.0.1:0"
+	cfg.Web.PasswordHash = testWebPasswordHash(t)
 	return cfg
+}
+
+var computeTestWebPasswordHash = sync.OnceValues(func() (string, error) {
+	hash, err := bcrypt.GenerateFromPassword([]byte("test-web-password"), bcrypt.MinCost)
+	return string(hash), err
+})
+
+func testWebPasswordHash(t *testing.T) string {
+	t.Helper()
+	hash, err := computeTestWebPasswordHash()
+	if err != nil {
+		t.Fatalf("生成测试 Web 密码哈希: %v", err)
+	}
+	return hash
 }
 
 func testDevice(name string, policies ...string) config.Device {

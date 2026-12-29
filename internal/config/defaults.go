@@ -24,6 +24,8 @@ const (
 	defaultFlowQueueSize   = 1024
 	defaultDialTimeout     = 10 * time.Second
 	defaultMCPListen       = "127.0.0.1:8787"
+	defaultWebListen       = ":9876"
+	defaultWebUsername     = "admin"
 )
 
 // 头部与正文样本的配置上限共同约束单个 flow 详情的传输体积。
@@ -89,6 +91,10 @@ func Default() Config {
 		MCP: MCP{
 			Enabled: false,
 			Listen:  defaultMCPListen,
+		},
+		Web: Web{
+			Listen:   defaultWebListen,
+			Username: defaultWebUsername,
 		},
 	}
 }

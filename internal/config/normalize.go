@@ -37,6 +37,11 @@ func NormalizeMAC(input string) (string, error) {
 
 func (c *Config) Normalize() error {
 	c.Network.LANInterface = strings.TrimSpace(c.Network.LANInterface)
+	c.Web.Username = strings.TrimSpace(c.Web.Username)
+	c.Web.Listen = strings.TrimSpace(c.Web.Listen)
+	if listen, err := parseWebListen(c.Web.Listen); err == nil {
+		c.Web.Listen = listen
+	}
 	if listen, err := parseMCPListen(c.MCP.Listen); err == nil {
 		c.MCP.Listen = listen
 	} else {

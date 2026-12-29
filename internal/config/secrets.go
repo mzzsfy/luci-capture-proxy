@@ -10,6 +10,8 @@ func (c Config) Redacted() Config {
 	}
 	out.MCP.TokenSet = out.MCP.Token != ""
 	out.MCP.Token = ""
+	out.Web.PasswordSet = out.Web.PasswordHash != ""
+	out.Web.PasswordHash = ""
 	return out
 }
 
@@ -48,5 +50,13 @@ func (c *Config) RehydrateSecrets(existing Config) error {
 		c.MCP.Token = ""
 		c.MCP.TokenSet = false
 	}
+	switch {
+	case c.Web.PasswordHash != "" && c.Web.PasswordHash != existing.Web.PasswordHash:
+		return fmt.Errorf("web.password_hash 只能通过基础设置修改")
+	case c.Web.PasswordSet && existing.Web.PasswordHash == "":
+		return fmt.Errorf("Web 声明已设置密码，但原配置中不存在密码")
+	}
+	c.Web.PasswordHash = existing.Web.PasswordHash
+	c.Web.PasswordSet = false
 	return nil
 }

@@ -48,6 +48,7 @@ type Config struct {
 	Flows          Flows        `json:"flows"`
 	Limits         Limits       `json:"limits"`
 	MCP            MCP          `json:"mcp"`
+	Web            Web          `json:"web"`
 }
 
 type Network struct {
@@ -142,6 +143,13 @@ type MCP struct {
 	Listen   string `json:"listen"`
 	Token    string `json:"token,omitempty"`
 	TokenSet bool   `json:"token_set,omitempty"`
+}
+
+type Web struct {
+	Listen       string `json:"listen"`
+	Username     string `json:"username"`
+	PasswordHash string `json:"password_hash,omitempty"`
+	PasswordSet  bool   `json:"password_set,omitempty"`
 }
 
 type Limits struct {

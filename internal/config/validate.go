@@ -58,6 +58,9 @@ func (c Config) Validate() error {
 	if err := validateMCP(c); err != nil {
 		return err
 	}
+	if err := validateWeb(c); err != nil {
+		return err
+	}
 	return nil
 }
 
