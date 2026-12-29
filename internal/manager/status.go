@@ -97,6 +97,7 @@ func (m *Manager) Status(ctx context.Context) (*Status, error) {
 		Metrics:        metricsSnapshot,
 	}
 	status.MCP = m.mcpRuntimeStatus(cfg)
+	status.Web = m.webRuntimeStatusLocked(cfg)
 	root := m.ca.RootCertificate()
 	if root != nil {
 		status.CA = caStatus{
@@ -287,12 +288,21 @@ type Status struct {
 	Metrics         map[string]int64       `json:"metrics"`
 	Connections     connectionStatus       `json:"connections"`
 	MCP             mcpStatus              `json:"mcp"`
+	Web             webStatus              `json:"web"`
 	LastApply       lastApplyInfo          `json:"last_apply"`
 }
 
 type mcpStatus struct {
 	Running         bool   `json:"running"`
 	Listen          string `json:"listen,omitempty"`
+	LastError       string `json:"last_error,omitempty"`
+	RestartRequired bool   `json:"restart_required"`
+}
+
+type webStatus struct {
+	Running         bool   `json:"running"`
+	Listen          string `json:"listen,omitempty"`
+	BoundListen     string `json:"bound_listen,omitempty"`
 	LastError       string `json:"last_error,omitempty"`
 	RestartRequired bool   `json:"restart_required"`
 }

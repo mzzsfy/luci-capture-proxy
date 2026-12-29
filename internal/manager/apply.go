@@ -60,6 +60,10 @@ type riskyDevice struct {
 
 // ApplyConfig 以事务方式替换配置；失败时保留旧版本运行。
 func (m *Manager) ApplyConfig(expectedRevision uint64, candidate config.Config, riskAcknowledged bool) (ApplyResult, error) {
+	return m.applyConfig(expectedRevision, candidate, riskAcknowledged, "")
+}
+
+func (m *Manager) applyConfig(expectedRevision uint64, candidate config.Config, riskAcknowledged bool, webPasswordHash string) (ApplyResult, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	attempted := m.now()
@@ -83,6 +87,10 @@ func (m *Manager) ApplyConfig(expectedRevision uint64, candidate config.Config, 
 	}
 	if err := candidate.RehydrateSecrets(current); err != nil {
 		return m.failApply(attempted, newApplyError(CodeInvalidConfig, err.Error(), nil), false)
+	}
+	if webPasswordHash != "" {
+		candidate.Web.PasswordHash = webPasswordHash
+		candidate.Web.PasswordSet = false
 	}
 	candidate.Revision = expectedRevision + 1
 	if err := config.AssignDeviceSlots(&candidate, current.Devices); err != nil {
@@ -188,6 +196,7 @@ func (m *Manager) ApplyConfig(expectedRevision uint64, candidate config.Config, 
 	m.state.Store(newState)
 	m.revision.Store(newConfig.Revision)
 	m.updateMCPAccessLocked(newConfig.MCP)
+	m.updateWebCredentialsLocked(newConfig.Web)
 	if err := tx.Commit(); err != nil {
 		m.logger.Error("提交 fake 映射事务失败", "error", err)
 		m.metrics.Inc(metrics.ConfigFailure)

@@ -160,6 +160,10 @@ func (m *Manager) handleRPC(w http.ResponseWriter, r *http.Request) {
 		writeRPCError(w, http.StatusNotFound, &ApplyError{Code: CodeNotFound, Message: "未知管理路径"})
 		return
 	}
+	m.serveRPC(w, r)
+}
+
+func (m *Manager) serveRPC(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeRPCError(w, http.StatusMethodNotAllowed, &ApplyError{Code: CodeBadRequest, Message: "仅支持 POST"})
 		return
@@ -194,6 +198,17 @@ func (m *Manager) dispatchRPC(ctx context.Context, request rpcRequest) (any, err
 			return nil, err
 		}
 		return getConfigResult{Revision: revision, Config: cfg}, nil
+	case "get_basic":
+		if err := decodeParams(request.Params, &struct{}{}); err != nil {
+			return nil, err
+		}
+		return m.BasicConfig()
+	case "apply_basic":
+		var params applyBasicParams
+		if err := decodeParams(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return m.ApplyBasic(params)
 	case "apply_config":
 		var params applyConfigParams
 		if err := decodeParams(request.Params, &params); err != nil {

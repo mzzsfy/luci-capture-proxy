@@ -89,13 +89,16 @@ type Manager struct {
 	revision atomic.Uint64
 	fatal    chan error
 
-	serviceCtx context.Context
-	cancel     context.CancelFunc
-	serveWG    sync.WaitGroup
-	bgWG       sync.WaitGroup
-	rpcWG      sync.WaitGroup
-	listeners  map[string]*deviceListeners
-	rpc        *rpcRuntime
+	serviceCtx   context.Context
+	cancel       context.CancelFunc
+	serveWG      sync.WaitGroup
+	bgWG         sync.WaitGroup
+	rpcWG        sync.WaitGroup
+	webWG        sync.WaitGroup
+	listeners    map[string]*deviceListeners
+	rpc          *rpcRuntime
+	web          *webRuntime
+	webLastError string
 
 	guardSysctls        map[string]string
 	appliedScript       string
@@ -328,6 +331,7 @@ func (m *Manager) Start() error {
 	started = true
 	m.startReaper()
 	m.startMCPLocked(cfg)
+	m.startWebLocked(cfg)
 	return nil
 }
 
@@ -705,6 +709,9 @@ func (m *Manager) Stop(ctx context.Context) error {
 	}
 	m.mu.Unlock()
 
+	if err := m.shutdownWeb(teardownCtx); err != nil {
+		failures = append(failures, err)
+	}
 	if err := closeMCP(teardownCtx, mcpServer); err != nil {
 		failures = append(failures, err)
 	}

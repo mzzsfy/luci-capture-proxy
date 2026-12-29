@@ -56,7 +56,8 @@ func TestManager_ApplyConfig_RebuildsListenersForPortBaseChange(t *testing.T) {
 	requireTCPPort(t, oldProxyPort, true)
 	requireTCPPort(t, oldDNSPort, true)
 
-	proxyBase, dnsBase := uniqueBasePorts(t, current.Config.Limits.MaxDevices)
+	webPort := testListenPort(t, current.Config.Web.Listen)
+	proxyBase, dnsBase := uniqueBasePortsAvoiding(t, current.Config.Limits.MaxDevices, webPort)
 	if proxyBase == current.Config.Proxy.PortBase || dnsBase == current.Config.DNS.PortBase {
 		t.Fatalf("新基址与旧基址相同: proxy=%d dns=%d", proxyBase, dnsBase)
 	}
@@ -107,6 +108,7 @@ func TestManager_ApplyConfig_ReusesCrossTypePortFromExistingListener(t *testing.
 	newProxyBase := current.Config.DNS.PortBase
 	oldDNSPort := before.Devices[0].DNSPort
 	maxDevices := current.Config.Limits.MaxDevices
+	webPort := testListenPort(t, current.Config.Web.Listen)
 
 	var newDNSBase int
 	for attempt := 0; attempt < 100; attempt++ {
@@ -115,6 +117,9 @@ func TestManager_ApplyConfig_ReusesCrossTypePortFromExistingListener(t *testing.
 			continue
 		}
 		if rangesHitCapturePort(candidate, maxDevices) {
+			continue
+		}
+		if portInRange(webPort, candidate, maxDevices) {
 			continue
 		}
 		newDNSBase = candidate

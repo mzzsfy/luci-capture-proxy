@@ -26,6 +26,7 @@ import (
 const (
 	testDeviceMAC       = "02:00:00:00:00:01"
 	testProxyReadPrefix = "test-manager"
+	testWebPassword     = "test-web-password"
 	// 大样本分页与详情在 race 或慢速容器中响应较慢。
 	testRPCTimeout = 60 * time.Second
 )
@@ -297,20 +298,87 @@ func rangesHitCapturePort(base, size int) bool {
 
 func testBaseConfig(t *testing.T) config.Config {
 	t.Helper()
-	proxyBase, dnsBase := uniqueBasePorts(t, 8)
+	const maxDevices = 8
+	proxyBase, dnsBase := uniqueBasePorts(t, maxDevices)
+	webPort := freeTestPortOutside(t, testPortRange{base: proxyBase, size: maxDevices}, testPortRange{base: dnsBase, size: maxDevices})
 	cfg := config.Default()
 	cfg.CaptureEnabled = true
 	cfg.Plugins.EmudhraGuard.DefaultEnabled = false
-	cfg.Limits.MaxDevices = 8
+	cfg.Limits.MaxDevices = maxDevices
 	cfg.Proxy.PortBase = proxyBase
 	cfg.DNS.PortBase = dnsBase
-	cfg.Web.Listen = "127.0.0.1:0"
+	cfg.Web.Listen = net.JoinHostPort("127.0.0.1", strconv.Itoa(webPort))
 	cfg.Web.PasswordHash = testWebPasswordHash(t)
 	return cfg
 }
 
+type testPortRange struct {
+	base int
+	size int
+}
+
+func freeTestPortOutside(t *testing.T, ranges ...testPortRange) int {
+	t.Helper()
+	for attempt := 0; attempt < 200; attempt++ {
+		listener, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			continue
+		}
+		port := listener.Addr().(*net.TCPAddr).Port
+		_ = listener.Close()
+		excluded := false
+		for _, r := range ranges {
+			if portInRange(port, r.base, r.size) {
+				excluded = true
+				break
+			}
+		}
+		if !excluded {
+			return port
+		}
+	}
+	t.Fatal("找不到不与设备端口段冲突的测试端口")
+	return 0
+}
+
+func portInRange(port, base, size int) bool {
+	return port >= base && port < base+size
+}
+
+func uniqueBasePortsAvoiding(t *testing.T, maxDevices int, avoidPorts ...int) (int, int) {
+	t.Helper()
+	for attempt := 0; attempt < 200; attempt++ {
+		proxyBase, dnsBase := uniqueBasePorts(t, maxDevices)
+		conflict := false
+		for _, port := range avoidPorts {
+			if portInRange(port, proxyBase, maxDevices) || portInRange(port, dnsBase, maxDevices) {
+				conflict = true
+				break
+			}
+		}
+		if !conflict {
+			return proxyBase, dnsBase
+		}
+	}
+	t.Fatal("找不到避开 Web 端口的设备端口段")
+	return 0, 0
+}
+
+func testListenPort(t *testing.T, address string) int {
+	t.Helper()
+	_, portText, err := net.SplitHostPort(address)
+	if err != nil {
+		t.Fatalf("解析监听地址 %q: %v", address, err)
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil {
+		t.Fatalf("解析监听端口 %q: %v", portText, err)
+	}
+	return port
+}
+
 var computeTestWebPasswordHash = sync.OnceValues(func() (string, error) {
-	hash, err := bcrypt.GenerateFromPassword([]byte("test-web-password"), bcrypt.MinCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte(testWebPassword), bcrypt.MinCost)
 	return string(hash), err
 })
 
