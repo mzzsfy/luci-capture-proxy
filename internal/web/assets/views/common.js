@@ -378,7 +378,9 @@ function decodeBodySample(value) {
 			return { kind: 'base64', text: value, bytes: bytes.length };
 	}
 
-	return { kind: 'text', text: text, bytes: bytes.length };
+	// TextDecoder 默认移除开头的 UTF-8 BOM；对比时仍需区分它。
+	const bom = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+	return { kind: 'text', text, bytes: bytes.length, bom };
 }
 
 function formatBytes(value) {

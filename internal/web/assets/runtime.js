@@ -203,7 +203,7 @@
 
 			function focusableElements() {
 				return Array.prototype.slice.call(dialog.querySelectorAll(
-					'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), ' +
+					'button:not([disabled]), summary, [href], input:not([disabled]), select:not([disabled]), ' +
 					'textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
 				));
 			}

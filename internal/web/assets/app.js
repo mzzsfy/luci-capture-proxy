@@ -26,7 +26,7 @@
 	var sessionCheckSeq = 0;
 	var authenticated = false;
 	var currentUser = '';
-	var loggingOut = false;
+	CP.auth.loggingOut = false;
 
 	function setSession(username, csrf) {
 		CP.session = { authenticated: true, username: username, csrf: csrf };
@@ -333,14 +333,14 @@
 		if (!authenticated)
 			return;
 		clearSession();
-		loggingOut = false;
+		CP.auth.loggingOut = false;
 		navToken = runtime.resetView();
 		viewRoot = null;
 		renderLogin('会话已过期，请重新登录');
 	}
 
 	function finishLogout() {
-		loggingOut = false;
+		CP.auth.loggingOut = false;
 		clearSession();
 		navToken = runtime.resetView();
 		viewRoot = null;
@@ -350,9 +350,9 @@
 	}
 
 	function handleLogout(ev) {
-		if (loggingOut)
+		if (CP.auth.loggingOut)
 			return;
-		loggingOut = true;
+		CP.auth.loggingOut = true;
 		var button = ev.currentTarget;
 		button.disabled = true;
 		api.fetch('/api/logout', {
@@ -363,7 +363,7 @@
 		}, function(err) {
 			if (err && (err.reported || err.cancelled))
 				return;
-			loggingOut = false;
+			CP.auth.loggingOut = false;
 			button.disabled = false;
 			runtime.notify('error', '退出失败：' + ((err && err.message) || '未知错误'));
 		});

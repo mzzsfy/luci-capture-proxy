@@ -70,18 +70,22 @@ function presetControls(view) {
 			if (!label)
 				throw new Error('请填写筛选名称');
 			const filters = view.readFilters();
-			if (loadPresets(key).some(item => item.name === label) && !await common.confirm('覆盖筛选', `替换“${label}”的条件？`, '覆盖', false))
+			if (loadPresets(key).some(item => item.name === label) && !await view.confirmAction('覆盖筛选', `替换“${label}”的条件？`, '覆盖', false))
 				return;
 			store(loadPresets(key).filter(item => item.name !== label).concat({ name: label, filters }), label);
 			common.notify('info', '已在当前浏览器保存筛选');
 		}));
 		const apply = common.button('应用筛选', { 'class': 'btn' }, () => common.press(apply, () => {
-			const { filters } = items.find(item => item.name === select.value);
-			return view.queryNow(filters, 0);
+			const saved = loadPresets(key).find(item => item.name === select.value);
+			if (!saved) {
+				draw('');
+				throw new Error('该筛选不存在或已无法读取，已更新列表');
+			}
+			return view.queryNow(saved.filters, 0);
 		}));
 		const remove = common.button('删除筛选', { 'class': 'btn' }, () => common.press(remove, async () => {
 			const label = select.value;
-			if (await common.confirm('删除筛选', `删除浏览器内的“${label}”？不会删除会话。`, '删除', true))
+			if (await view.confirmAction('删除筛选', `删除浏览器内的“${label}”？不会删除会话。`, '删除', true))
 				store(loadPresets(key).filter(item => item.name !== label), '');
 		}));
 		const sync = () => { apply.disabled = remove.disabled = !select.value; };
@@ -318,24 +322,34 @@ function comparisonInfoText(flow, config) {
 	].map(row => row[0] + ': ' + row[1]).join('\n');
 }
 
-function comparisonSample(leftValue, rightValue) {
+function sampleLabel(sample) {
+	if (sample.kind === 'empty')
+		return '无采样';
+	if (sample.kind === 'base64')
+		return '二进制 · base64';
+	return sample.bom ? 'UTF-8 文本 · 带 BOM' : 'UTF-8 文本';
+}
+
+function sampleDiff(title, leftValue, rightValue) {
 	const left = common.decodeBodySample(leftValue);
 	const right = common.decodeBodySample(rightValue);
-	let leftText = left.kind === 'empty' ? '（无采样）' : left.text;
-	let rightText = right.kind === 'empty' ? '（无采样）' : right.text;
-	const notes = [];
-	if (left.kind === 'text' && right.kind === 'text') {
-		const prettyLeft = formatJSONSample(left.text);
-		const prettyRight = formatJSONSample(right.text);
-		if (prettyLeft !== null && prettyRight !== null) {
-			leftText = prettyLeft;
-			rightText = prettyRight;
-			notes.push('有效 JSON 样本已缩进后比较。');
-		}
+	if (left.kind !== right.kind || left.bom !== right.bom) {
+		const labeled = sample => `【${sampleLabel(sample)}】` + (sample.text ? '\n' + sample.text : '');
+		return diffSection(title, labeled(left), labeled(right));
 	}
-	if ((left.kind !== 'empty' && left.kind !== 'text') || (right.kind !== 'empty' && right.kind !== 'text'))
-		notes.push('非 UTF-8 样本按 base64 文本比较。');
-	return { leftText, rightText, notes };
+	if (left.kind === 'empty')
+		return diffSection(title, '（无采样）', '（无采样）');
+	if (left.kind === 'base64')
+		return diffSection(title, left.text, right.text, [ '二进制样本按 base64 文本比较。' ]);
+	const prettyLeft = formatJSONSample(left.text);
+	const prettyRight = left.text === right.text ? prettyLeft : formatJSONSample(right.text);
+	if (prettyLeft === null || prettyRight === null)
+		return diffSection(title, left.text, right.text);
+	if (prettyLeft !== prettyRight || left.text === right.text)
+		return diffSection(title, prettyLeft, prettyRight, [ '有效 JSON 样本已缩进后比较。' ]);
+	const section = diffSection(title, left.text, right.text, [ 'JSON 格式化后无差异，按原文比较空白变化。' ]);
+	section.formatOnly = true;
+	return section;
 }
 
 function diffOperations(beforeText, afterText) {
@@ -409,6 +423,8 @@ function diffSection(title, beforeText, afterText, notes) {
 function diffSectionSummary(section) {
 	if (!section.different)
 		return '相同';
+	if (section.formatOnly)
+		return 'JSON 格式化后无差异，原文不同';
 	if (section.added === 0 && section.removed === 0)
 		return '仅换行符不同';
 	return '+' + section.added + ' / -' + section.removed;
@@ -437,6 +453,54 @@ function contextDiffOps(ops) {
 	return out;
 }
 
+// 先分给增删两侧各一半，未用完的额度让给另一侧。
+function limitedChanges(section) {
+	const half = Math.floor(DIFF_LINE_LIMIT / 2);
+	const removed = Math.min(section.removed, Math.max(half, DIFF_LINE_LIMIT - section.added));
+	const remaining = { del: removed, add: DIFF_LINE_LIMIT - removed };
+	return section.ops.filter(op => {
+		if (!remaining[op.type])
+			return false;
+		remaining[op.type]--;
+		return true;
+	});
+}
+
+// 连续替换段中，删除行和新增行按原顺序配对，共用首个变化附近的窗口。
+function alignLongLines(ops) {
+	let removed = -1;
+	for (let i = 0; i < ops.length; i++) {
+		if (ops[i].type === 'same') {
+			removed = -1;
+		} else if (ops[i].type === 'del') {
+			if (removed < 0)
+				removed = i;
+		} else if (removed >= 0 && ops[removed].type === 'del') {
+			const left = ops[removed++], right = ops[i];
+			const length = Math.max(left.text.length, right.text.length);
+			if (length <= DIFF_LINE_CHARS)
+				continue;
+			let first = 0;
+			while (first < length && left.text[first] === right.text[first])
+				first++;
+			let start = Math.max(0, Math.min(length - DIFF_LINE_CHARS, first - Math.floor(DIFF_LINE_CHARS / 2)));
+			// 起点位于公共前缀，跳过残缺字符而不把末尾差异挤出窗口。
+			if (start && /[\uDC00-\uDFFF]/.test(left.text[start]))
+				start++;
+			left.start = right.start = start;
+		}
+	}
+}
+
+function diffLinePreview({ text, start = 0 }) {
+	if (!start && text.length <= DIFF_LINE_CHARS)
+		return text;
+	let end = Math.min(text.length, start + DIFF_LINE_CHARS);
+	if (/[\uD800-\uDBFF]/.test(text[end - 1]))
+		end--;
+	return (start ? '… ' : '') + text.slice(start, end) + (end < text.length ? ' …（本行已截断）' : ' （本行开头已截断）');
+}
+
 function diffSectionNode(section) {
 	const details = E('details', { 'class': 'cp-diff-section', open: section.different ? 'open' : null });
 	details.appendChild(E('summary', {}, section.title + ' · ' + diffSectionSummary(section)));
@@ -446,19 +510,19 @@ function diffSectionNode(section) {
 		return details;
 	}
 	let ops = section.ops;
+	alignLongLines(ops);
 	if (ops.length > DIFF_LINE_LIMIT) {
 		ops = contextDiffOps(ops);
 		details.appendChild(E('p', { 'class': 'cp-muted' }, '行数较多，仅展示差异附近的内容。'));
 	}
 	if (ops.length > DIFF_LINE_LIMIT) {
-		ops = ops.slice(0, DIFF_LINE_LIMIT);
-		details.appendChild(E('p', { 'class': 'cp-muted' }, '内容较多，仅展示前 ' + DIFF_LINE_LIMIT + ' 行。'));
+		ops = limitedChanges(section);
+		details.appendChild(E('p', { 'class': 'cp-muted' }, `内容较多，省略上下文，仅展示最多 ${DIFF_LINE_LIMIT} 行增删内容。`));
 	}
 	const lines = E('div', { 'class': 'cp-diff-lines' });
 	ops.forEach(function(op) {
 		const prefix = op.type === 'del' ? '- ' : op.type === 'add' ? '+ ' : op.type === 'gap' ? '… ' : '  ';
-		const text = op.text.length > DIFF_LINE_CHARS ? op.text.slice(0, DIFF_LINE_CHARS) + ' …（本行已截断）' : op.text;
-		lines.appendChild(E('div', { 'class': 'cp-diff-line cp-diff-' + op.type }, prefix + text));
+		lines.appendChild(E('div', { 'class': 'cp-diff-line cp-diff-' + op.type }, prefix + diffLinePreview(op)));
 	});
 	details.appendChild(lines);
 	return details;
@@ -478,14 +542,12 @@ function comparisonLegend(label, flow) {
 }
 
 function comparisonContent(a, b, config) {
-	const requestSample = comparisonSample(a.request_body_sample, b.request_body_sample);
-	const responseSample = comparisonSample(a.response_body_sample, b.response_body_sample);
 	const sections = [
 		diffSection('基本信息', comparisonInfoText(a, config), comparisonInfoText(b, config)),
 		diffSection('请求头', headerText(a.request_headers), headerText(b.request_headers)),
 		diffSection('响应头', headerText(a.response_headers), headerText(b.response_headers)),
-		diffSection('请求正文样本', requestSample.leftText, requestSample.rightText, requestSample.notes),
-		diffSection('响应正文样本', responseSample.leftText, responseSample.rightText, responseSample.notes)
+		sampleDiff('请求正文样本', a.request_body_sample, b.request_body_sample),
+		sampleDiff('响应正文样本', a.response_body_sample, b.response_body_sample)
 	];
 	const changed = sections.filter(section => section.different);
 	return [
@@ -494,7 +556,7 @@ function comparisonContent(a, b, config) {
 			changed.length ? '差异区域：' + changed.map(section => section.title + '（' + diffSectionSummary(section) + '）').join('、')
 				: '未发现差异（仅比较已保存的基本信息、头部和正文样本）。'),
 		...sections.map(diffSectionNode),
-		E('p', { 'class': 'cp-muted cp-compare-note' }, '对比范围：基本信息、请求/响应头与正文样本。头部和样本仅覆盖已保存部分，不比较协议内容、ID 和时间。')
+		E('p', { 'class': 'cp-muted cp-compare-note' }, '对比范围：已保存的基本信息、请求/响应头与正文样本。− 为 A，+ 为 B。包含耗时，不比较协议内容、ID、开始或完成时间。')
 	];
 }
 
@@ -641,7 +703,8 @@ CP.views.define('flows', {
 		this.followButton.setAttribute('aria-pressed', 'true');
 		this.followHint.textContent = `每 ${FOLLOW_SECONDS} 秒刷新首页`;
 		const current = () => this.following === session && document.contains(this.root);
-		const busy = () => document.hidden || this.detailLoading || document.querySelector('.cp-modal-body') || this.records.contains(document.activeElement);
+		const busy = () => CP.auth.loggingOut || document.hidden || this.pendingDialog?.kind === 'detail' ||
+			document.querySelector('.cp-modal-body') || this.records.contains(document.activeElement);
 		const schedule = () => { session.timer = setTimeout(poll, FOLLOW_SECONDS * 1000); };
 		const poll = async () => {
 			if (!current())
@@ -767,11 +830,13 @@ CP.views.define('flows', {
 			}))
 		]);
 
-		const snapshot = E('div', { 'class': 'cp-flow-snapshot' });
-		const statsButton = common.button('全部匹配统计', { 'class': 'btn' }, () => common.press(statsButton, async () => {
-			if (this.pendingList)
+		const snapshot = this.snapshot = E('div', { 'class': 'cp-flow-snapshot' });
+		this.loadingHint = E('span', { 'class': 'cp-muted', role: 'status' });
+		const statsButton = this.statsButton = common.button('全部匹配统计', { 'class': 'btn' }, async () => {
+			if (this.pendingList || this.pendingStats)
 				return;
 			const ticket = this.pendingStats = {};
+			statsButton.disabled = true;
 			statsButton.textContent = '统计中…';
 			try {
 				const stats = await common.call('flow_stats', buildFlowQuery(this.state.filters));
@@ -782,11 +847,15 @@ CP.views.define('flows', {
 					]);
 			} catch (err) {
 				if (ticket === this.pendingStats)
-					throw err;
+					common.notifyError(err);
 			} finally {
-				statsButton.textContent = '全部匹配统计';
+				if (ticket === this.pendingStats) {
+					this.pendingStats = null;
+					statsButton.disabled = false;
+					statsButton.textContent = '全部匹配统计';
+				}
 			}
-		}));
+		});
 		this.records = E('div');
 		this.drawRecords();
 		return [
@@ -795,7 +864,7 @@ CP.views.define('flows', {
 			common.section('过滤条件', [ fields ]),
 			common.section('记录', [
 				E('div', { 'class': 'cp-actions' }, [ statsButton, E('span', { 'class': 'cp-muted' }, '按已提交的条件跨页汇总，数据较多时请先限定时间。') ]),
-				snapshot, this.records
+				this.loadingHint, snapshot, this.records
 			])
 		];
 	},
@@ -837,11 +906,8 @@ CP.views.define('flows', {
 					'aria-label': '选择对比：' + [ flow.method || '—', flow.host || '', flow.path || '', flow.id || '' ].join(' ')
 				});
 				selectBox.addEventListener('change', function() { self.selectCompareFlow(flow, selectBox); });
-				var detailButton = common.button('详情', {}, function(ev) {
-					common.press(ev.currentTarget, function() {
-						return self.loadDetail(flow.id);
-					});
-				});
+				const detailButton = common.button('详情', { 'class': 'cbi-button-action cp-flow-detail' },
+					() => self.loadDetail(flow.id, detailButton));
 				const group = statusGroup(flow.status);
 				const tone = flow.error || group === '5xx' ? 'error' : group === '4xx' ? 'warn' : group === 'other' ? 'neutral' : 'ok';
 				var statusCell = [ flow.status ? common.badge(String(flow.status), tone) : '—' ];
@@ -884,14 +950,8 @@ CP.views.define('flows', {
 			const download = common.button('导出本页统计', { 'class': 'btn cp-flow-download', title: '仅导出汇总数字，不含请求内容' }, () => {
 				common.downloadText('flow-page-stats.json', JSON.stringify(stats, null, 2), 'application/json');
 			});
-			const compare = common.button('对比所选（' + this.state.selected.length + '/' + COMPARE_LIMIT + '）', {
-				'class': 'btn',
-				'disabled': this.state.selected.length === COMPARE_LIMIT && !this.pendingCompare ? null : 'disabled'
-			}, () => self.compareSelected());
-			const clearCompare = common.button('清除选择', {
-				'class': 'btn',
-				'disabled': this.state.selected.length ? null : 'disabled'
-			}, () => self.clearCompareSelection());
+			const compare = common.button('对比所选', { 'class': 'btn' }, () => self.compareSelected());
+			const clearCompare = common.button('清除选择', { 'class': 'btn' }, () => self.resetCompareSelection());
 			this.compareButton = compare;
 			this.clearCompareButton = clearCompare;
 			listNode = [
@@ -965,77 +1025,73 @@ CP.views.define('flows', {
 		return filters;
 	},
 
-	queryNow: function(filters, offset) {
-		this.stopFollowing();
-		this.pendingStats = null;
-		this.pendingCompare = null;
-		this.resetCompareSelection();
-		var self = this;
-		var query;
-		try {
-			query = buildFlowQuery(filters, offset);
-		} catch (err) {
-			return Promise.reject(common.notifyError(err));
-		}
-		const ticket = this.pendingList = {};
-		return common.call('list_flows', query).then(function(result) {
-			if (ticket !== self.pendingList)
-				return;
-			self.pendingList = null;
-			self.state.filters = filters;
-			self.state.offset = offset;
-			self.state.flows = (result && result.flows) || [];
-			self.state.lastCount = self.state.flows.length;
-			self.draw();
-		}, function(err) {
-			if (ticket === self.pendingList) {
-				self.pendingList = null;
-				throw common.notifyError(err);
-			}
-		});
+	refresh: function() {
+		return this.queryNow(this.state.filters, 0, true);
 	},
 
-	refresh: function() {
+	setListBusy: function(busy) {
+		if (!this.records)
+			return;
+		this.records.setAttribute('aria-busy', String(busy));
+		this.loadingHint.textContent = busy ? '正在加载新列表，当前仍显示上次结果…' : '';
+		this.snapshot.hidden = busy;
+		this.statsButton.disabled = busy;
+		this.statsButton.textContent = '全部匹配统计';
+		this.followButton.disabled = busy || this.state.offset > 0;
+		this.records.querySelectorAll('.cp-compare-select, .cp-flow-detail').forEach(control => { control.disabled = busy; });
+	},
+
+	queryNow: async function(filters, offset, reloadConfig = false) {
 		this.stopFollowing();
 		this.pendingStats = null;
-		this.pendingCompare = null;
+		this.setPendingDialog(null);
 		this.resetCompareSelection();
-		var self = this;
-		var filters = this.state.filters;
-		var query;
-		try {
-			query = buildFlowQuery(filters, 0);
-		} catch (err) {
-			return Promise.reject(common.notifyError(err));
-		}
 		const ticket = this.pendingList = {};
-		return Promise.all([
-			common.call('status', {}),
-			common.getConfig(),
-			common.call('list_flows', query)
-		]).then(function(res) {
-			if (ticket !== self.pendingList)
+		this.setListBusy(true);
+		try {
+			const query = buildFlowQuery(filters, offset);
+			const [ result, status, config ] = await Promise.all([
+				common.call('list_flows', query),
+				reloadConfig && common.call('status', {}),
+				reloadConfig && common.getConfig()
+			]);
+			if (ticket !== this.pendingList)
 				return;
-			self.pendingList = null;
-			self.store.status = res[0];
-			self.store.config = res[1].config;
-			self.store.revision = res[1].revision;
-			self.state.filters = filters;
-			self.state.offset = 0;
-			self.state.flows = (res[2] && res[2].flows) || [];
-			self.state.lastCount = self.state.flows.length;
-			self.draw();
-		}, function(err) {
-			if (ticket === self.pendingList) {
-				self.pendingList = null;
-				throw common.notifyError(err);
-			}
-		});
+			if (reloadConfig)
+				this.store = { status, config: config.config, revision: config.revision };
+			this.state.filters = filters;
+			this.state.offset = offset;
+			this.state.flows = result.flows || [];
+			this.state.lastCount = this.state.flows.length;
+		} catch (err) {
+			if (ticket !== this.pendingList)
+				return;
+			this.pendingList = null;
+			this.setListBusy(false);
+			throw common.notifyError(err);
+		}
+		this.pendingList = null;
+		this.draw();
+	},
+
+	// 详情、对比与确认框共用展示顺序，旧响应不能抢占新操作。
+	setPendingDialog: function(ticket) {
+		if (this.pendingDialog?.button)
+			this.pendingDialog.button.disabled = false;
+		this.pendingDialog = ticket;
+		if (ticket?.button)
+			ticket.button.disabled = true;
+		this.updateCompareControls();
+	},
+
+	confirmAction: function(...args) {
+		this.setPendingDialog(null);
+		return common.confirm(...args);
 	},
 
 	clearFlows: function() {
 		var self = this;
-		return common.confirm('清空 Flows', '确定删除全部已记录的 flow？此操作不可恢复。', '清空', true).then(function(ok) {
+		return this.confirmAction('清空 Flows', '确定删除全部已记录的 flow？此操作不可恢复。', '清空', true).then(function(ok) {
 			if (!ok)
 				return;
 			return common.call('clear_flows', {}).then(function() {
@@ -1049,12 +1105,16 @@ CP.views.define('flows', {
 
 	pruneCompareSelection: function(rows) {
 		const kept = this.state.selected.filter(id => rows.some(row => row.id === id));
-		if (kept.length !== this.state.selected.length)
-			this.pendingCompare = null;
+		if (kept.length !== this.state.selected.length && this.pendingDialog?.kind === 'compare')
+			this.pendingDialog = null;
 		this.state.selected = kept;
 	},
 
 	selectCompareFlow: function(flow, checkbox) {
+		if (this.pendingList || !this.state.flows.includes(flow)) {
+			checkbox.checked = false;
+			return;
+		}
 		const selected = this.state.selected;
 		const index = selected.indexOf(flow.id);
 		if (checkbox.checked) {
@@ -1071,26 +1131,24 @@ CP.views.define('flows', {
 		} else {
 			return;
 		}
-		this.pendingCompare = null;
+		if (this.pendingDialog?.kind === 'compare')
+			this.pendingDialog = null;
 		this.updateCompareControls();
 	},
 
 	updateCompareControls: function() {
-		const count = this.state.selected.length;
+		const count = this.state.selected?.length || 0;
 		if (this.compareButton) {
 			this.compareButton.textContent = '对比所选（' + count + '/' + COMPARE_LIMIT + '）';
-			this.compareButton.disabled = count !== COMPARE_LIMIT || !!this.pendingCompare;
+			this.compareButton.disabled = count !== COMPARE_LIMIT || !!this.pendingList || this.pendingDialog?.kind === 'compare';
 		}
 		if (this.clearCompareButton)
 			this.clearCompareButton.disabled = count === 0;
 	},
 
-	clearCompareSelection: function() {
-		this.resetCompareSelection();
-	},
-
 	resetCompareSelection: function() {
-		this.pendingCompare = null;
+		if (this.pendingDialog?.kind === 'compare')
+			this.pendingDialog = null;
 		this.state.selected = [];
 		if (this.records)
 			this.records.querySelectorAll('.cp-compare-select').forEach(box => { box.checked = false; });
@@ -1098,28 +1156,25 @@ CP.views.define('flows', {
 	},
 
 	compareSelected: async function() {
-		if (this.pendingCompare || this.state.selected.length !== COMPARE_LIMIT)
+		if (this.pendingList || this.pendingDialog?.kind === 'compare' || this.state.selected.length !== COMPARE_LIMIT)
 			return;
 		const ids = this.state.selected.slice();
-		const ticket = this.pendingCompare = {};
-		this.updateCompareControls();
+		const ticket = { kind: 'compare' };
+		this.setPendingDialog(ticket);
 		try {
 			const results = await Promise.all(ids.map(id => common.call('get_flow', { id: id })));
-			if (ticket !== this.pendingCompare || this.state.selected.length !== ids.length ||
-				ids.some(id => !this.state.selected.includes(id)))
+			if (ticket !== this.pendingDialog)
 				return;
 			const flows = results.map(result => result && result.flow);
 			if (flows.some(flow => !flow || typeof(flow) !== 'object'))
 				throw new Error('get_flow 响应缺少 flow');
 			this.showComparison(flows[0], flows[1]);
 		} catch (err) {
-			if (ticket === this.pendingCompare)
+			if (ticket === this.pendingDialog)
 				common.notifyError(err);
 		} finally {
-			if (ticket === this.pendingCompare) {
-				this.pendingCompare = null;
-				this.updateCompareControls();
-			}
+			if (ticket === this.pendingDialog)
+				this.setPendingDialog(null);
 		}
 	},
 
@@ -1127,32 +1182,32 @@ CP.views.define('flows', {
 		common.dialog('请求对比', comparisonContent(a, b, this.store.config || {}), [ { label: '关闭', value: null } ]);
 	},
 
-	loadDetail: function(id) {
-		var self = this;
-		if (this.detailLoading)
-			return Promise.resolve();
-		this.detailLoading = true;
-		var contentPromise = common.call('get_flow_content', { id: id }).then(function(result) {
-			return result || {};
-		}, function(err) {
-			if (err.cancelled || err.reported)
-				throw err;
-			return { error: common.normalizeError(err) };
-		});
-		return Promise.all([
-			common.call('get_flow', { id: id }),
-			contentPromise
-		]).then(function(results) {
-			var flow = results[0] && results[0].flow;
-			if (!flow || typeof(flow) !== 'object')
+	loadDetail: async function(id, button) {
+		if (this.pendingList || this.pendingDialog?.id === id)
+			return;
+		const ticket = { kind: 'detail', id, button };
+		this.setPendingDialog(ticket);
+		try {
+			const [ result, content ] = await Promise.all([
+				common.call('get_flow', { id }),
+				common.call('get_flow_content', { id }).catch(err => {
+					if (err.cancelled || err.reported)
+						throw err;
+					return { error: common.normalizeError(err) };
+				})
+			]);
+			if (ticket !== this.pendingDialog)
+				return;
+			if (!result?.flow || typeof result.flow !== 'object')
 				throw new Error('get_flow 响应缺少 flow');
-			self.showDetail(flow, results[1]);
-		}).then(function() {
-			self.detailLoading = false;
-		}, function(err) {
-			self.detailLoading = false;
-			throw err;
-		});
+			this.showDetail(result.flow, content);
+		} catch (err) {
+			if (ticket === this.pendingDialog)
+				common.notifyError(err);
+		} finally {
+			if (ticket === this.pendingDialog)
+				this.setPendingDialog(null);
+		}
 	},
 
 	showDetail: function(flow, contentResult) {

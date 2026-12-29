@@ -463,6 +463,7 @@ capture-proxy rpc status
 capture-proxy rpc get_config
 capture-proxy rpc --stdin apply_config < apply.json
 capture-proxy rpc --socket /var/run/capture-proxy/manager.sock list_flows
+capture-proxy rpc flow_stats '{"status":"failed","protocol":"h2"}'
 capture-proxy rpc get_flow '{"id":"f-..."}'
 capture-proxy rpc get_flow_content '{"id":"f-..."}'
 ```

@@ -131,6 +131,7 @@ capture-proxy rpc status
 capture-proxy rpc get_config
 capture-proxy rpc --stdin apply_config < apply.json
 capture-proxy rpc list_flows
+capture-proxy rpc flow_stats '{"status":"failed"}'
 capture-proxy rpc get_flow '{"id":"f-..."}'
 capture-proxy rpc get_flow_content '{"id":"f-..."}'
 ```
@@ -139,7 +140,9 @@ capture-proxy rpc get_flow_content '{"id":"f-..."}'
 
 `list_flows` 只返回不含 headers、正文样本与协议内容的轻量摘要，列表文本字段按摘要上限截断，分页上限为 100 条。Flows 页通过 `get_flow` 按 ID 读取头部与样本，再通过 `get_flow_content` 单独读取协议内容与截断标记。`get_flow` 不返回 `protocol_content` 数组；`get_flow_content` 在无内容时返回空数组。两者对不存在或已过期的 ID 返回 `not_found`。
 
-在 **Flows** 页组合输入 Host 或路径关键字、请求方法、协议、状态码或类别（如 `5xx`），点击查询后可开启首页自动刷新，也可以在当前浏览器保存常用筛选。点击“全部匹配统计”按已提交的条件查看跨页汇总快照；排序、P95、瀑布图和统计 JSON 导出仍只针对当前页。勾选同页两条记录后可点“对比所选”，查看基本信息、请求/响应头和正文样本的差异；对比不读取协议内容。详情支持 JSON 样本原文与缩进视图。详见[使用示例与桌面抓包工具对比](docs/flow-analysis.md)。
+在 **Flows** 页可组合查询 Host 或路径关键字、方法、协议、状态码或类别（如 `5xx`），也可在当前浏览器保存常用筛选。第一页可以直接开启自动刷新，无需先查询。“全部匹配统计”按已提交的条件跨页汇总；排序、P95、瀑布图和统计 JSON 导出只针对当前页。
+
+勾选同页两条记录，点“对比所选”查看基本信息、请求/响应头和正文样本的增删。对比包含耗时，不比较 ID、开始或完成时间，也不调用 `get_flow_content`。若两份可格式化的 JSON 对象或数组仅在字符串外的空白不同，对比会标明格式化后无差异并按原文比较。详见[使用示例与桌面抓包工具对比](docs/flow-analysis.md)。
 
 详情拆分和 `proxy.sni_read_limit`、`flows.body_sample_max` 的配置上限沿用旧版 ubus 单条消息的体积预算；`proxy.sni_read_limit` 也约束 MITM 上游响应头。当前 rpcd/ubus 不提供 flow 查询，以上管理 RPC 仅通过本机 Unix socket 或已认证的独立 Web `/api/rpc` 调用。
 
@@ -191,7 +194,7 @@ MCP 是独立于管理 RPC 的可选只读 HTTP 端点，配置键为 `mcp.enabl
 独立 Web 与 LuCI 基础设置的验证范围：
 
 - Go 1.23（Linux 容器）下四个官方 tags 的全仓 `go test -race -p 1` 与 `go vet` 通过。
-- `node scripts/test-ui.mjs` 的 96 组检查覆盖独立 Web 登录门禁、会话失效、模态框、七个业务页、自动刷新与暂停（含当前页选择保留）、常用筛选、跨页统计、两条请求对比、LuCI 基础设置保存与版本冲突，以及菜单、rpcd 和 ACL 白名单。
+- `node scripts/test-ui.mjs` 覆盖独立 Web 登录门禁、会话失效、模态框、七个业务页、自动刷新与暂停、跨标签页常用筛选、跨页统计、请求对比及弹窗乱序、LuCI 基础设置保存与版本冲突，以及菜单、rpcd 和 ACL 白名单。
 - 有头浏览器验证了独立 Web 登录、错误密码与限流、会话过期后重新登录、退出、七页导航、设备删除确认、键盘焦点、设置保存与窄屏布局。
 - 使用安装包和合成记录，在浏览器中验证了 LuCI 基础设置读取、重置密码、用新凭据登录独立 Web、跨页关键字查询、组合过滤、页内排序、P95、瀑布图、JSON 原文切换及长详情键盘滚动。LuCI 采用原版 Bootstrap 主题；测试容器只为缺失的系统板卡信息提供了模拟 `system.board` 响应，基础设置经真实 rpcd、ubus 和 manager 读写。
 - 在合成会话上验证了 Flows 两条请求对比：实际勾选两条后弹窗展示状态、请求头与 JSON 正文的增删差异，相同的响应头折叠，勾选第三条被拦截，查询会清空选择；360px 视口下页面不横溢且表格可内部滚动。
@@ -209,6 +212,7 @@ MCP 是独立于管理 RPC 的可选只读 HTTP 端点，配置键为 `mcp.enabl
 
 未验证或验证范围有限：
 
+- 安装态 `flow_stats` 验证针对空存储的 Web 调用和返回字段。非空聚合另用 Go 测试和本地 manager 的合成会话验证，未在路由器硬件上测量大库扫描开销。
 - 未在真实 OpenWrt 24.10 路由器/虚拟机上进行带真实终端的透明捕获端到端测试；真实内核 nft 规则和 manager/guard 已在 OpenWrt rootfs 环境验证，但 MAC 级流量、DHCP/DNS 客户端和浏览器行为未做硬件/VM 联调。
 - 未在真实内网 AI 客户端/真实模型上验证从提问到 `flows list`→`get` 的完整分析路径；已用 Node SDK 客户端和 manager 集成测试验证协议、工具与真实 flow 读取。
 - 未在真实路由器的 LAN 防火墙下验证 MCP 的局域网访问来源限制，也未做 TLS、公网暴露或多客户端并发压力测试；MCP 默认仅回环，改为 LAN 或通配监听后需自行限制来源。
