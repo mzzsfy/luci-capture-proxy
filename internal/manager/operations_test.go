@@ -390,6 +390,44 @@ func TestManager_FlowStats_Canceled(t *testing.T) {
 	}
 }
 
+func TestManager_UpstreamKind_PreservesNamesAndLegacyRecords(t *testing.T) {
+	env := startTestManager(t, testBaseConfig(t))
+	store := env.m.flowStore()
+	for i, kind := range []string{"proxy", "direct", ""} {
+		f := flowAPITestFlow(fmt.Sprint(i), time.Now().UTC().Add(time.Duration(i)*time.Second))
+		if kind != "" {
+			if err := json.Unmarshal([]byte(`{"upstream_kind":"`+kind+`"}`), &f); err != nil {
+				t.Fatal(err)
+			}
+		}
+		flowAPIRecord(t, store, f)
+	}
+	flowAPIWaitCount(t, env, 3)
+	list, rpcErr, _ := callRPC[flowAPIListResult](t, env.rpc, "list_flows", flow.Query{Upstream: "direct"})
+	if rpcErr != nil || len(list.Flows) != 3 {
+		t.Fatalf("按原始上游名查询: %v, err=%v", list, rpcErr)
+	}
+	for i, want := range []string{"", "direct", "proxy"} {
+		var row struct {
+			ID, Upstream string
+			Kind         string `json:"upstream_kind"`
+		}
+		if err := json.Unmarshal(list.Flows[i], &row); err != nil || row.Kind != want || row.Upstream != "direct" {
+			t.Fatalf("摘要=%s, want kind=%q, err=%v", list.Flows[i], want, err)
+		}
+		get, rpcErr, _ := callRPC[struct{ Flow map[string]any }](t, env.rpc, "get_flow", map[string]string{"id": row.ID})
+		kind, _ := get.Flow["upstream_kind"].(string)
+		if rpcErr != nil || kind != want || get.Flow["upstream"] != row.Upstream {
+			t.Fatalf("详情上游不一致: %v, err=%v", get.Flow, rpcErr)
+		}
+		for _, key := range []string{"request_headers", "response_headers", "request_body_sample", "response_body_sample"} {
+			if value, exists := get.Flow[key]; !exists || value != nil {
+				t.Fatalf("%s 应显式为 null，实际为 %v", key, value)
+			}
+		}
+	}
+}
+
 func TestManager_GetFlow_ReturnsFullFlowAndErrors(t *testing.T) {
 	env := startTestManager(t, testBaseConfig(t))
 	store := env.m.flowStore()

@@ -43,13 +43,18 @@ var (
 
 var errInvalidPruneInterval = errors.New("flows: 清理周期必须为正")
 
+type writeRequest struct {
+	record Flow
+	clear  chan error
+}
+
 // Store 用 bbolt 持久化 flow，并经有界队列异步批量写入。
 type Store struct {
 	db         *bbolt.DB
 	tempPath   string
 	retention  atomic.Int64
 	now        func() time.Time
-	queue      chan Flow
+	queue      chan writeRequest
 	workers    sync.WaitGroup
 	idSequence atomic.Uint64
 
@@ -108,7 +113,7 @@ func open(path string, retention time.Duration, queueSize int, now func() time.T
 		db:       db,
 		tempPath: tempPath,
 		now:      now,
-		queue:    make(chan Flow, queueSize),
+		queue:    make(chan writeRequest, queueSize),
 	}
 	store.retention.Store(int64(retention))
 	if err := db.Update(func(tx *bbolt.Tx) error {
@@ -134,7 +139,7 @@ func (s *Store) Record(flow Flow) bool {
 	}
 	prepared := s.prepare(flow)
 	select {
-	case s.queue <- prepared:
+	case s.queue <- writeRequest{record: prepared}:
 		return true
 	default:
 		return false
@@ -417,13 +422,19 @@ func (q *queryFilter) matches(f *Summary) bool {
 		strings.Contains(strings.ToLower(f.Path), q.Keyword)
 }
 
-// Clear 删除全部 flow。
+// Clear 与写入按入队顺序执行，已取出的旧批次也不能在清空后写回。
 func (s *Store) Clear() error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.closed {
 		return ErrClosed
 	}
+	done := make(chan error, 1)
+	s.queue <- writeRequest{clear: done}
+	return <-done
+}
+
+func (s *Store) clearPersisted() error {
 	err := s.db.Update(func(tx *bbolt.Tx) error {
 		if err := tx.DeleteBucket([]byte(flowsBucket)); err != nil && !errors.Is(err, bbolt.ErrBucketNotFound) {
 			return err
@@ -533,13 +544,11 @@ func (s *Store) run(pruneInterval time.Duration) {
 	defer ticker.Stop()
 	for {
 		select {
-		case flow, ok := <-s.queue:
+		case first, ok := <-s.queue:
 			if !ok {
 				return
 			}
-			if err := s.writeBatch(s.collectBatch(flow)); err != nil {
-				s.reportError(err)
-			}
+			s.processBatch(first)
 		case <-ticker.C:
 			if err := s.prune(); err != nil {
 				s.reportError(err)
@@ -548,21 +557,30 @@ func (s *Store) run(pruneInterval time.Duration) {
 	}
 }
 
-func (s *Store) collectBatch(first Flow) []Flow {
+func (s *Store) processBatch(req writeRequest) {
 	batch := make([]Flow, 0, writeBatchLimit)
-	batch = append(batch, first)
-	for len(batch) < writeBatchLimit {
+collect:
+	for req.clear == nil {
+		batch = append(batch, req.record)
+		if len(batch) == writeBatchLimit {
+			break
+		}
 		select {
-		case flow, ok := <-s.queue:
+		case next, ok := <-s.queue:
 			if !ok {
-				return batch
+				break collect
 			}
-			batch = append(batch, flow)
+			req = next
 		default:
-			return batch
+			break collect
 		}
 	}
-	return batch
+	if len(batch) > 0 {
+		s.reportError(s.writeBatch(batch))
+	}
+	if req.clear != nil {
+		req.clear <- s.clearPersisted()
+	}
 }
 
 func (s *Store) writeBatch(batch []Flow) error {

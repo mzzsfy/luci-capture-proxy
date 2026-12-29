@@ -45,6 +45,9 @@ const (
 // UpstreamDirect 表示 flow 未经代理直连上游。
 const UpstreamDirect = "direct"
 
+// UpstreamProxy 标记实际经由代理的连接，与用户配置的名称无关。
+const UpstreamProxy = "proxy"
+
 // MaxErrorBytes 是错误摘要的存储上限，避免错误文本放大 flow 响应。
 const MaxErrorBytes = 4 << 10
 
@@ -87,6 +90,7 @@ type Flow struct {
 	RequestBodySample  []byte            `json:"request_body_sample"`
 	ResponseBodySample []byte            `json:"response_body_sample"`
 	Upstream           string            `json:"upstream"`
+	UpstreamKind       string            `json:"upstream_kind,omitempty"`
 	RouteID            string            `json:"route_id"`
 	StartedAt          time.Time         `json:"started_at"`
 	CompletedAt        time.Time         `json:"completed_at"`
@@ -110,6 +114,7 @@ type Summary struct {
 	RequestBytes  int64      `json:"request_bytes"`
 	ResponseBytes int64      `json:"response_bytes"`
 	Upstream      string     `json:"upstream"`
+	UpstreamKind  string     `json:"upstream_kind,omitempty"`
 	StartedAt     time.Time  `json:"started_at"`
 	CompletedAt   time.Time  `json:"completed_at"`
 	Error         string     `json:"error"`

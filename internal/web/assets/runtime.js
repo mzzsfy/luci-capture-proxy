@@ -154,9 +154,13 @@
 
 	var activeModal = null;
 	let viewGeneration = 0;
+	const viewCleanup = new Set();
 
 	function resetView() {
 		viewGeneration++;
+		for (const cleanup of viewCleanup)
+			cleanup();
+		viewCleanup.clear();
 		closeModal(null);
 		content(document.getElementById('cp-toasts'), []);
 		return viewGeneration;
@@ -169,6 +173,7 @@
 
 		return new Promise(function(resolve) {
 			var previousFocus = document.activeElement;
+			const generation = viewGeneration;
 			var actions = options.actions && options.actions.length
 				? options.actions
 				: [ { label: '关闭', value: null, className: 'btn' } ];
@@ -249,10 +254,13 @@
 					app.removeAttribute('aria-hidden');
 				if (activeModal && activeModal.overlay === overlay)
 					activeModal = null;
-				if (previousFocus && typeof(previousFocus.focus) === 'function') {
+				if (options.returnFocus || previousFocus) {
 					setTimeout(function() {
-						if (!activeModal && document.contains(previousFocus))
-							previousFocus.focus();
+						if (activeModal || generation !== viewGeneration)
+							return;
+						const target = options.returnFocus ? options.returnFocus() : previousFocus;
+						if (target && document.contains(target) && !target.disabled)
+							target.focus();
 					}, 0);
 				}
 				resolve(value);
@@ -350,6 +358,8 @@
 			credentials: 'same-origin',
 			cache: 'no-store'
 		};
+		if (options.signal)
+			init.signal = options.signal;
 		if (options.body !== undefined) {
 			init.body = JSON.stringify(options.body);
 			if (!hasHeader(headers, 'Content-Type'))
@@ -398,6 +408,7 @@
 	CP.api = { fetch: apiFetch };
 	CP.runtime = {
 		resetView: resetView,
+		onViewReset: cleanup => viewCleanup.add(cleanup),
 		notify: notify,
 		modal: modal,
 		closeModal: closeModal

@@ -208,7 +208,9 @@ Web 凭据规则：
 
 `flows` 的每个元素是轻量列表视图，只包含：
 
-`id`、`device_mac`、`protocol`、`host_source`、`host`、`method`、`path`、`status`、`duration_ms`、`request_bytes`、`response_bytes`、`upstream`、`started_at`、`completed_at`、`error`。
+`id`、`device_mac`、`protocol`、`host_source`、`host`、`method`、`path`、`status`、`duration_ms`、`request_bytes`、`response_bytes`、`upstream`、可选的 `upstream_kind`、`started_at`、`completed_at`、`error`。
+
+`upstream_kind` 按请求使用的连接区分 `direct`（包括代理失败后回退直连）和 `proxy`（使用代理）。旧记录或没有取得连接的请求可能缺少此字段；缺失不等于直连。`upstream` 保持原值，按名称过滤仍是精确匹配，`upstream: "direct"` 也会匹配名称恰好为 `direct` 的代理。需要区分时同时检查出站类型，不能从名称、当前配置或 `route_id` 推断历史连接。
 
 列表不包含 `request_headers`、`response_headers`、`request_body_sample`、`response_body_sample`、`protocol_content`、`protocol_content_truncated` 与 `route_id`，并对 `host`、`method`、`path`、`upstream`、`error` 等摘要文本按列表上限截断，避免大字段进入列表；需要完整文本、头部、正文样本或路由时用 `get_flow` 按 ID 读取，协议内容用 `get_flow_content` 读取。
 
@@ -240,7 +242,7 @@ Web 凭据规则：
 
 - `id` 为空或只含空白字符时返回 `bad_request`（HTTP 400）。
 - Flow 不存在时返回 `not_found`（HTTP 404）；不对 ID 格式做额外限制。
-- `flow` 包含列表视图字段，以及 `route_id`、`request_headers`、`response_headers`、`request_body_sample`、`response_body_sample` 与可选的 `protocol_content_truncated`。`request_body_sample`、`response_body_sample` 是字节数组的 JSON base64 编码。为控制单条响应体积，`get_flow` 不返回 `protocol_content` 数组。
+- `flow` 包含列表视图字段，以及 `route_id`、`request_headers`、`response_headers`、`request_body_sample`、`response_body_sample` 与可选的 `protocol_content_truncated`。请求头、响应头是名称到字符串数组的映射；请求与响应样本是 base64 字符串。未记录时这四个字段均可能为 `null`，空映射与空字节串则分别为 `{}` 和 `""`。为控制单条响应体积，`get_flow` 不返回 `protocol_content` 数组。
 - `error` 在写入 flow 存储时按错误摘要上限截断；其他字段保持完整值。
 - 头部与样本的规模受 `proxy.sni_read_limit` 与 `flows.body_sample_max` 约束；前者同时限制 MITM 上游响应头。上限见 [旧版数据面配置表](capture-plugin-design.md)。这些限制沿用历史 ubus 单条消息体积预算，当前 rpcd/ubus 不提供 flow 查询。
 - 从列表取得 ID 后，若记录已过期清理或被清空，读取详情也会返回 `not_found`。
@@ -287,7 +289,7 @@ Web 凭据规则：
 
 ### `clear_flows`
 
-无参数。成功返回 `{"cleared": true}`。
+无参数。成功返回 `{"cleared": true}`。清空与异步记录写入按入队顺序执行，清空前已接收的记录不会随后重新写回。清空不暂停捕获；之后入队的记录（包括稍后才完成的请求）仍会保存。
 
 ### `ca_cert`
 

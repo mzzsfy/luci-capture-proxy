@@ -63,7 +63,7 @@ function unwrap(response) {
 	throw makeError('invalid_response', '管理接口响应格式异常（缺少 result 或 error）');
 }
 
-function call(method, params) {
+function call(method, params, signal) {
 	var names = RPC_SPEC[method];
 	if (!names)
 		return Promise.reject(makeError('bad_request', '未知管理方法: ' + method));
@@ -80,6 +80,7 @@ function call(method, params) {
 
 	return CP.api.fetch('/api/rpc', {
 		method: 'POST',
+		signal,
 		headers: { 'X-CSRF-Token': CP.session.csrf || '' },
 		body: request
 	}).then(unwrap).catch(function(err) {
@@ -114,7 +115,7 @@ function notifyError(err) {
 	return err;
 }
 
-function dialog(title, contents, buttons) {
+function dialog(title, contents, buttons, returnFocus) {
 	var actions = (buttons || [ { label: '关闭', value: null } ]).map(function(button) {
 		return {
 			label: button.label,
@@ -122,10 +123,10 @@ function dialog(title, contents, buttons) {
 			className: button['class'] || 'btn'
 		};
 	});
-	return CP.runtime.modal({ title: title, content: contents, actions: actions });
+	return CP.runtime.modal({ title: title, content: contents, actions: actions, returnFocus });
 }
 
-function confirm(title, message, confirmLabel, danger) {
+function confirm(title, message, confirmLabel, danger, returnFocus) {
 	return dialog(title, [ E('p', {}, [ message ]) ], [
 		{ label: '取消', value: false },
 		{
@@ -133,7 +134,7 @@ function confirm(title, message, confirmLabel, danger) {
 			'class': danger ? 'cbi-button cbi-button-negative' : 'cbi-button cbi-button-action',
 			value: true
 		}
-	]).then(function(answer) {
+	], returnFocus).then(function(answer) {
 		return answer === true;
 	});
 }

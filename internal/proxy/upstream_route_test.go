@@ -3,12 +3,15 @@ package proxy
 import (
 	"bufio"
 	"crypto/tls"
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
 	"strconv"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/mzzsfy/luci-capture-proxy/internal/config"
 	"github.com/mzzsfy/luci-capture-proxy/internal/flow"
@@ -36,6 +39,26 @@ func routeConfig(id, pattern, upstreamID string, fallback bool) config.Route {
 }
 
 func TestUpstreamRoute_HTTPConnect_MITM(t *testing.T) {
+	for _, name := range []string{"上游一", "直连", flow.UpstreamDirect} {
+		t.Run(name, func(t *testing.T) { checkHTTPProxyFlow(t, name) })
+	}
+}
+
+func assertUpstreamKind(t *testing.T, record flow.Flow, want string) {
+	t.Helper()
+	data, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire struct {
+		Kind string `json:"upstream_kind"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil || wire.Kind != want {
+		t.Fatalf("上游 %q 的出站类型=%q, want %q, err=%v", record.Upstream, wire.Kind, want, err)
+	}
+}
+
+func checkHTTPProxyFlow(t *testing.T, name string) {
 	pki := newTestPKI(t)
 	handler, received := newRequestRecorder(t, func(w http.ResponseWriter, _ *http.Request, _ receivedRequest) {
 		_, _ = io.WriteString(w, "route-http-ok")
@@ -43,7 +66,7 @@ func TestUpstreamRoute_HTTPConnect_MITM(t *testing.T) {
 	origin := startTLSOrigin(t, pki.leaf, false, handler)
 	connect := startConnectProxy(t, func(string) string { return origin.String() })
 	compiled := compileTLSProxyConfig(t, origin, []string{testPolicyHost}, func(cfg *config.Config) {
-		cfg.Upstreams = []config.Upstream{upstreamConfig("up1", "上游一", config.SchemeHTTP, connect.Addr())}
+		cfg.Upstreams = []config.Upstream{upstreamConfig("up1", name, config.SchemeHTTP, connect.Addr())}
 		cfg.Routes = []config.Route{routeConfig("route1", testPolicyHost, "up1", false)}
 	})
 	upgrader := newTestUpgrader(pki.roots)
@@ -79,8 +102,67 @@ func TestUpstreamRoute_HTTPConnect_MITM(t *testing.T) {
 		t.Fatalf("CONNECT 目标异常: got %v want %q", targets, wantTarget)
 	}
 	records := sink.waitFor(t, 1)
-	if records[0].Upstream != "上游一" || records[0].RouteID != "route1" || records[0].Host != testPolicyHost {
+	assertUpstreamKind(t, records[0], "proxy")
+	if records[0].Upstream != name || records[0].RouteID != "route1" || records[0].Host != testPolicyHost {
 		t.Fatalf("路由 flow 字段异常: %+v", records[0])
+	}
+}
+
+func TestUpstreamRoute_ConcurrentPoolKeepsActualConnection(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	pki := newTestPKI(t)
+	origin := startTLSOrigin(t, pki.leaf, false, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/first" {
+			close(started)
+			<-release
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	var attempts atomic.Int32
+	proxy := startConnectProxy(t, func(string) string {
+		if attempts.Add(1) == 1 {
+			return origin.String()
+		}
+		return ""
+	})
+	compiled := compileTLSProxyConfig(t, origin, []string{testPolicyHost}, func(cfg *config.Config) {
+		cfg.Upstreams = []config.Upstream{upstreamConfig("up1", "direct", config.SchemeHTTP, proxy.Addr())}
+		cfg.Routes = []config.Route{routeConfig("route1", testPolicyHost, "up1", true)}
+	})
+	session := &connSession{dest: origin, scheme: "https", transports: make(map[transportKey]*transportEntry),
+		admission: Admission{Config: compiled, Upgrader: newTestUpgrader(pki.roots)}}
+	defer session.closeIdleConnections()
+	decision := compiled.SelectRoute(testMAC, testPolicyHost)
+	request := func(path string) string {
+		req, err := http.NewRequest(http.MethodGet, "https://"+testPolicyHost+path, nil)
+		if err != nil {
+			return err.Error()
+		}
+		resp, info, err := session.roundTrip(req, decision, testPolicyHost, int(origin.Port()))
+		if err != nil {
+			return err.Error()
+		}
+		_ = resp.Body.Close()
+		return info.kind
+	}
+	first := make(chan string, 1)
+	go func() { first <- request("/first") }()
+	select {
+	case <-started:
+	case result := <-first:
+		close(release)
+		t.Fatalf("首请求过早返回：%s", result)
+	case <-time.After(testDialTimeout):
+		close(release)
+		t.Fatal("首请求没有到达源站")
+	}
+	second := request("/second")
+	close(release)
+	if result := <-first; result != "proxy" || second != "direct" {
+		t.Fatalf("同时使用代理和直连的请求归属错误：%s / %s", result, second)
+	}
+	if kind := request("/reuse"); kind != "proxy" || attempts.Load() != 2 {
+		t.Fatalf("复用刚归还的代理连接时出站错误：%s，拨号次数=%d", kind, attempts.Load())
 	}
 }
 
@@ -230,6 +312,7 @@ func TestUpstreamRoute_FallbackDirect_OnTunnelFailure(t *testing.T) {
 		t.Fatalf("CONNECT 目标异常: %v", targets)
 	}
 	records := sink.waitFor(t, 1)
+	assertUpstreamKind(t, records[0], "direct")
 	if records[0].Upstream != flow.UpstreamDirect || records[0].RouteID != "route1" || records[0].Status != http.StatusOK {
 		t.Fatalf("fallback flow 字段异常: %+v", records[0])
 	}
@@ -289,6 +372,33 @@ func TestUpstreamRoute_FallbackDisabled_NoDirectLeak(t *testing.T) {
 	}
 }
 
+func TestUpstreamRoute_FallbackKeepsDirectOnTLSFailure(t *testing.T) {
+	pki := newTestPKI(t)
+	origin := startTLSOrigin(t, pki.leaf, false, http.NotFoundHandler())
+	connect := startConnectProxy(t, nil)
+	compiled := compileTLSProxyConfig(t, origin, []string{testPolicyHost}, func(cfg *config.Config) {
+		cfg.Upstreams = []config.Upstream{upstreamConfig("up1", "上游一", config.SchemeHTTP, connect.Addr())}
+		cfg.Routes = []config.Route{routeConfig("route1", testPolicyHost, "up1", true)}
+	})
+	sink := newFlowSink()
+	authority := newTestCA(t)
+	run := newProxyRun(t, baseTestOptions(compiled, newTestUpgrader(newTestPKI(t).roots), sink, nil, authority))
+	addr := run.Serve(t, testMAC, origin, nil)
+	conn := dialTestTLS(t, addr, &tls.Config{ServerName: testPolicyHost, RootCAs: testCAPool(t, authority), NextProtos: []string{"http/1.1"}})
+	req := newTestRequest(t, http.MethodGet, "https://"+testPolicyHost+"/fallback-tls", "", nil)
+	if err := req.Write(conn); err != nil {
+		t.Fatal(err)
+	}
+	resp := readHTTPResponse(t, bufio.NewReader(conn), req)
+	_ = resp.Body.Close()
+	_ = conn.Close()
+	run.waitIdle(t)
+	got := sink.waitFor(t, 1)[0]
+	if resp.StatusCode != http.StatusBadGateway || got.Upstream != flow.UpstreamDirect || got.UpstreamKind != flow.UpstreamDirect || got.RouteID != "route1" || got.Error == "" {
+		t.Fatalf("直连回退后 TLS 失败归属不符: %+v", got)
+	}
+}
+
 func TestUpstreamRoute_NoFallbackAfterTunnelTLSFailure(t *testing.T) {
 	pkiGood := newTestPKI(t)
 	pkiBad := newTestPKI(t)
@@ -335,6 +445,7 @@ func TestUpstreamRoute_NoFallbackAfterTunnelTLSFailure(t *testing.T) {
 	default:
 	}
 	records := sink.waitFor(t, 1)
+	assertUpstreamKind(t, records[0], "proxy")
 	if records[0].Status != http.StatusBadGateway || records[0].Error == "" {
 		t.Fatalf("失败 flow 字段异常: %+v", records[0])
 	}

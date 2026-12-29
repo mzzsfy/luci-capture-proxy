@@ -138,8 +138,8 @@ func TestHTTPMITM_HeadersAndFlowStore(t *testing.T) {
 		t.Fatalf("flow 请求采样异常: %q", record.RequestBodySample)
 	case string(record.ResponseBodySample) != responseBody[:sampleLimit]:
 		t.Fatalf("flow 响应采样异常: %q", record.ResponseBodySample)
-	case record.Upstream != flow.UpstreamDirect:
-		t.Fatalf("flow 上游异常: %q", record.Upstream)
+	case record.Upstream != flow.UpstreamDirect || record.UpstreamKind != flow.UpstreamDirect:
+		t.Fatalf("flow 上游异常: %q / %q", record.Upstream, record.UpstreamKind)
 	case record.RouteID != "":
 		t.Fatalf("flow 路由异常: %q", record.RouteID)
 	case record.Error != "":

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,7 +19,7 @@ const (
 func TestStore_Record_QueueFullReturnsFalseAndRecovers(t *testing.T) {
 	// Given 队列已满且没有后台消费者
 	clock := newFixedClock(testBaseTime)
-	store := &Store{queue: make(chan Flow, testQueueFullSize), now: clock.Now}
+	store := &Store{queue: make(chan writeRequest, testQueueFullSize), now: clock.Now}
 	for i := range testQueueFullSize {
 		f := testFlow("queued", testBaseTime.Add(time.Duration(i)*time.Millisecond))
 		if !store.Record(f) {
@@ -43,6 +44,51 @@ func TestStore_Record_QueueFullReturnsFalseAndRecovers(t *testing.T) {
 	// Then 记录重新被接受
 	if !store.Record(testFlow("after-drain", testBaseTime)) {
 		t.Error("容量释放后 Record 仍返回 false")
+	}
+}
+
+func TestStore_Clear_OrdersQueuedWritesBeforeDeletion(t *testing.T) {
+	clock := newFixedClock(testBaseTime)
+	path := filepath.Join(t.TempDir(), "flows.db")
+	// 先构造完整的队列次序，避免依赖 goroutine 调度或磁盘速度。
+	db, err := bbolt.Open(path, databaseFileMode, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &Store{db: db, now: clock.Now, queue: make(chan writeRequest, testQueueSize)}
+	store.retention.Store(int64(testRetention))
+	if err := db.Update(func(tx *bbolt.Tx) error {
+		_, err := tx.CreateBucket([]byte(flowsBucket))
+		return err
+	}); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	start := sync.OnceFunc(func() {
+		store.workers.Add(1)
+		go store.run(defaultPruneInterval)
+	})
+	t.Cleanup(func() { start(); _ = store.Close() })
+	for i := range writeBatchLimit + 1 {
+		if !store.Record(testFlow("old", testBaseTime.Add(time.Duration(i)))) {
+			t.Fatal("旧记录入队失败")
+		}
+	}
+	done := make(chan error, 1)
+	go func() { done <- store.Clear() }()
+	waitFor(t, "清空排在旧记录之后", func() bool { return len(store.queue) == writeBatchLimit+2 })
+	recordFlows(t, store, testFlow("new", testBaseTime))
+	start()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened := newTestStore(t, path, clock)
+	rows, err := reopened.ListSummaries(Query{})
+	if err != nil || len(rows) != 1 || rows[0].ID != "new" {
+		t.Fatalf("清空前的记录重新出现，记录数=%d err=%v", len(rows), err)
 	}
 }
 

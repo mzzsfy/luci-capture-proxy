@@ -86,7 +86,7 @@ func TestWebSocket_HTTP101_BidirectionalAndFlow(t *testing.T) {
 		t.Fatalf("flow 请求字节异常: %d", record.RequestBytes)
 	case record.ResponseBytes != int64(len("ping")+len("pong")):
 		t.Fatalf("flow 响应字节异常: %d", record.ResponseBytes)
-	case record.Upstream != flow.UpstreamDirect || record.Error != "":
+	case record.Upstream != flow.UpstreamDirect || record.UpstreamKind != flow.UpstreamDirect || record.Error != "":
 		t.Fatalf("flow 上游/错误异常: %+v", record)
 	case len(record.RequestBodySample) != 0 || len(record.ResponseBodySample) != 0:
 		t.Fatalf("WebSocket 不应采样消息内容: %+v", record)

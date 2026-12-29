@@ -37,7 +37,7 @@ type flowDraft struct {
 	decision       config.RouteDecision
 	requestBody    *httpBodyReader
 	requestBytes   int64
-	upstream       string
+	upstream       upstreamInfo
 	capture        *protocolCapture
 }
 
@@ -98,7 +98,8 @@ func (s *connSession) finishFlow(
 		ResponseHeaders:          cloneHeader(responseHeaders),
 		RequestBodySample:        requestSample,
 		ResponseBodySample:       responseSample,
-		Upstream:                 draft.upstream,
+		Upstream:                 draft.upstream.name,
+		UpstreamKind:             draft.upstream.kind,
 		RouteID:                  draft.decision.RouteID,
 		StartedAt:                draft.started,
 		CompletedAt:              completed,
@@ -202,9 +203,9 @@ func (s *connSession) handleRequest(
 	if draft != nil {
 		draft.requestBody = requestBody
 	}
-	response, upstreamName, err := s.roundTrip(r.Context(), out, decision, host, int(s.dest.Port()))
+	response, used, err := s.roundTrip(out, decision, host, int(s.dest.Port()))
 	if draft != nil {
-		draft.upstream = upstreamName
+		draft.upstream = used
 	}
 	if err != nil {
 		s.server.metrics.Inc(metrics.UpstreamFailure)
@@ -436,10 +437,9 @@ func (s *connSession) handleWebSocket(
 	if policy {
 		draft = s.newFlowDraft(r, host, flow.ProtocolWebSocket, decision)
 	}
-	fail := func(status int, message string, cause error, upstream string) {
+	fail := func(status int, message string, cause error) {
 		s.server.metrics.Inc(metrics.UpstreamFailure)
 		if draft != nil {
-			draft.upstream = upstream
 			errorText := ""
 			if cause != nil {
 				errorText = cause.Error()
@@ -453,10 +453,15 @@ func (s *connSession) handleWebSocket(
 	defer cancelSetup()
 	raw, used, err := s.dialRawForTarget(setupCtx, decision, host, int(s.dest.Port()))
 	if err != nil {
-		fail(http.StatusBadGateway, "upstream unavailable", err, defaultUpstreamName(decision))
+		if draft != nil {
+			draft.upstream.name = defaultUpstreamName(decision)
+		}
+		fail(http.StatusBadGateway, "upstream unavailable", err)
 		return
 	}
-	upstreamName := used.name
+	if draft != nil {
+		draft.upstream = used.info()
+	}
 	conn := raw
 	if s.scheme == "https" {
 		verifyHost := host
@@ -465,7 +470,7 @@ func (s *connSession) handleWebSocket(
 		}
 		conn, err = s.upgrade(setupCtx, raw, verifyHost, []string{"http/1.1"}, used)
 		if err != nil {
-			fail(http.StatusBadGateway, "upstream unavailable", err, upstreamName)
+			fail(http.StatusBadGateway, "upstream unavailable", err)
 			return
 		}
 	}
@@ -478,13 +483,13 @@ func (s *connSession) handleWebSocket(
 	_ = conn.SetDeadline(time.Now().Add(time.Duration(limits.DialTimeout)))
 	out := buildWebSocketRequest(r)
 	if err := out.Write(conn); err != nil {
-		fail(http.StatusBadGateway, "upstream unavailable", err, upstreamName)
+		fail(http.StatusBadGateway, "upstream unavailable", err)
 		return
 	}
 	upstreamReader := bufio.NewReaderSize(conn, httpCopyBufferSize)
 	response, err := http.ReadResponse(upstreamReader, out)
 	if err != nil {
-		fail(http.StatusBadGateway, "upstream unavailable", err, upstreamName)
+		fail(http.StatusBadGateway, "upstream unavailable", err)
 		return
 	}
 	if response.StatusCode != http.StatusSwitchingProtocols {
@@ -492,7 +497,6 @@ func (s *connSession) handleWebSocket(
 		transfer := copyHTTPResponse(w, response, policy, sampleLimit, capture)
 		_ = response.Body.Close()
 		if draft != nil {
-			draft.upstream = upstreamName
 			errorText := ""
 			if transfer.err != nil {
 				errorText = transfer.err.Error()
@@ -508,20 +512,18 @@ func (s *connSession) handleWebSocket(
 	_ = conn.SetDeadline(time.Time{})
 	hijacker, ok := w.(http.Hijacker)
 	if !ok {
-		fail(http.StatusInternalServerError, "websocket upgrade unavailable", errors.New("响应写入器不支持连接升级"), upstreamName)
+		fail(http.StatusInternalServerError, "websocket upgrade unavailable", errors.New("响应写入器不支持连接升级"))
 		return
 	}
 	clientConn, clientRW, err := hijacker.Hijack()
 	if err != nil {
 		if draft != nil {
-			draft.upstream = upstreamName
 			s.finishFlow(draft, http.StatusSwitchingProtocols, response.Header, 0, nil, err.Error())
 		}
 		return
 	}
 	if err := writeRawResponseHead(clientRW.Writer, response); err != nil {
 		if draft != nil {
-			draft.upstream = upstreamName
 			s.finishFlow(draft, http.StatusSwitchingProtocols, response.Header, 0, nil, err.Error())
 		}
 		_ = clientConn.Close()
@@ -549,7 +551,6 @@ func (s *connSession) handleWebSocket(
 	)
 	if draft != nil {
 		draft.requestBytes = requestBytes
-		draft.upstream = upstreamName
 		s.finishFlow(draft, response.StatusCode, response.Header, responseBytes, nil, "")
 	}
 	connClosed = true

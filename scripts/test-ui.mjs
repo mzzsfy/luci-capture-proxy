@@ -2410,10 +2410,11 @@ await test('FLOW-06 翻页停止跟随，轮询异常保留结果且只提示一
 	assert.equal(env.timers.pending().length, 0);
 });
 
-function presetPage(storage, username = 'sample') {
-	const env = createViewEnv({ view: 'flows', respond: rpcRespond({ list_flows: () => ({ result: { flows: [] } }) }) });
+function presetPage(storage, username = 'sample', list = () => ({ result: { flows: [] } })) {
+	const env = createViewEnv({ view: 'flows', respond: rpcRespond({ list_flows: list }) });
 	env.CP.session = { username, csrf: 'must-not-store', authenticated: true };
 	env.window.localStorage = storage;
+	env.window.navigator = { locks: { request: async (_key, run) => run() } };
 	const root = makeView(env, 'flows').render({ status: {}, config: {}, flows: [ makeLightFlow('not-for-storage') ] });
 	return { env, root };
 }
@@ -2508,6 +2509,295 @@ await test('FLOW-07 本地存储损坏或写入受限不影响正常查询', asy
 	assert.equal(rpcCalls(env, 'list_flows').length, 1);
 });
 
+await test('FLOW-07 读取有效但写入被拒绝，不虚报保存且仍可查询', async function() {
+	let writes = 0;
+	const {env, root} = presetPage({getItem: () => '[]', setItem() { writes++; throw new Error('quota'); }});
+	const notices = recordNotifications(env);
+	root.querySelector('[name="preset_name"]').value = '不应写入';
+	await pressFlow(root, '保存筛选');
+	assert.equal(writes, 1);
+	assert.equal(notices.length, 1);
+	assert.match(notices[0].message, /无法写入浏览器/);
+	assert.doesNotMatch(textOf(root.querySelector('[name="saved_filter"]')), /不应写入/);
+	await pressFlow(root, '查询');
+	assert.equal(rpcCalls(env, 'list_flows').length, 1);
+});
+
+function flowGate() {
+	let resolve;
+	const promise = new Promise(done => { resolve = done; });
+	return { promise, resolve };
+}
+
+async function pressFlow(root, label) {
+	const button = findButtonByText(root, label);
+	assert.ok(button && !button.disabled, label + ' 应可用');
+	click(button);
+	await settle();
+}
+
+function savedPage(list) {
+	let data = '[]';
+	const storage = { getItem: () => data, setItem: (_, next) => { data = next; } };
+	const page = presetPage(storage, 'sample', list);
+	page.env.document.body.appendChild(page.root);
+	const field = name => page.root.querySelector(`[name="${name}"]`);
+	field('preset_name').value = '订单';
+	field('keyword').value = '/orders';
+	return { ...page, storage, field, items: () => JSON.parse(data) };
+}
+
+await test('FLOW-01 慢查询不替换正在编辑的字段、时间及预设名称', async function() {
+	const gate = flowGate();
+	const { root, field } = savedPage(() => gate.promise);
+	await pressFlow(root, '查询');
+	const keyword = field('keyword');
+	keyword.value = '/draft';
+	keyword.focus();
+	field('preset_name').value = '新草稿';
+	root.querySelector('[type="datetime-local"]').value = '2026-03-15T11:03';
+	gate.resolve({ result: { flows: [ makeLightFlow('result') ] } });
+	await settle();
+	assert.equal(field('keyword').value, '/draft');
+	assert.ok(field('keyword') === keyword && keyword.ownerDocument.activeElement === keyword);
+	assert.equal(field('preset_name').value, '新草稿');
+	assert.equal(root.querySelector('[type="datetime-local"]').value, '2026-03-15T11:03');
+	assert.ok(compareBox(root, 'result'));
+});
+
+await test('FLOW-01 按钮去重，回车可让新条件替换在途查询，旧页不能抢占', async function() {
+	const old = flowGate();
+	const { root, env } = flowPage(Array.from({ length: 20 }, (_, i) => makeLightFlow(String(i))),
+		q => q.keyword === 'A' ? old.promise : { result: { flows: [ makeLightFlow('B') ] } });
+	const input = root.querySelector('[name="keyword"]');
+	input.value = 'A';
+	await pressFlow(root, '查询');
+	assert.ok(findButtonByText(root, '下一页').disabled && findButtonByText(root, '刷新').disabled);
+	await pressFlow(root, '查询');
+	input.value = 'B';
+	const event = dispatch(root.querySelector('.cp-flow-filters'), 'keydown', { key: 'Enter', target: input });
+	assert.ok(event.defaultPrevented);
+	await settle();
+	old.resolve({ result: { flows: [] } });
+	await settle();
+	assert.deepEqual(rpcCalls(env, 'list_flows').map(r => r.body.params.keyword), [ 'A', 'B' ]);
+	assert.ok(compareBox(root, 'B'));
+});
+
+for (const [label, invalidate] of [
+	[ '起始时间', root => { root.querySelectorAll('[type="datetime-local"]')[0].validity = { badInput: true, valid: false }; } ],
+	[ '结束时间', root => { root.querySelectorAll('[type="datetime-local"]')[1].validity = { badInput: true, valid: false }; } ],
+	[ '起始时间', root => { root.querySelector('[type="datetime-local"]').value = '2026-02-30T12:00'; } ],
+	[ '起始时间', root => { const [a,b] = root.querySelectorAll('[type="datetime-local"]'); a.value = '2026-02-03T00:00'; b.value = '2026-02-01T00:00'; } ],
+	[ '状态', root => { root.querySelector('[name="status"]').value = '5x'; } ],
+	[ 'Host', root => { root.querySelector('[name="host"]').value = '*.example'; } ]
+]) {
+	await test(`FLOW-01/07 无效${label}不查询、不保存或覆盖条件`, async function() {
+		const { root, env, field, items } = savedPage();
+		await pressFlow(root, '保存筛选');
+		const before = items();
+		const notices = recordNotifications(env);
+		const confirmations = stubModal(env, true);
+		field('keyword').value = '/draft';
+		invalidate(root);
+		for (const name of [ '订单', '新条件' ]) {
+			field('preset_name').value = name;
+			await pressFlow(root, '保存筛选');
+		}
+		await pressFlow(root, '查询');
+		assert.deepEqual(items(), before);
+		assert.equal(confirmations.length, 0);
+		assert.equal(rpcCalls(env, 'list_flows').length, 0);
+		assert.ok(notices.length === 3 && notices.every(n => n.message.includes(label)));
+		assert.equal(field('keyword').value, '/draft');
+	});
+}
+
+await test('FLOW-07 旧无效状态可回填修正而不发起查询', async function() {
+	const { root, env, storage, items, field } = savedPage();
+	await pressFlow(root, '保存筛选');
+	const entries = items();
+	entries[0].filters.status = '600';
+	storage.setItem('', JSON.stringify(entries));
+	field('keyword').value = '';
+	await pressFlow(root, '应用筛选');
+	assert.equal(rpcCalls(env, 'list_flows').length, 0);
+	assert.equal(field('keyword').value, '/orders');
+	assert.equal(field('status').value, '600');
+	field('status').value = ' 5XX ';
+	await pressFlow(root, '查询');
+	assert.equal(rpcCalls(env, 'list_flows')[0].body.params.status, '5xx');
+});
+
+await test('FLOW-01 合法的 IDNA punycode 主机名仍可查询和保存', async function() {
+	const {root, env} = presetPage({getItem: () => '[]', setItem() {}});
+	root.querySelector('[name="host"]').value = 'xn--bcher-kva.example';
+	root.querySelector('[name="preset_name"]').value = 'IDNA';
+	await pressFlow(root, '查询');
+	assert.equal(rpcCalls(env, 'list_flows').length, 1);
+	await pressFlow(root, '保存筛选');
+	assert.equal(root.querySelector('[name="saved_filter"]').value, 'IDNA');
+});
+
+await test('FLOW-01/07 Host 非 ACE 标签的双连字符保留位不查询也不保存', async function() {
+	const { root, env, field, items } = savedPage();
+	await pressFlow(root, '保存筛选');
+	const before = items();
+	const notices = recordNotifications(env);
+	field('host').value = 'ab--cd.example';
+	field('preset_name').value = '保留位';
+	await pressFlow(root, '保存筛选');
+	await pressFlow(root, '查询');
+	assert.deepEqual(items(), before);
+	assert.equal(rpcCalls(env, 'list_flows').length, 0);
+	assert.ok(notices.length === 2 && notices.every(n => n.message.includes('Host 应为')));
+});
+
+await test('FLOW-01/07 Host 原始 IDNA 标签的双连字符保留位不查询也不保存', async function() {
+	const { root, env, field, items } = savedPage();
+	await pressFlow(root, '保存筛选');
+	const before = items();
+	const notices = recordNotifications(env);
+	field('host').value = 'ab--ü.example';
+	field('preset_name').value = '保留位';
+	await pressFlow(root, '保存筛选');
+	await pressFlow(root, '查询');
+	assert.deepEqual(items(), before);
+	assert.equal(rpcCalls(env, 'list_flows').length, 0);
+	assert.ok(notices.length === 2 && notices.every(n => n.message.includes('Host 应为')));
+});
+
+for (const host of [ 'x。ab--ü.example', 'ab－－ü.example', 'ａｂ－－ü.example', 'xn--a' ]) {
+	await test(`FLOW-01/07 Host 兼容字符或无效 ACE 转换后的保留位被拒绝：${host}`, async function() {
+		const { root, env, field, items } = savedPage();
+		await pressFlow(root, '保存筛选');
+		const before = items();
+		const notices = recordNotifications(env);
+		field('host').value = host;
+		field('preset_name').value = '保留位';
+		await pressFlow(root, '保存筛选');
+		await pressFlow(root, '查询');
+		assert.deepEqual(items(), before);
+		assert.equal(rpcCalls(env, 'list_flows').length, 0);
+		assert.ok(notices.length === 2 && notices.every(n => n.message.includes('Host 应为')));
+	});
+}
+
+await test('FLOW-01 Host 合法的全角名称经转换后仍可查询和保存', async function() {
+	const { root, env } = presetPage({getItem: () => '[]', setItem() {}});
+	root.querySelector('[name="host"]').value = 'ｂüｃｈｅｒ.example';
+	root.querySelector('[name="preset_name"]').value = '全角IDNA';
+	await pressFlow(root, '查询');
+	assert.equal(rpcCalls(env, 'list_flows').length, 1);
+	await pressFlow(root, '保存筛选');
+	assert.equal(root.querySelector('[name="saved_filter"]').value, '全角IDNA');
+});
+
+for (const host of [ 'xn--hxajbheg2az3al.example', 'παράδειγμα.example', 'xn--mgba3gch31f060k.example' ]) {
+	await test(`FLOW-01 Host 合法多字符或连接符 IDNA 仍可查询和保存：${host}`, async function() {
+		const { root, env } = presetPage({getItem: () => '[]', setItem() {}});
+		root.querySelector('[name="host"]').value = host;
+		root.querySelector('[name="preset_name"]').value = '合法IDNA';
+		await pressFlow(root, '查询');
+		assert.equal(rpcCalls(env, 'list_flows').length, 1);
+		await pressFlow(root, '保存筛选');
+		assert.equal(root.querySelector('[name="saved_filter"]').value, '合法IDNA');
+	});
+}
+
+await test('FLOW-07 列表重绘后再确认删除，当前页不再显示旧项', async function() {
+	const list = flowGate();
+	const { root, env, items, field } = savedPage(() => list.promise);
+	await pressFlow(root, '保存筛选');
+	await pressFlow(root, '查询');
+	await pressFlow(root, '删除筛选');
+	list.resolve({ result: { flows: [] } });
+	await settle();
+	await pressFlow(env.document.body, '删除');
+	assert.deepEqual(items(), []);
+	assert.doesNotMatch(textOf(field('saved_filter')), /订单/);
+	assert.match(textOf(root), /常用筛选（0）/);
+	assert.ok(findButtonByText(root, '应用筛选').disabled);
+});
+
+for (const action of [ '删除筛选', '保存筛选' ]) {
+	await test(`FLOW-07 确认${action}时不得抹掉其他标签页的同名新版`, async function() {
+		const { root, env, field, items, storage } = savedPage();
+		await pressFlow(root, '保存筛选');
+		const notices = recordNotifications(env);
+		field('preset_name').value = '订单';
+		field('keyword').value = '/draft';
+		stubModal(env, () => {
+			const entries = items();
+			entries[0].filters.keyword = '/new';
+			storage.setItem('', JSON.stringify(entries));
+			return true;
+		});
+		await pressFlow(root, action);
+		assert.equal(items()[0]?.filters.keyword, '/new');
+		assert.equal(field('keyword').value, '/draft');
+		assert.ok(notices.some(n => /变更|更新|修改|变化/.test(n.message)));
+	});
+}
+
+await test('FLOW-07 不把存储读取失败当成可覆盖的空列表', async function() {
+	const { root, storage, field, items } = savedPage();
+	await pressFlow(root, '保存筛选');
+	storage.getItem = () => { throw new Error('read failed'); };
+	field('preset_name').value = '新条件';
+	await pressFlow(root, '保存筛选');
+	assert.deepEqual(items().map(item => item.name), [ '订单' ]);
+});
+
+await test('FLOW-07 无 Web Locks 时也须取得跨标签写入权，不可静默无锁写入', async function() {
+	const { root, env, items } = savedPage();
+	const notices = recordNotifications(env);
+	env.window.navigator = {};
+	env.window.indexedDB = { open() { throw new Error('不可用'); } };
+	await pressFlow(root, '保存筛选');
+	assert.equal(items().length, 0);
+	assert.ok(notices.some(n => n.type === 'error' && n.message.includes('浏览器')));
+	await pressFlow(root, '查询');
+	assert.equal(rpcCalls(env, 'list_flows').length, 1);
+});
+
+await test('FLOW-07 两个页面同时保存不同名，串行写入不丢记录', async function() {
+	let data = '[]', queue = Promise.resolve();
+	const lockKeys = [];
+	const storage = {getItem: () => data, setItem: (_, value) => { data = value; }};
+	const locks = { request(key, run) { lockKeys.push(key); return queue = queue.then(run); } };
+	for (const label of ['A', 'B']) {
+		const {root, env} = presetPage(storage);
+		env.window.navigator = { locks };
+		root.querySelector('[name="preset_name"]').value = label;
+		click(findButtonByText(root, '保存筛选'));
+	}
+	await settle();
+	assert.equal(lockKeys.length, 2);
+	assert.equal(lockKeys[0], lockKeys[1]);
+	assert.deepEqual(JSON.parse(data).map(x => x.name), ['A', 'B']);
+});
+
+await test('FLOW-07 应用新预设可抢占前一个慢请求，改为空选项后不可再应用', async function() {
+	const first = flowGate();
+	const {root, env, field} = savedPage(q => q.keyword === '/orders' ? first.promise : {result: {flows: [makeLightFlow('latest')]}});
+	await pressFlow(root, '保存筛选');
+	field('preset_name').value = 'B';
+	field('keyword').value = 'B';
+	await pressFlow(root, '保存筛选');
+	for (const label of ['订单','B','']) {
+		field('saved_filter').value = label;
+		dispatch(field('saved_filter'), 'change');
+		if (label) await pressFlow(root, '应用筛选');
+	}
+	first.resolve({result: {flows: []}});
+	await settle();
+	assert.deepEqual(rpcCalls(env, 'list_flows').map(r => r.body.params.keyword), ['/orders', 'B']);
+	assert.ok(compareBox(root, 'latest') && findButtonByText(root, '应用筛选').disabled);
+});
+
+const validSnapshot = { count: 777, failed: 0, request_bytes: 123, response_bytes: 321, mean_ms: null, max_ms: null, statuses: { '2xx': 777 } };
+
 function statsPage(handler) {
 	const flows = [ makeLightFlow('current') ];
 	const env = createViewEnv({ view: 'flows', respond: rpcRespond({ list_flows: () => ({ result: { flows } }), flow_stats: handler }) });
@@ -2550,7 +2840,7 @@ await test('FLOW-08 旧筛选统计迟到不覆盖新查询，请求期间不允
 	assert.ok(button.disabled);
 	click(findButtonByText(root, '重置筛选'));
 	await settle();
-	finish({ result: { count: 777, statuses: {} } });
+	finish({ result: validSnapshot });
 	await settle();
 	assert.doesNotMatch(textOf(root), /777/);
 	assert.equal(rpcCalls(env, 'flow_stats').length, 1);
@@ -2731,7 +3021,7 @@ await test('FLOW-08 切换查询显示忙态，失败后恢复原列表操作和
 	let finish;
 	const gate = new Promise(resolve => { finish = resolve; });
 	const { root, env } = comparePage([ makeLightFlow('old') ], {
-		list_flows: () => gate, flow_stats: () => ({ result: { count: 777, statuses: {} } })
+		list_flows: () => gate, flow_stats: () => ({ result: validSnapshot })
 	});
 	recordNotifications(env);
 	click(findButtonByText(root, '全部匹配统计'));
@@ -2780,6 +3070,197 @@ for (const later of [ '详情', '对比', '清空确认' ]) {
 	});
 }
 
+await test('FLOW-08 清空成功但重读失败时不恢复旧行、导出、选择及快照，可重新查询', async function() {
+	let attempts = 0;
+	const { root, env } = comparePage([makeLightFlow('old')], {
+		flow_stats: () => ({ result: validSnapshot }),
+		clear_flows: () => ({ result: { cleared: true } }),
+		list_flows: () => ++attempts === 1 ? { error: { code: 'internal_error', message: '重新读取失败' } } : { result: { flows: [ makeLightFlow('new') ] } }
+	});
+	stubModal(env, true);
+	const notices = recordNotifications(env);
+	await pressFlow(root, '全部匹配统计');
+	checkCompare(root, 'old');
+	await pressFlow(root, '清空全部 Flows');
+	assert.equal(compareBoxes(root).length, 0);
+	assert.ok(!root.querySelector('.cp-flow-download') && !root.querySelector('.cp-flow-detail'));
+	assert.doesNotMatch(textOf(root), /777/);
+	assert.equal(notices.filter(n => n.message.includes('重新读取失败')).length, 1);
+	await pressFlow(root, '查询');
+	assert.ok(compareBox(root, 'new'));
+});
+
+for (const success of [ true, false ]) {
+	await test(`FLOW-08 清空${success ? '成功' : '失败'}期间串行执行最后一次新查询`, async function() {
+		const clear = flowGate();
+		const { root, env } = comparePage([makeLightFlow('old')], {
+			clear_flows: () => clear.promise,
+			list_flows: q => ({ result: { flows: [ makeLightFlow(q.keyword || 'wrong') ] } })
+		});
+		stubModal(env, true);
+		recordNotifications(env);
+		await pressFlow(root, '清空全部 Flows');
+		assert.ok(root.querySelector('.cp-flow-detail').disabled && root.querySelector('.cp-flow-download').disabled);
+		assert.ok(findButtonByText(root, '全部匹配统计').disabled);
+		for (const keyword of [ 'B', 'C' ]) {
+			root.querySelector('[name="keyword"]').value = keyword;
+			await pressFlow(root, '查询');
+		}
+		assert.equal(rpcCalls(env, 'list_flows').length, 0);
+		clear.resolve(success ? { result: { cleared: true } } : { error: { code: 'internal_error', message: '清空失败' } });
+		await settle(3);
+		assert.deepEqual(rpcCalls(env, 'list_flows').map(r => r.body.params.keyword), [ 'C' ]);
+		assert.ok(compareBox(root, 'C'));
+	});
+}
+
+await test('FLOW-08 清空失败保留有效结果和快照，缺失成功标记不能冒充成功', async function() {
+	const { root, env } = comparePage([makeLightFlow('old')], {
+		flow_stats: () => ({ result: validSnapshot }), clear_flows: () => ({ result: {} })
+	});
+	stubModal(env, true);
+	const notices = recordNotifications(env);
+	await pressFlow(root, '全部匹配统计');
+	await pressFlow(root, '清空全部 Flows');
+	assert.equal(rpcCalls(env, 'list_flows').length, 0);
+	assert.ok(compareBox(root, 'old') && !compareBox(root, 'old').disabled);
+	assert.match(textOf(root), /777/);
+	assert.ok(notices.some(n => n.type === 'error'));
+});
+
+for (const delayed of [ 'list_flows', 'flow_stats' ]) {
+	await test(`FLOW-08 清空后忽略迟到的 ${delayed}`, async function() {
+		const late = flowGate();
+		let count = 0;
+		const { root, env } = comparePage([makeLightFlow('old')], {
+			clear_flows: () => ({ result: { cleared: true } }), flow_stats: () => late.promise,
+			list_flows: () => delayed === 'list_flows' && !count++ ? late.promise : { result: { flows: [] } }
+		});
+		stubModal(env, true);
+		await pressFlow(root, delayed === 'list_flows' ? '查询' : '全部匹配统计');
+		await pressFlow(root, '清空全部 Flows');
+		late.resolve({ result: { flows: [makeLightFlow('late')], ...validSnapshot } });
+		await settle();
+		assert.equal(compareBoxes(root).length, 0);
+		assert.doesNotMatch(textOf(root), /777/);
+	});
+}
+
+await test('FLOW-10 清空后重读被新查询取代时，不等待失效响应解锁', async function() {
+	const late = flowGate();
+	const { root, env } = comparePage([makeLightFlow('old')], {
+		clear_flows: () => ({result: {cleared: true}}),
+		list_flows: query => query.keyword ? {result: {flows: [makeLightFlow('current')]}} : late.promise
+	});
+	stubModal(env, true);
+	await pressFlow(root, '清空全部 Flows');
+	assert.equal(compareBoxes(root).length, 0);
+	root.querySelector('[name="keyword"]').value = 'B';
+	await pressFlow(root, '查询');
+	assert.ok(!findButtonByText(root, '清空全部 Flows').disabled);
+	late.resolve({ result: {flows: []} });
+	await settle();
+	assert.ok(compareBox(root, 'current'));
+});
+
+await test('FLOW-10 切出再进时先等待清空，只有最后的页面读取新结果', async function() {
+	const pending = flowGate();
+	const { root, env } = comparePage([makeLightFlow('old')], {
+		clear_flows: () => pending.promise, status: () => ({result: {}}), get_config: () => ({ result: {config: {}} }),
+		list_flows: () => ({result: {flows: []}})
+	});
+	stubModal(env, true);
+	await pressFlow(root, '清空全部 Flows');
+	env.CP.runtime.resetView();
+	const obsolete = makeView(env, 'flows').load();
+	env.CP.runtime.resetView();
+	const current = makeView(env, 'flows').load();
+	await settle();
+	assert.equal(rpcCalls(env, 'list_flows').length, 0);
+	pending.resolve({result: {cleared: true}});
+	await obsolete;
+	assert.deepEqual((await current).flows, []);
+	assert.equal(rpcCalls(env, 'list_flows').length, 1);
+});
+
+await test('FLOW-08 拒绝不完整的跨页统计，保留上一份有效快照', async function() {
+	let count = 0;
+	const {root, env} = statsPage(() => ({result: count++ ? {count: 30, statuses: {}} : validSnapshot}));
+	const notices = recordNotifications(env);
+	await pressFlow(root, '全部匹配统计');
+	await pressFlow(root, '全部匹配统计');
+	assert.match(textOf(root.querySelector('.cp-flow-snapshot')), /777/);
+	assert.equal(notices.filter(n => n.type === 'error').length, 1);
+});
+
+await test('FLOW-01 缺失列表或错误数值不可提交为新结果', async function() {
+	for (const result of [null, {}, {flows: [{...makeLightFlow('bad'), request_bytes: '10'}]}]) {
+		const {root, env} = comparePage([makeLightFlow('old')], {list_flows: () => ({result}), flow_stats: () => ({result: validSnapshot})});
+		recordNotifications(env);
+		root.querySelector('[name="keyword"]').value = 'new';
+		await pressFlow(root, '查询');
+		assert.ok(compareBox(root, 'old'));
+		await pressFlow(root, '全部匹配统计');
+		assert.deepEqual(rpcCalls(env, 'flow_stats')[0].body.params, {});
+	}
+});
+
+for (const action of ['详情', '对比所选（2/2）']) {
+	await test(`FLOW-09 ${action}拒绝不匹配的详情 ID`, async function() {
+		const {root, env} = comparePage([makeLightFlow('a'), makeLightFlow('b')], {
+			get_flow: () => ({result: {flow: makeLightFlow('other')}}), get_flow_content: () => ({result: {}})
+		});
+		const notices = recordNotifications(env);
+		checkCompare(root, 'a'); checkCompare(root, 'b');
+		await pressFlow(root, action);
+		assert.equal(notices.filter(n => n.type === 'error').length, 1);
+		assert.ok(!env.document.querySelector('.cp-modal-body'));
+	});
+}
+
+await test('FLOW-09 同名历史上游未知时不假定为代理', async function() {
+	const { root, env } = comparePage([
+		{ ...makeLightFlow('a'), upstream: '代理甲' },
+		{ ...makeLightFlow('b'), upstream: '代理甲', upstream_kind: 'proxy' }
+	]);
+	checkCompare(root, 'a'); checkCompare(root, 'b');
+	await pressFlow(root, '对比所选（2/2）');
+	const info = env.document.querySelector('.cp-diff-section');
+	assert.match(textOf(info.querySelector('.cp-diff-del')), /未记录出站类型/);
+	assert.match(textOf(info.querySelector('.cp-diff-add')), /代理：代理甲/);
+});
+
+for (const name of [ '直连', 'direct' ]) {
+	await test(`FLOW-09 上游代理名 ${name} 不等于回退直连`, async function() {
+		const { root, env } = comparePage([
+			{ ...makeLightFlow('a'), route_id: 'same', upstream_kind: 'direct' },
+			{ ...makeLightFlow('b'), route_id: 'same', upstream: name, upstream_kind: 'proxy' }
+		]);
+		checkCompare(root, 'a'); checkCompare(root, 'b');
+		await pressFlow(root, '对比所选（2/2）');
+		const info = env.document.querySelector('.cp-diff-section');
+		assert.match(textOf(info.querySelector('summary')), /\+1 \/ -1/);
+		assert.match(textOf(info.querySelector('.cp-diff-del')), /直连/);
+		assert.ok(textOf(info.querySelector('.cp-diff-add')).includes('代理：' + name));
+	});
+}
+
+for (const compare of [true, false]) {
+	await test(`FLOW-09 ${compare ? '对比' : '详情'}异步禁用触发器后关闭仍能归焦`, async function() {
+		const { root, env } = comparePage([makeLightFlow('a'), makeLightFlow('b')], { get_flow_content: () => ({ result: {} }) });
+		checkCompare(root, 'a'); checkCompare(root, 'b');
+		const trigger = compare ? findButtonByText(root, '对比所选（2/2）') : root.querySelector('.cp-flow-detail');
+		trigger.focus();
+		click(trigger);
+		if (trigger.disabled) env.document.body.focus();
+		await settle();
+		assert.ok(env.document.querySelector('.cp-modal-body'));
+		dispatchDocument(env.document, 'keydown', { key: 'Escape' });
+		env.timers.runAll();
+		assert.ok(env.document.activeElement === trigger);
+	});
+}
+
 async function compareSamples(left, right) {
 	const sample = (id, value) => ({ ...makeLightFlow(id), request_body_sample: value == null ? null : Buffer.from(value).toString('base64') });
 	const { root, env } = comparePage([ sample('a', left), sample('b', right) ]);
@@ -2790,6 +3271,39 @@ async function compareSamples(left, right) {
 	const body = env.document.querySelector('.cp-modal-body');
 	return { document: env.document, body, section: body.querySelectorAll('.cp-diff-section')[3] };
 }
+
+await test('FLOW-09 一侧带 BOM 仍按 JSON 字段对比', async function() {
+	const { section } = await compareSamples('\uFEFF{"x":1,"b":2}', '{"x":1,"b":3}');
+	assert.match(textOf(section), /带 BOM/);
+	assert.match(textOf(section), /-   "b": 2/);
+	assert.match(textOf(section), /\+   "b": 3/);
+});
+
+await test('FLOW-09 插入短行后仍可定位长行中部和末尾差异', async function() {
+	const prefix = 'head' + 'p'.repeat(2500), suffix = 's'.repeat(2500) + 'tail';
+	const { section } = await compareSamples(prefix + 'before' + suffix, 'intro\n' + prefix + 'after' + suffix);
+	for (const word of [ 'head', 'before', 'after', 'tail', 'intro' ])
+		assert.ok(textOf(section).includes(word), word);
+	const tail = await compareSamples(prefix + 'old', 'intro\n' + prefix + 'new');
+	assert.match(textOf(tail.section), /old/);
+	assert.match(textOf(tail.section), /new/);
+});
+
+await test('FLOW-09 预览窗口交界处不丢跨代理对的差异', async function() {
+	const p = 'a'.repeat(2499), s = 'b'.repeat(499);
+	const {section} = await compareSamples(p + '\u{20000}' + s, p + '\u{20001}' + s);
+	assert.ok(textOf(section.querySelector('.cp-diff-del')).includes('\u{20000}'));
+	assert.ok(textOf(section.querySelector('.cp-diff-add')).includes('\u{20001}'));
+});
+
+await test('FLOW-09 额外同前缀行不能抢占更匹配的长行', async function() {
+	const p = 'a'.repeat(2100), s = 'b'.repeat(2100);
+	for (const length of [502, 2050]) {
+		const {section} = await compareSamples(p + 'X' + s, 'a'.repeat(length) + '!\n' + p + 'Y' + s);
+		assert.match(textOf(section), /X/);
+		assert.match(textOf(section), /Y/);
+	}
+});
 
 await test('FLOW-09 短对比弹窗首尾 Tab 循环包含折叠标题', async function() {
 	const { document, body } = await compareSamples('same', 'same');
@@ -3041,6 +3555,7 @@ await test('FLOW-09 长差异限制展示行数与单行长度并明确提示', 
 	click(findButtonByText(capped.root, '对比所选（2/2）'));
 	await settle(3);
 	const cappedText = textOf(cappedModals[0].content);
+	assert.match(cappedText, /\+700 \/ -700/);
 	assert.ok(cappedText.includes('内容行数较多，未逐行对齐，按整段展示。'));
 	assert.match(cappedText, /仅展示.*500 行/);
 	const lines = findElements(cappedModals[0].content, el => el.classList.contains('cp-diff-line'));

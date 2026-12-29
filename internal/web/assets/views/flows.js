@@ -36,70 +36,136 @@ function defaultFilters() {
 	return { device_mac: '', host: '', upstream: '', keyword: '', method: '', protocol: '', status: '', since: '', until: '', limit: DEFAULT_LIMIT };
 }
 
+const clearingSessions = new WeakMap();
+const pollingSessions = new WeakSet();
+
 function loadPresets(key) {
 	try {
-		const stored = JSON.parse(window.localStorage.getItem(key) || '[]');
+		const stored = JSON.parse(window.localStorage.getItem(key) ?? '[]');
 		const fields = Object.keys(defaultFilters());
-		return stored.filter(item => item && typeof item.name === 'string' && item.name.trim() &&
+		if (Array.isArray(stored) && stored.every(item => item && typeof item.name === 'string' && item.name.trim() &&
 			item.name.length <= PRESET_NAME_LIMIT && item.filters && LIMIT_OPTIONS.includes(item.filters.limit) &&
-			fields.every(field => field === 'limit' || typeof item.filters[field] === 'string'));
-	} catch (_) {
-		return [];
-	}
+			fields.every(field => field === 'limit' || typeof item.filters[field] === 'string')) &&
+			new Set(stored.map(item => item.name)).size === stored.length)
+			return stored;
+	} catch (_) { /* 不将损坏或读取失败视为可覆盖的空列表。 */ }
+	throw new Error('无法读取浏览器内的常用筛选，请检查站点权限和本地数据');
+}
+
+// 普通局域网 HTTP 没有 Web Locks。使用同源读写事务互斥，不复制筛选数据。
+function withPresetLock(key, commit) {
+	if (window.navigator?.locks) return window.navigator.locks.request(key, commit);
+	return new Promise((resolve, reject) => {
+		const fail = () => reject(new Error('浏览器无法协调多标签页写入，未修改常用筛选'));
+		let open;
+		try { open = window.indexedDB.open('capture-proxy:coordination', 1); }
+		catch (_) { fail(); return; }
+		open.onupgradeneeded = () => open.result.createObjectStore('filters');
+		open.onerror = fail;
+		open.onsuccess = () => {
+			const db = open.result;
+			try {
+				const tx = db.transaction('filters', 'readwrite');
+				tx.onabort = fail;
+				tx.objectStore('filters').get(key).onsuccess = () => {
+					try { commit(); resolve(); }
+					catch (err) { reject(err); }
+				};
+			} catch (_) { fail(); }
+			finally { db.close(); }
+		};
+	});
 }
 
 function presetControls(view) {
 	const key = 'capture-proxy:flow-filters:' + CP.session.username;
-	const panel = E('details', { 'class': 'cp-flow-more cp-presets' });
-	function draw(selected) {
+	const summary = E('summary', {});
+	const select = common.select([], '', { name: 'saved_filter', 'aria-label': '常用筛选' });
+	const name = common.input('', { name: 'preset_name', placeholder: '例如：失败请求', maxlength: PRESET_NAME_LIMIT, 'aria-label': '筛选名称' });
+	const save = common.button('保存筛选', {}, () => change(false).catch(common.notifyError));
+	const remove = common.button('删除筛选', {}, () => change(true).catch(common.notifyError));
+	const apply = common.button('应用筛选', {}, () => common.press(null, () => {
 		const items = loadPresets(key);
-		const select = common.select([ { value: '', label: '选择已保存的筛选' } ].concat(
-			items.map(item => ({ value: item.name, label: item.name }))
-		), selected, { name: 'saved_filter', 'aria-label': '常用筛选' });
-		const name = common.input('', { name: 'preset_name', placeholder: '例如：失败请求', maxlength: PRESET_NAME_LIMIT, 'aria-label': '筛选名称' });
-		function store(next, choice) {
-			try {
-				window.localStorage.setItem(key, JSON.stringify(next));
-			} catch (_) {
-				throw new Error('无法写入浏览器本地存储，请检查站点权限和剩余空间');
-			}
-			draw(choice);
-		}
-		const save = common.button('保存筛选', { 'class': 'btn' }, () => common.press(save, async () => {
-			const label = name.value.trim();
-			if (!label)
-				throw new Error('请填写筛选名称');
-			const filters = view.readFilters();
-			if (loadPresets(key).some(item => item.name === label) && !await view.confirmAction('覆盖筛选', `替换“${label}”的条件？`, '覆盖', false))
-				return;
-			store(loadPresets(key).filter(item => item.name !== label).concat({ name: label, filters }), label);
-			common.notify('info', '已在当前浏览器保存筛选');
-		}));
-		const apply = common.button('应用筛选', { 'class': 'btn' }, () => common.press(apply, () => {
-			const saved = loadPresets(key).find(item => item.name === select.value);
-			if (!saved) {
-				draw('');
-				throw new Error('该筛选不存在或已无法读取，已更新列表');
-			}
-			return view.queryNow(saved.filters, 0);
-		}));
-		const remove = common.button('删除筛选', { 'class': 'btn' }, () => common.press(remove, async () => {
-			const label = select.value;
-			if (await view.confirmAction('删除筛选', `删除浏览器内的“${label}”？不会删除会话。`, '删除', true))
-				store(loadPresets(key).filter(item => item.name !== label), '');
-		}));
-		const sync = () => { apply.disabled = remove.disabled = !select.value; };
-		select.addEventListener('change', sync);
-		sync();
-		dom.content(panel, [
-			E('summary', {}, `常用筛选（${items.length}）`),
-			E('div', { 'class': 'cp-actions' }, [ select, apply, remove ]),
-			E('div', { 'class': 'cp-actions' }, [ name, save ]),
-			E('p', { 'class': 'cp-muted' }, '保存当前表单，包括关键字和时间范围。仅以明文保存在本浏览器，退出后仍保留，请勿在共用设备上保存敏感条件。')
-		]);
+		const saved = items.find(item => item.name === select.value);
+		draw(items, select.value);
+		if (!saved)
+			throw new Error('该筛选不存在或已删除，已更新列表');
+		return view.applyFilters(saved.filters);
+	}));
+	let writing = false;
+	function sync() {
+		save.disabled = writing;
+		apply.disabled = !select.value;
+		remove.disabled = writing || !select.value;
 	}
-	draw('');
-	return panel;
+	function draw(items, selected) {
+		summary.textContent = `常用筛选（${items.length}）`;
+		dom.content(select, [ E('option', { value: '' }, '选择已保存的筛选'),
+			...items.map(item => E('option', { value: item.name }, item.name)) ]);
+		select.value = items.some(item => item.name === selected) ? selected : '';
+		sync();
+	}
+	function refresh() {
+		try { draw(loadPresets(key), select.value); }
+		catch (_) { draw([], ''); summary.textContent = '常用筛选（无法读取）'; }
+	}
+	async function change(deleting) {
+		if (writing) return;
+		const label = deleting ? select.value : name.value.trim();
+		if (!label || label.length > PRESET_NAME_LIMIT)
+			throw new Error(`请填写不超过 ${PRESET_NAME_LIMIT} 个字符的筛选名称`);
+		const filters = deleting ? null : view.readFilters();
+		const matches = item => item.name === label;
+		const original = loadPresets(key).find(matches);
+		if (deleting && !original) {
+			refresh();
+			throw new Error('该筛选已删除，已更新列表');
+		}
+		function commit() {
+			if (view.disposed) return;
+			const items = loadPresets(key);
+			if (JSON.stringify(items.find(matches)) !== JSON.stringify(original)) {
+				draw(items, select.value);
+				throw new Error('该筛选已在其他标签页变更，请核对后重试');
+			}
+			const next = items.filter(item => !matches(item));
+			if (!deleting) next.push({ name: label, filters });
+			try { window.localStorage.setItem(key, JSON.stringify(next)); }
+			catch (_) { throw new Error('无法写入浏览器本地存储，请检查站点权限和剩余空间'); }
+			draw(next, deleting ? '' : label);
+			if (!deleting) common.notify('info', '已在当前浏览器保存筛选');
+		}
+		writing = true;
+		sync();
+		try {
+			if (original) {
+				const confirmed = deleting
+					? await view.confirmAction('删除筛选', `删除浏览器内的“${label}”？不会删除会话。`, '删除', true, () => remove.disabled ? select : remove)
+					: await view.confirmAction('覆盖筛选', `替换“${label}”的条件？`, '覆盖', false, () => save.disabled ? name : save);
+				if (!confirmed) return;
+			}
+			// 锁只涵盖读取、比对和写回，不跨越用户确认。
+			await withPresetLock(key, commit);
+		} finally {
+			writing = false;
+			sync();
+		}
+	}
+	select.addEventListener('change', sync);
+	const changed = event => {
+		if (event.key !== key && event.key !== null) return;
+		const selected = select.value;
+		refresh();
+		if (selected && !select.value && !writing) common.notify('info', '选中的筛选已删除或无法读取，已更新列表');
+	};
+	window.addEventListener('storage', changed);
+	CP.runtime.onViewReset(() => window.removeEventListener('storage', changed));
+	refresh();
+	return E('details', { 'class': 'cp-flow-more cp-presets' }, [
+		summary, E('div', { 'class': 'cp-actions' }, [ select, apply, remove ]),
+		E('div', { 'class': 'cp-actions' }, [ name, save ]),
+		E('p', { 'class': 'cp-muted' }, '保存当前表单，包括关键字和时间范围。仅以明文保存在本浏览器，退出后仍保留，请勿在共用设备上保存敏感条件。')
+	]);
 }
 
 function statusGroup(status) {
@@ -208,10 +274,119 @@ function headerText(headers) {
 }
 
 function parseLocalDate(text, label) {
-	var date = new Date(text);
-	if (isNaN(date.getTime()))
-		throw new Error(label + '格式非法');
+	const parts = /^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d)(?::(\d\d)(?:\.\d{1,3})?)?$/.exec(text);
+	const date = new Date(text);
+	const local = [ date.getFullYear(), date.getMonth() + 1, date.getDate(), date.getHours(), date.getMinutes(), date.getSeconds() ];
+	if (!parts || !local[0] || date.getUTCFullYear() < 1 || date.getUTCFullYear() > 9999 ||
+		local.some((n, i) => n !== Number(parts[i + 1] || 0)))
+		throw new Error(label + '格式非法或本地时间不存在');
 	return date;
+}
+
+function validateFilters(filters) {
+	if (filters.status && !/^(?:failed|error|[1-5](?:xx|\d\d))$/i.test(filters.status))
+		throw new Error('状态应为 100–599、1xx–5xx、error 或 failed');
+	if (filters.protocol && !Object.hasOwn(PROTOCOL_LABELS, filters.protocol))
+		throw new Error('协议无效，请重新选择');
+	if (filters.device_mac) common.validateMAC(filters.device_mac);
+	if (filters.host) {
+		const host = filters.host.replace(/\.$/, '');
+		try {
+			if (!host || /[\s/\\*\[\]@?#%]/.test(host)) throw new Error();
+			if (host.includes(':')) new URL('http://[' + host + ']/');
+			else {
+				// 末尾附加非数字标签，避免浏览器把纯数字域名按 IPv4 改写。
+				const ascii = new URL('http://' + host + '.invalid/').hostname.slice(0, -'.invalid'.length);
+				if (ascii.length > 253 || ascii.split('.').some(part =>
+					!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(part) || !validIDNALabel(part)))
+					throw new Error();
+			}
+		} catch (_) { throw new Error('Host 应为精确域名或 IP，不能包含通配符、端口或路径'); }
+	}
+	const start = filters.since && parseLocalDate(filters.since, '起始时间');
+	const end = filters.until && parseLocalDate(filters.until, '结束时间');
+	if (start && end && start > end) throw new Error('起始时间不能晚于结束时间');
+	return filters;
+}
+
+// 浏览器已按 UTS46 转成 ACE，解码后再检查保留位与基本可显示字符。
+function validIDNALabel(label) {
+	let decoded = label;
+	if (label.startsWith('xn--')) {
+		try { decoded = decodePunycode(label.slice(4)); }
+		catch (_) { return false; }
+		if (!decoded || /[\p{Cc}\p{Cs}\p{Cn}\p{Co}\s/\\*\[\]@?#%]/u.test(decoded) ||
+			/[\p{Cf}]/u.test(decoded.replace(/[\u200c\u200d]/gu, ''))) return false;
+	}
+	const chars = Array.from(decoded);
+	return !(chars[2] === '-' && chars[3] === '-');
+}
+
+function decodePunycode(input) {
+	const base = 36, tMin = 1, tMax = 26, skew = 38, damp = 700;
+	const delimiter = input.lastIndexOf('-');
+	const basic = delimiter < 0 ? 0 : delimiter;
+	let position = delimiter < 0 ? 0 : delimiter + 1;
+	const output = [];
+	for (let index = 0; index < basic; index++) {
+		const code = input.charCodeAt(index);
+		if (code >= 0x80) throw new Error();
+		output.push(code);
+	}
+	let n = 0x80, i = 0, bias = 72;
+	const digit = code => code >= 48 && code <= 57 ? code - 22 :
+		code >= 97 && code <= 122 ? code - 97 :
+		code >= 65 && code <= 90 ? code - 65 : -1;
+	while (position < input.length) {
+		const previous = i;
+		let weight = 1;
+		for (let k = base; ; k += base) {
+			if (position >= input.length) throw new Error();
+			const value = digit(input.charCodeAt(position++));
+			if (value < 0 || value > Math.floor((0x7fffffff - i) / weight)) throw new Error();
+			i += value * weight;
+			const threshold = k <= bias ? tMin : k >= bias + tMax ? tMax : k - bias;
+			if (value < threshold) break;
+			if (weight > Math.floor(0x7fffffff / (base - threshold))) throw new Error();
+			weight *= base - threshold;
+		}
+		const count = output.length + 1;
+		let delta = previous === 0 ? Math.floor(i / damp) : Math.floor((i - previous) / 2);
+		delta += Math.floor(delta / count);
+		let k = 0;
+		while (delta > Math.floor((base - tMin) * tMax / 2)) {
+			delta = Math.floor(delta / (base - tMin));
+			k += base;
+		}
+		bias = k + Math.floor((base - tMin + 1) * delta / (delta + skew));
+		if (Math.floor(i / count) > 0x7fffffff - n) throw new Error();
+		n += Math.floor(i / count);
+		i %= count;
+		output.splice(i++, 0, n);
+	}
+	return String.fromCodePoint(...output);
+}
+
+function flowRows(result) {
+	const numbers = ['status', 'duration_ms', 'request_bytes', 'response_bytes'];
+	const strings = ['device_mac', 'host', 'host_source', 'protocol', 'method', 'path', 'upstream', 'upstream_kind', 'started_at', 'completed_at', 'error'];
+	if (!Array.isArray(result?.flows) || result.flows.some(row => !row || typeof row.id !== 'string' || !row.id ||
+		numbers.some(key => row[key] != null && !Number.isInteger(row[key])) ||
+		strings.some(key => row[key] != null && typeof row[key] !== 'string')))
+		throw new Error('list_flows 响应缺少有效的会话列表');
+	return result.flows;
+}
+
+function validStats(stats) {
+	const nonnegative = n => Number.isInteger(n) && n >= 0;
+	if (!stats || ![stats.count, stats.failed, stats.request_bytes, stats.response_bytes].every(nonnegative) ||
+		stats.failed > stats.count || !stats.statuses || typeof stats.statuses !== 'object' || Array.isArray(stats.statuses))
+		return false;
+	const groups = Object.entries(stats.statuses);
+	return groups.every(([group, n]) => /^(?:[1-5]xx|none|other)$/.test(group) && nonnegative(n)) &&
+		groups.reduce((sum, [, n]) => sum + n, 0) === stats.count &&
+		((stats.mean_ms === null && stats.max_ms === null) ||
+			(nonnegative(stats.max_ms) && Number.isFinite(stats.mean_ms) && stats.mean_ms >= 0 && stats.mean_ms <= stats.max_ms));
 }
 
 function buildFlowQuery(filters, offset) {
@@ -304,22 +479,41 @@ function comparisonBytes(value) {
 	return formatted === exact + ' B' ? formatted : formatted + '（' + exact + ' B）';
 }
 
-function comparisonInfoText(flow, config) {
-	return [
-		[ '设备', deviceLabel(config, flow.device_mac) ],
-		[ '协议', PROTOCOL_LABELS[flow.protocol] || flow.protocol || '—' ],
-		[ 'Host 来源', HOST_SOURCE_LABELS[flow.host_source] || flow.host_source || '—' ],
-		[ 'Host', flow.host || '—' ],
-		[ '方法', flow.method || '—' ],
-		[ '路径', flow.path || '—' ],
-		[ '状态', flow.status ? String(flow.status) : '—' ],
-		[ '耗时', flow.duration_ms == null ? '—' : flow.duration_ms + ' ms' ],
-		[ '请求字节', comparisonBytes(flow.request_bytes) ],
-		[ '响应字节', comparisonBytes(flow.response_bytes) ],
-		[ '上游', flow.upstream === 'direct' ? '直连' : (flow.upstream || '—') ],
-		[ '路由', flow.route_id || '—' ],
-		[ '错误', flow.error || '—' ]
-	].map(row => row[0] + ': ' + row[1]).join('\n');
+function upstreamLabel(flow) {
+	if (flow.upstream_kind === 'direct') return '直连';
+	if (!flow.upstream) return '—';
+	if (!flow.upstream_kind) return flow.upstream + '（未记录出站类型）';
+	return '代理：' + flow.upstream;
+}
+
+function infoDiff(a, b, config) {
+	const section = diffSection('基本信息', '', '');
+	const rows = [
+		[ '设备', 'device_mac', mac => deviceLabel(config, mac) ],
+		[ '协议', 'protocol', value => PROTOCOL_LABELS[value] || value ],
+		[ 'Host 来源', 'host_source', value => HOST_SOURCE_LABELS[value] || value ],
+		[ 'Host', 'host' ], [ '方法', 'method' ], [ '路径', 'path' ], [ '状态', 'status' ],
+		[ '耗时', 'duration_ms', value => value == null ? '—' : value + ' ms' ],
+		[ '请求字节', 'request_bytes', comparisonBytes ], [ '响应字节', 'response_bytes', comparisonBytes ],
+		[ '上游', 'upstream', (_, flow) => upstreamLabel(flow) ],
+		[ '路由', 'route_id' ], [ '错误', 'error' ]
+	];
+	for (const [label, key, format] of rows) {
+		const same = a[key] === b[key] && (key !== 'upstream' || a.upstream_kind === b.upstream_kind);
+		const display = flow => String((format ? format(flow[key], flow) : flow[key]) ?? '—') || '—';
+		const before = display(a), after = display(b);
+		if (same) {
+			section.ops.push({ type: 'same', text: label + ': ' + before });
+			continue;
+		}
+		const line = (flow, text) => label + ': ' + text + (before === after ? `（原值：${JSON.stringify(flow[key])}）` : '');
+		section.ops.push({ type: 'del', text: line(a, before) }, { type: 'add', text: line(b, after) });
+		section.removed++;
+		section.added++;
+	}
+	section.different = section.added > 0;
+	if (!section.different) section.beforeText = section.ops.map(op => op.text).join('\n');
+	return section;
 }
 
 function sampleLabel(sample) {
@@ -333,7 +527,7 @@ function sampleLabel(sample) {
 function sampleDiff(title, leftValue, rightValue) {
 	const left = common.decodeBodySample(leftValue);
 	const right = common.decodeBodySample(rightValue);
-	if (left.kind !== right.kind || left.bom !== right.bom) {
+	if (left.kind !== right.kind) {
 		const labeled = sample => `【${sampleLabel(sample)}】` + (sample.text ? '\n' + sample.text : '');
 		return diffSection(title, labeled(left), labeled(right));
 	}
@@ -343,12 +537,14 @@ function sampleDiff(title, leftValue, rightValue) {
 		return diffSection(title, left.text, right.text, [ '二进制样本按 base64 文本比较。' ]);
 	const prettyLeft = formatJSONSample(left.text);
 	const prettyRight = left.text === right.text ? prettyLeft : formatJSONSample(right.text);
+	const label = (sample, text) => left.bom !== right.bom ? `【${sampleLabel(sample)}】\n${text}` : text;
+	const compare = (before, after, note) => diffSection(title, label(left, before), label(right, after), note && [note]);
 	if (prettyLeft === null || prettyRight === null)
-		return diffSection(title, left.text, right.text);
+		return compare(left.text, right.text);
 	if (prettyLeft !== prettyRight || left.text === right.text)
-		return diffSection(title, prettyLeft, prettyRight, [ '有效 JSON 样本已缩进后比较。' ]);
-	const section = diffSection(title, left.text, right.text, [ 'JSON 格式化后无差异，按原文比较空白变化。' ]);
-	section.formatOnly = true;
+		return compare(prettyLeft, prettyRight, '有效 JSON 样本已缩进后比较。');
+	const section = compare(left.text, right.text, 'JSON 格式化后无差异，按原文比较空白变化。');
+	section.formatOnly = left.bom === right.bom;
 	return section;
 }
 
@@ -466,39 +662,53 @@ function limitedChanges(section) {
 	});
 }
 
-// 连续替换段中，删除行和新增行按原顺序配对，共用首个变化附近的窗口。
+// 字典序相邻的异侧行具有最长公共前缀。只排序可能截断的替换段，不改变展示顺序。
 function alignLongLines(ops) {
-	let removed = -1;
-	for (let i = 0; i < ops.length; i++) {
-		if (ops[i].type === 'same') {
-			removed = -1;
-		} else if (ops[i].type === 'del') {
-			if (removed < 0)
-				removed = i;
-		} else if (removed >= 0 && ops[removed].type === 'del') {
-			const left = ops[removed++], right = ops[i];
-			const length = Math.max(left.text.length, right.text.length);
-			if (length <= DIFF_LINE_CHARS)
-				continue;
+	const group = [];
+	function scan() {
+		let add, del;
+		for (const op of group) {
+			const other = op.type === 'add' ? del : add;
+			if (op.type === 'add') add = op;
+			else del = op;
+			if (!other || op.text.length <= DIFF_LINE_CHARS) continue;
 			let first = 0;
-			while (first < length && left.text[first] === right.text[first])
-				first++;
-			let start = Math.max(0, Math.min(length - DIFF_LINE_CHARS, first - Math.floor(DIFF_LINE_CHARS / 2)));
-			// 起点位于公共前缀，跳过残缺字符而不把末尾差异挤出窗口。
-			if (start && /[\uDC00-\uDFFF]/.test(left.text[start]))
-				start++;
-			left.start = right.start = start;
+			while (first < op.text.length && op.text[first] === other.text[first]) first++;
+			op.first = Math.max(op.first || 0, first);
 		}
+	}
+	for (let i = 0; i <= ops.length; i++) {
+		const op = ops[i];
+		if (op && op.type !== 'same') {
+			if (op.text.length >= DIFF_LINE_CHARS / 4) group.push(op);
+			continue;
+		}
+		if (group.length > 1 && group.some(line => line.text.length > DIFF_LINE_CHARS)) {
+			group.sort((a, b) => a.text < b.text ? -1 : a.text > b.text ? 1 : 0);
+			scan();
+			group.reverse();
+			scan();
+		}
+		group.length = 0;
 	}
 }
 
-function diffLinePreview({ text, start = 0 }) {
-	if (!start && text.length <= DIFF_LINE_CHARS)
-		return text;
-	let end = Math.min(text.length, start + DIFF_LINE_CHARS);
-	if (/[\uD800-\uDBFF]/.test(text[end - 1]))
-		end--;
-	return (start ? '… ' : '') + text.slice(start, end) + (end < text.length ? ' …（本行已截断）' : ' （本行开头已截断）');
+function diffLinePreview({ text, first }) {
+	if (text.length <= DIFF_LINE_CHARS) return text;
+	const part = (start, end) => {
+		if (/[\uDC00-\uDFFF]/.test(text[start])) start++;
+		if (/[\uD800-\uDBFF]/.test(text[end - 1])) end--;
+		return text.slice(start, end);
+	};
+	const edge = Math.floor(DIFF_LINE_CHARS / 4);
+	const start = Math.max(edge, Math.min(text.length - 3 * edge, (first ?? 0) - edge));
+	const last = text.length - edge;
+	const end = start + 2 * edge;
+	// 相邻窗口先合并，避免同一个字符的两个代理项各被裁去一半。
+	const segments = start === edge ? [part(0, end), part(last, text.length)] :
+		end === last ? [part(0, edge), part(start, text.length)] :
+		[part(0, edge), part(start, end), part(last, text.length)];
+	return segments.join(' … ') + ` …（本行已截断）[原长 ${text.length} 个 UTF-16 单元]`;
 }
 
 function diffSectionNode(section) {
@@ -543,7 +753,7 @@ function comparisonLegend(label, flow) {
 
 function comparisonContent(a, b, config) {
 	const sections = [
-		diffSection('基本信息', comparisonInfoText(a, config), comparisonInfoText(b, config)),
+		infoDiff(a, b, config),
 		diffSection('请求头', headerText(a.request_headers), headerText(b.request_headers)),
 		diffSection('响应头', headerText(a.response_headers), headerText(b.response_headers)),
 		sampleDiff('请求正文样本', a.request_body_sample, b.request_body_sample),
@@ -640,7 +850,14 @@ CP.views.define('flows', {
 		});
 	},
 
-	fetchInitial: function() {
+	fetchInitial: async function() {
+		const pending = clearingSessions.get(CP.session);
+		if (pending) {
+			let stale = false;
+			CP.runtime.onViewReset(() => { stale = true; });
+			await pending;
+			if (stale) throw common.cancelledError('页面已切换');
+		}
 		return Promise.all([
 			common.call('status', {}),
 			common.getConfig(),
@@ -650,7 +867,7 @@ CP.views.define('flows', {
 				status: res[0],
 				config: res[1].config,
 				revision: res[1].revision,
-				flows: (res[2] && res[2].flows) || []
+				flows: flowRows(res[2])
 			};
 		});
 	},
@@ -668,6 +885,12 @@ CP.views.define('flows', {
 		}
 
 		this.store = { status: data.status, config: data.config, revision: data.revision };
+		CP.runtime.onViewReset(() => {
+			this.disposed = true;
+			this.stopFollowing();
+			this.pendingStats?.abort();
+			this.pendingStats = this.pendingList = this.pendingDialog = null;
+		});
 		this.state = {
 			filters: defaultFilters(),
 			sort: '',
@@ -699,6 +922,7 @@ CP.views.define('flows', {
 		if (this.state.offset || this.pendingList)
 			return;
 		const session = this.following = {};
+		const owner = CP.session;
 		this.followButton.textContent = '暂停刷新';
 		this.followButton.setAttribute('aria-pressed', 'true');
 		this.followHint.textContent = `每 ${FOLLOW_SECONDS} 秒刷新首页`;
@@ -709,16 +933,16 @@ CP.views.define('flows', {
 		const poll = async () => {
 			if (!current())
 				return;
-			if (this.pollPending || busy()) {
+			if (pollingSessions.has(owner) || busy()) {
 				schedule();
 				return;
 			}
-			this.pollPending = true;
+			pollingSessions.add(owner);
 			try {
 				const result = await common.call('list_flows', buildFlowQuery(this.state.filters, 0));
 				if (!current())
 					return;
-				const rows = result.flows || [];
+				const rows = flowRows(result);
 				if (!busy() && (rows.length !== this.state.flows.length || rows.some((row, i) => row.id !== this.state.flows[i].id))) {
 					this.pruneCompareSelection(rows);
 					this.state.flows = rows;
@@ -733,26 +957,37 @@ CP.views.define('flows', {
 					common.notifyError(err);
 				}
 			} finally {
-				this.pollPending = false;
+				pollingSessions.delete(owner);
 			}
 		};
 		schedule();
 	},
 
+	refreshOptions: function(mac) {
+		const config = this.store.config || {};
+		const devices = config.devices || [];
+		const options = devices.map(d => E('option', { value: d.mac }, (d.name || '未命名') + '（' + d.mac + '）'));
+		if (mac && !devices.some(d => d.mac === mac))
+			options.push(E('option', { value: mac }, '历史设备（' + mac + '）'));
+		dom.content(this.deviceFilter, [ E('option', { value: '' }, '全部设备'), ...options ]);
+		this.deviceFilter.value = mac || '';
+		const names = new Set([ 'direct', ...(config.upstreams || []).map(u => u.name).filter(Boolean) ]);
+		dom.content(this.upstreamNames, Array.from(names, value => E('option', { value })));
+	},
+
+	// 仅显式应用或重置会回填草稿。列表、统计和配置回包不重建表单。
+	applyFilters: function(filters) {
+		this.refreshOptions(filters.device_mac);
+		for (const key of [ 'keyword', 'method', 'protocol', 'status', 'host', 'upstream', 'since', 'until', 'limit' ])
+			this[key + 'Filter'].value = String(filters[key] ?? '');
+		this.advanced.open = !!(filters.device_mac || filters.host || filters.upstream || filters.since || filters.until || filters.limit !== DEFAULT_LIMIT);
+		validateFilters(filters);
+		return this.queryNow(this.readFilters(), 0);
+	},
+
 	build: function() {
 		var self = this;
-		var config = this.store.config || {};
 		var filters = this.state.filters;
-		var devices = config.devices || [];
-		var upstreams = config.upstreams || [];
-
-		var deviceOptions = [ { value: '', label: '全部设备' } ].concat(devices.map(function(device) {
-			return { value: device.mac, label: (device.name || '未命名') + '（' + device.mac + '）' };
-		}));
-		if (filters.device_mac && !deviceOptions.some(item => item.value === filters.device_mac))
-			deviceOptions.push({ value: filters.device_mac, label: '历史设备（' + filters.device_mac + '）' });
-
-		var upstreamNames = [ 'direct' ].concat(upstreams.map(function(upstream) { return upstream.name; }).filter(function(name) { return !!name; }));
 
 		this.keywordFilter = common.input(filters.keyword, { name: 'keyword', placeholder: '搜索 Host 或路径', type: 'search' });
 		this.methodFilter = common.input(filters.method, { name: 'method', list: 'cp-methods', placeholder: '全部方法' });
@@ -760,30 +995,22 @@ CP.views.define('flows', {
 			Object.entries(PROTOCOL_LABELS).map(([ value, label ]) => ({ value, label }))
 		), filters.protocol, { name: 'protocol' });
 		this.statusFilter = common.input(filters.status, { name: 'status', list: 'cp-statuses', placeholder: '如 404、5xx、failed' });
-		this.deviceFilter = common.select(deviceOptions, filters.device_mac);
+		this.deviceFilter = common.select([], '', { name: 'device_mac' });
 		this.hostFilter = common.input(filters.host, { name: 'host', placeholder: '例如 example.com' });
-		this.upstreamFilter = common.input(filters.upstream, { 'list': 'cp-flow-upstream-list', 'placeholder': 'direct 或上游名称' });
-		this.sinceFilter = common.input(filters.since, { 'type': 'datetime-local' });
-		this.untilFilter = common.input(filters.until, { 'type': 'datetime-local' });
+		this.upstreamFilter = common.input(filters.upstream, { name: 'upstream', list: 'cp-flow-upstream-list', placeholder: 'direct 或上游名称' });
+		this.upstreamNames = E('datalist', { id: 'cp-flow-upstream-list' });
+		this.refreshOptions(filters.device_mac);
+		this.sinceFilter = common.input(filters.since, { name: 'since', type: 'datetime-local', step: 'any' });
+		this.untilFilter = common.input(filters.until, { name: 'until', type: 'datetime-local', step: 'any' });
 		this.limitFilter = common.select(LIMIT_OPTIONS.map(function(limit) {
 			return { value: limit, label: limit + ' 条' };
 		}), String(filters.limit), { name: 'limit' });
 
-		var queryButton = common.button('查询', { 'class': 'cbi-button-apply' }, function(ev) {
-			common.press(ev.currentTarget, function() {
-				var next = self.readFilters();
-				return self.queryNow(next, 0);
-			});
-		});
-
-		var clearButton = common.button('清空全部 Flows', { 'class': 'cbi-button-negative' }, function(ev) {
-			common.press(ev.currentTarget, function() {
-				return self.clearFlows();
-			});
-		});
-
-		var refreshButton = common.button('刷新', { 'class': 'btn' }, function(ev) {
-			common.press(ev.currentTarget, function() { return self.refresh(); });
+		const submit = () => common.press(null, () => self.queryNow(self.readFilters(), 0));
+		const queryButton = this.queryButton = common.button('查询', { 'class': 'cbi-button-apply' }, submit);
+		const clearButton = this.clearButton = common.button('清空全部 Flows', { 'class': 'cbi-button-negative' }, () => this.clearFlows().catch(common.notifyError));
+		const refreshButton = this.refreshButton = common.button('刷新', { 'class': 'btn' }, () => {
+			if (!this.pendingList) this.refresh().catch(common.notifyError);
 		});
 		this.followButton = common.button('自动刷新', {
 			'class': 'btn', 'aria-pressed': 'false', disabled: this.state.offset > 0,
@@ -791,10 +1018,8 @@ CP.views.define('flows', {
 		}, () => this.toggleFollow());
 		this.followHint = E('span', { 'class': 'cp-muted' }, this.state.offset ? '仅首页可自动刷新' : '');
 
-		const resetButton = common.button('重置筛选', { 'class': 'btn' }, function(ev) {
-			common.press(ev.currentTarget, () => self.queryNow(defaultFilters(), 0));
-		});
-		const advanced = E('details', { 'class': 'cp-flow-more', open: !!(filters.device_mac || filters.host || filters.upstream || filters.since || filters.until || filters.limit !== DEFAULT_LIMIT) }, [
+		const resetButton = common.button('重置筛选', { 'class': 'btn' }, () => common.press(null, () => self.applyFilters(defaultFilters())));
+		const advanced = this.advanced = E('details', { 'class': 'cp-flow-more', open: !!(filters.device_mac || filters.host || filters.upstream || filters.since || filters.until || filters.limit !== DEFAULT_LIMIT) }, [
 			E('summary', {}, '设备、上游与时间范围'),
 			E('div', { 'class': 'cp-flow-grid' }, [
 				common.formRow('设备', this.deviceFilter),
@@ -808,7 +1033,7 @@ CP.views.define('flows', {
 		const fields = E('div', { 'class': 'cp-flow-filters', keydown: function(ev) {
 			if (ev.key === 'Enter' && !ev.isComposing && ev.target.tagName === 'INPUT' && ev.target.name !== 'preset_name') {
 				ev.preventDefault();
-				queryButton.click();
+				submit();
 			}
 		} }, [
 			E('div', { 'class': 'cp-flow-grid cp-flow-primary' }, [
@@ -825,9 +1050,7 @@ CP.views.define('flows', {
 				E('option', { value: 'error' }, '仅记录了错误'),
 				[ '1xx', '2xx', '3xx', '4xx', '5xx' ].map(value => E('option', { value }))
 			]),
-			E('datalist', { 'id': 'cp-flow-upstream-list' }, upstreamNames.map(function(name) {
-				return E('option', { 'value': name });
-			}))
+			this.upstreamNames
 		]);
 
 		const snapshot = this.snapshot = E('div', { 'class': 'cp-flow-snapshot' });
@@ -835,11 +1058,13 @@ CP.views.define('flows', {
 		const statsButton = this.statsButton = common.button('全部匹配统计', { 'class': 'btn' }, async () => {
 			if (this.pendingList || this.pendingStats)
 				return;
-			const ticket = this.pendingStats = {};
+			const ticket = this.pendingStats = new AbortController();
 			statsButton.disabled = true;
 			statsButton.textContent = '统计中…';
 			try {
-				const stats = await common.call('flow_stats', buildFlowQuery(this.state.filters));
+				const stats = await common.call('flow_stats', buildFlowQuery(this.state.filters), ticket.signal);
+				if (!validStats(stats))
+					throw new Error('flow_stats 响应缺少有效统计');
 				if (ticket === this.pendingStats)
 					dom.content(snapshot, [
 						statsPanel(stats, true),
@@ -882,7 +1107,7 @@ CP.views.define('flows', {
 		var listNode;
 
 		if (!flows.length) {
-			listNode = E('p', { 'class': 'cp-muted' }, '没有匹配的 flow。');
+			listNode = E('p', { 'class': 'cp-muted' }, this.state.offset ? '本页为空，请返回上一页。' : '没有匹配的 flow。');
 		} else {
 			var header = E('tr', { 'class': 'tr' }, [
 				E('th', { 'class': 'th' }, '对比'),
@@ -929,7 +1154,7 @@ CP.views.define('flows', {
 					E('td', { 'class': 'td' }, statusCell),
 					E('td', { 'class': 'td cp-nowrap' }, [ flow.duration_ms == null ? '—' : flow.duration_ms + ' ms' ]),
 					E('td', { 'class': 'td cp-nowrap' }, [ common.formatBytes(flow.request_bytes) + ' / ' + common.formatBytes(flow.response_bytes) ]),
-					E('td', { 'class': 'td' }, [ flow.upstream === 'direct' ? '直连' : (flow.upstream || '—') ]),
+					E('td', { 'class': 'td' }, [ upstreamLabel(flow) ]),
 					E('td', { 'class': 'td' }, detailButton)
 				]);
 			});
@@ -948,6 +1173,7 @@ CP.views.define('flows', {
 			sort.addEventListener('change', refreshOrder);
 			refreshOrder();
 			const download = common.button('导出本页统计', { 'class': 'btn cp-flow-download', title: '仅导出汇总数字，不含请求内容' }, () => {
+				if (self.pendingList || self.state.flows !== flows) return;
 				common.downloadText('flow-page-stats.json', JSON.stringify(stats, null, 2), 'application/json');
 			});
 			const compare = common.button('对比所选', { 'class': 'btn' }, () => self.compareSelected());
@@ -969,19 +1195,17 @@ CP.views.define('flows', {
 
 		var start = flows.length ? this.state.offset + 1 : 0;
 		var end = this.state.offset + flows.length;
-		var prevButton = common.button('上一页', {
+		var prevButton = this.prevButton = common.button('上一页', {
 			'disabled': this.state.offset > 0 ? null : 'disabled'
-		}, function(ev) {
-			common.press(ev.currentTarget, function() {
-				return self.queryNow(self.state.filters, Math.max(0, self.state.offset - self.state.filters.limit));
-			});
+		}, () => {
+			if (!this.pendingList && this.state.offset > 0)
+				this.queryNow(this.state.filters, Math.max(0, this.state.offset - this.state.filters.limit)).catch(common.notifyError);
 		});
-		var nextButton = common.button('下一页', {
+		var nextButton = this.nextButton = common.button('下一页', {
 			'disabled': this.state.lastCount >= this.state.filters.limit ? null : 'disabled'
-		}, function(ev) {
-			common.press(ev.currentTarget, function() {
-				return self.queryNow(self.state.filters, self.state.offset + self.state.filters.limit);
-			});
+		}, () => {
+			if (!this.pendingList && this.state.lastCount >= this.state.filters.limit)
+				this.queryNow(this.state.filters, this.state.offset + this.state.filters.limit).catch(common.notifyError);
 		});
 
 		dom.content(this.records, [
@@ -1001,6 +1225,13 @@ CP.views.define('flows', {
 	},
 
 	readFilters: function() {
+		for (const [ field, label ] of [ [this.sinceFilter, '起始时间'], [this.untilFilter, '结束时间'] ]) {
+			if (field.validity?.badInput || field.validity?.valid === false) {
+				this.advanced.open = true;
+				field.focus();
+				throw new Error(label + '不完整或格式非法，请补全或清除');
+			}
+		}
 		var limit = parseInt(this.limitFilter.value, 10);
 		if (!(limit > 0))
 			limit = DEFAULT_LIMIT;
@@ -1016,13 +1247,7 @@ CP.views.define('flows', {
 			until: this.untilFilter.value || '',
 			limit: limit
 		};
-		if (filters.since)
-			parseLocalDate(filters.since, '起始时间');
-		if (filters.until)
-			parseLocalDate(filters.until, '结束时间');
-		if (filters.since && filters.until && new Date(filters.since).getTime() > new Date(filters.until).getTime())
-			throw new Error('起始时间不能晚于结束时间');
-		return filters;
+		return validateFilters(filters);
 	},
 
 	refresh: function() {
@@ -1033,23 +1258,47 @@ CP.views.define('flows', {
 		if (!this.records)
 			return;
 		this.records.setAttribute('aria-busy', String(busy));
-		this.loadingHint.textContent = busy ? '正在加载新列表，当前仍显示上次结果…' : '';
+		this.loadingHint.textContent = this.clearing ? '正在清空，新的查询将在清空结束后执行…' : busy ? '正在加载新列表，当前仍显示上次结果…' : '';
 		this.snapshot.hidden = busy;
 		this.statsButton.disabled = busy;
 		this.statsButton.textContent = '全部匹配统计';
+		this.prevButton.disabled = busy || !this.state.offset;
+		this.nextButton.disabled = busy || this.state.lastCount < this.state.filters.limit;
+		this.refreshButton.disabled = busy;
 		this.followButton.disabled = busy || this.state.offset > 0;
-		this.records.querySelectorAll('.cp-compare-select, .cp-flow-detail').forEach(control => { control.disabled = busy; });
+		this.followButton.title = this.state.offset ? '回到第一页后可开启' : '定时检查已提交条件的第一页';
+		this.followHint.textContent = this.state.offset ? '仅首页可自动刷新' : '';
+		this.records.querySelectorAll('.cp-compare-select, .cp-flow-detail, .cp-flow-download').forEach(control => { control.disabled = busy; });
+		this.updateCompareControls();
+	},
+
+	beginList: function(ticket) {
+		this.stopFollowing();
+		this.pendingStats?.abort();
+		this.pendingStats = null;
+		this.pendingList = ticket;
+		this.setPendingDialog(null);
+		this.resetCompareSelection();
+		this.setListBusy(true);
+	},
+
+	replaceRows: function(filters, offset, rows) {
+		Object.assign(this.state, { filters, offset, flows: rows, lastCount: rows.length });
+		dom.content(this.snapshot, []);
+		this.drawRecords();
 	},
 
 	queryNow: async function(filters, offset, reloadConfig = false) {
-		this.stopFollowing();
-		this.pendingStats = null;
-		this.setPendingDialog(null);
-		this.resetCompareSelection();
-		const ticket = this.pendingList = {};
-		this.setListBusy(true);
+		if (this.disposed) return;
+		const query = buildFlowQuery(validateFilters(filters), offset);
+		if (this.clearing) {
+			this.clearing.next = filters;
+			return;
+		}
+		const ticket = { key: JSON.stringify(query) };
+		if (this.pendingList?.key === ticket.key) return;
+		this.beginList(ticket);
 		try {
-			const query = buildFlowQuery(filters, offset);
 			const [ result, status, config ] = await Promise.all([
 				common.call('list_flows', query),
 				reloadConfig && common.call('status', {}),
@@ -1057,21 +1306,22 @@ CP.views.define('flows', {
 			]);
 			if (ticket !== this.pendingList)
 				return;
-			if (reloadConfig)
+			const rows = flowRows(result);
+			if (reloadConfig) {
 				this.store = { status, config: config.config, revision: config.revision };
-			this.state.filters = filters;
-			this.state.offset = offset;
-			this.state.flows = result.flows || [];
-			this.state.lastCount = this.state.flows.length;
+				this.refreshOptions(this.deviceFilter.value);
+			}
+			this.replaceRows(filters, offset, rows);
 		} catch (err) {
 			if (ticket !== this.pendingList)
 				return;
-			this.pendingList = null;
-			this.setListBusy(false);
 			throw common.notifyError(err);
+		} finally {
+			if (ticket === this.pendingList) {
+				this.pendingList = null;
+				this.setListBusy(false);
+			}
 		}
-		this.pendingList = null;
-		this.draw();
 	},
 
 	// 详情、对比与确认框共用展示顺序，旧响应不能抢占新操作。
@@ -1089,18 +1339,39 @@ CP.views.define('flows', {
 		return common.confirm(...args);
 	},
 
-	clearFlows: function() {
-		var self = this;
-		return this.confirmAction('清空 Flows', '确定删除全部已记录的 flow？此操作不可恢复。', '清空', true).then(function(ok) {
-			if (!ok)
-				return;
-			return common.call('clear_flows', {}).then(function() {
-				common.notify('info', '已清空全部 flow');
-				return self.queryNow(self.state.filters, 0);
-			}, function(err) {
-				common.notifyError(err);
+	clearFlows: async function() {
+		if (this.clearButton.disabled || this.disposed) return;
+		this.clearButton.disabled = true;
+		try {
+			const ok = await this.confirmAction('清空 Flows', '确定删除全部已记录的 flow？此操作不可恢复。', '清空', true, () => this.clearButton.disabled ? this.queryButton : this.clearButton);
+			if (!ok || this.disposed) return;
+			const owner = CP.session;
+			const barrier = this.clearing = {};
+			this.beginList(barrier);
+			// 切出再回到同一会话时也必须等写操作完成，旧页面不得主动重查。
+			const write = common.call('clear_flows', {}).then(result => {
+				if (result?.cleared !== true) throw new Error('清空响应缺少成功标记，请刷新核实');
+				return true;
+			}).catch(err => {
+				if (!this.disposed) common.notifyError(err);
+				return false;
 			});
-		});
+			clearingSessions.set(owner, write);
+			const cleared = await write;
+			clearingSessions.delete(owner);
+			this.clearing = null;
+			if (this.disposed) return;
+			if (cleared) {
+				this.replaceRows(this.state.filters, 0, []);
+				common.notify('info', '已清空全部 flow');
+			}
+			this.pendingList = null;
+			this.setListBusy(false);
+			if (cleared || barrier.next)
+				return this.queryNow(barrier.next || this.state.filters, 0);
+		} finally {
+			this.clearButton.disabled = false;
+		}
 	},
 
 	pruneCompareSelection: function(rows) {
@@ -1166,8 +1437,8 @@ CP.views.define('flows', {
 			if (ticket !== this.pendingDialog)
 				return;
 			const flows = results.map(result => result && result.flow);
-			if (flows.some(flow => !flow || typeof(flow) !== 'object'))
-				throw new Error('get_flow 响应缺少 flow');
+			if (flows.some((flow, index) => flow?.id !== ids[index]))
+				throw new Error('get_flow 响应缺少匹配的会话');
 			this.showComparison(flows[0], flows[1]);
 		} catch (err) {
 			if (ticket === this.pendingDialog)
@@ -1179,7 +1450,8 @@ CP.views.define('flows', {
 	},
 
 	showComparison: function(a, b) {
-		common.dialog('请求对比', comparisonContent(a, b, this.store.config || {}), [ { label: '关闭', value: null } ]);
+		common.dialog('请求对比', comparisonContent(a, b, this.store.config || {}), null,
+			() => this.compareButton && !this.compareButton.disabled ? this.compareButton : this.queryButton);
 	},
 
 	loadDetail: async function(id, button) {
@@ -1198,8 +1470,8 @@ CP.views.define('flows', {
 			]);
 			if (ticket !== this.pendingDialog)
 				return;
-			if (!result?.flow || typeof result.flow !== 'object')
-				throw new Error('get_flow 响应缺少 flow');
+			if (result?.flow?.id !== id)
+				throw new Error('get_flow 响应缺少匹配的会话');
 			this.showDetail(result.flow, content);
 		} catch (err) {
 			if (ticket === this.pendingDialog)
@@ -1226,7 +1498,7 @@ CP.views.define('flows', {
 			[ '耗时', flow.duration_ms == null ? '—' : flow.duration_ms + ' ms' ],
 			[ '请求字节', common.formatBytes(flow.request_bytes) ],
 			[ '响应字节', common.formatBytes(flow.response_bytes) ],
-			[ '上游', flow.upstream === 'direct' ? '直连' : (flow.upstream || '—') ],
+			[ '上游', upstreamLabel(flow) ],
 			[ '路由', flow.route_id || '—' ],
 			[ '错误', flow.error ? E('span', { 'class': 'cp-warn' }, [ flow.error ]) : '—' ]
 		]);
@@ -1241,7 +1513,9 @@ CP.views.define('flows', {
 			sampleBlock('请求正文样本', flow.request_body_sample),
 			sampleBlock('响应正文样本', flow.response_body_sample)
 		].concat(protocolContentBlock(this.store.status, contentResult));
-		common.dialog('Flow 详情', contentNodes, [ { label: '关闭', value: null } ]);
+		const trigger = this.pendingDialog?.button;
+		common.dialog('Flow 详情', contentNodes, null,
+			() => trigger && document.contains(trigger) && !trigger.disabled ? trigger : this.queryButton);
 	}
 });
 })(window.CaptureProxy);

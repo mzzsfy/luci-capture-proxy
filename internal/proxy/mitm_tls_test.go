@@ -126,7 +126,7 @@ func TestTLSMITM_ALPNH2(t *testing.T) {
 
 	records := sink.waitFor(t, 1)
 	if records[0].Protocol != flow.ProtocolH2 || records[0].HostSource != flow.HostSourceSNI ||
-		records[0].Host != testPolicyHost || records[0].Path != "/h2flow" {
+		records[0].Host != testPolicyHost || records[0].Path != "/h2flow" || records[0].UpstreamKind != flow.UpstreamDirect {
 		t.Fatalf("h2 flow 字段异常: %+v", records[0])
 	}
 }

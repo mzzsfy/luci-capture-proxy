@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"strconv"
-	"sync/atomic"
 	"time"
 
 	"github.com/mzzsfy/luci-capture-proxy/internal/config"
@@ -33,13 +33,39 @@ type transportEntry struct {
 	host      string
 	port      int
 	transport *http.Transport
-	upstream  atomic.Value
+}
+
+type upstreamInfo struct {
+	name string
+	kind string
+}
+
+// TLS 失败时请求尚未取得可用连接，仍需保留建立底层连接的实际出口。
+type handshakeError struct {
+	error
+	info upstreamInfo
+}
+
+func (e *handshakeError) Unwrap() error { return e.error }
+
+// 出站属于连接而非连接池；复用或并发拨号时由请求实际取用的连接提供。
+type routedConn struct {
+	net.Conn
+	info upstreamInfo
 }
 
 type egress struct {
 	useProxy bool
 	upstream config.Upstream
 	name     string
+}
+
+func (e egress) info() upstreamInfo {
+	kind := flow.UpstreamDirect
+	if e.useProxy {
+		kind = flow.UpstreamProxy
+	}
+	return upstreamInfo{name: e.name, kind: kind}
 }
 
 func (s *connSession) transportFor(decision config.RouteDecision, host string, port int) *transportEntry {
@@ -62,7 +88,6 @@ func (s *connSession) transportFor(decision config.RouteDecision, host string, p
 		host:     host,
 		port:     port,
 	}
-	entry.upstream.Store(defaultUpstreamName(decision))
 	entry.transport = s.newHTTPTransport(entry)
 	s.transports[key] = entry
 	return entry
@@ -99,14 +124,13 @@ func (s *connSession) newHTTPTransport(entry *transportEntry) *http.Transport {
 			if err != nil {
 				return nil, err
 			}
-			entry.upstream.Store(used.name)
 			verifyHost := entry.host
 			if !used.useProxy && s.ipSan {
 				verifyHost = s.dest.Addr().String()
 			}
-			conn, err := s.upgrade(ctx, raw, verifyHost, upstreamALPN, used)
+			conn, err := s.upgrade(ctx, &routedConn{raw, used.info()}, verifyHost, upstreamALPN, used)
 			if err != nil {
-				return nil, err
+				return nil, &handshakeError{err, used.info()}
 			}
 			return conn, nil
 		}
@@ -116,27 +140,35 @@ func (s *connSession) newHTTPTransport(entry *transportEntry) *http.Transport {
 			if err != nil {
 				return nil, err
 			}
-			entry.upstream.Store(used.name)
-			return conn, nil
+			return &routedConn{conn, used.info()}, nil
 		}
 	}
 	return transport
 }
 
 func (s *connSession) roundTrip(
-	ctx context.Context,
 	request *http.Request,
 	decision config.RouteDecision,
 	host string,
 	port int,
-) (*http.Response, string, error) {
+) (*http.Response, upstreamInfo, error) {
 	entry := s.transportFor(decision, host, port)
-	response, err := entry.transport.RoundTrip(request)
-	name, _ := entry.upstream.Load().(string)
-	if name == "" {
-		name = defaultUpstreamName(decision)
+	info := upstreamInfo{name: defaultUpstreamName(decision)}
+	trace := &httptrace.ClientTrace{GotConn: func(got httptrace.GotConnInfo) {
+		conn := got.Conn
+		if secure, ok := conn.(*tls.Conn); ok {
+			conn = secure.NetConn()
+		}
+		if routed, ok := conn.(*routedConn); ok {
+			info = routed.info
+		}
+	}}
+	response, err := entry.transport.RoundTrip(request.WithContext(httptrace.WithClientTrace(request.Context(), trace)))
+	var failed *handshakeError
+	if err != nil && errors.As(err, &failed) {
+		info = failed.info
 	}
-	return response, name, err
+	return response, info, err
 }
 
 func (s *connSession) closeIdleConnections() {

@@ -294,7 +294,7 @@ func TestServer_ExposesSingleReadOnlyFlowTool(t *testing.T) {
 
 func TestServer_FlowsListForwardsQueryAndDefaultLimit(t *testing.T) {
 	// Given 一条 flow 摘要
-	fake := &fakeFlows{summaries: []flow.Summary{{ID: "flow-1", Host: "example.com"}}}
+	fake := &fakeFlows{summaries: []flow.Summary{{ID: "flow-1", Host: "example.com", Upstream: "direct", UpstreamKind: flow.UpstreamProxy}}}
 	server := startTestServer(t, fake)
 	session := connectTestClient(t, server, testToken)
 
@@ -309,7 +309,8 @@ func TestServer_FlowsListForwardsQueryAndDefaultLimit(t *testing.T) {
 	if err := json.Unmarshal([]byte(toolText(t, result)), &listResult); err != nil {
 		t.Fatal(err)
 	}
-	if len(listResult.Flows) != 1 || listResult.Flows[0].ID != "flow-1" {
+	if len(listResult.Flows) != 1 || listResult.Flows[0].ID != "flow-1" ||
+		listResult.Flows[0].Upstream != "direct" || listResult.Flows[0].UpstreamKind != flow.UpstreamProxy {
 		t.Fatalf("清单 = %+v", listResult.Flows)
 	}
 	if len(fake.queries) != 1 || fake.queries[0].Limit != defaultFlowListLimit {
@@ -821,6 +822,8 @@ func TestServer_FlowsGetDoesNotLeakRawBodySamples(t *testing.T) {
 	fake := &fakeFlows{}
 	fake.setDetail(flow.Flow{
 		ID:                 "flow-raw",
+		Upstream:           "direct",
+		UpstreamKind:       flow.UpstreamProxy,
 		RequestBytes:       int64(len(requestSample)),
 		RequestBodySample:  requestSample,
 		ResponseBytes:      int64(len(responseSample)),
@@ -837,6 +840,9 @@ func TestServer_FlowsGetDoesNotLeakRawBodySamples(t *testing.T) {
 
 	// Then 输出只有正文对象，不夹带原始样本的 base64 字段
 	text := toolText(t, result)
+	if !strings.Contains(text, `"upstream_kind":"proxy"`) || !strings.Contains(text, `"upstream":"direct"`) {
+		t.Fatal("详情缺少原始名称或出站类型")
+	}
 	for _, raw := range []string{
 		base64.StdEncoding.EncodeToString(requestSample),
 		base64.StdEncoding.EncodeToString(responseSample),
