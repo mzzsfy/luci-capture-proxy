@@ -1,6 +1,6 @@
 # 管理接口
 
-管理 RPC 有三种入口：本机 Unix 套接字（完整方法集）、manager 托管的独立 Web 控制台经已认证的 `POST /api/rpc`（会话 Cookie + `X-CSRF-Token`，完整方法集），以及 rpcd/LuCI 基础设置（仅 `get_basic` 与 `apply_basic`）。MCP 是独立的可选只读 HTTP 端点。配置、运行时状态与事务语义见代码：
+管理入口包括本机 Unix 套接字（完整管理 RPC）、manager 托管的独立 Web 控制台经已认证的 `POST /api/rpc`（会话 Cookie + `X-CSRF-Token`，完整管理 RPC），以及 rpcd/LuCI 的基础设置与服务启停（基础设置 RPC 仅 `get_basic` 与 `apply_basic`；服务状态直接查询 procd；正常启动同步调用 init start，停止与残留清理异步调用 init）。MCP 是独立的可选只读 HTTP 端点。配置、运行时状态与事务语义见代码：
 
 - `internal/manager/rpc.go`：协议、方法分发与 HTTP 状态映射。
 - `internal/manager/basic.go`：基础设置 `get_basic` / `apply_basic`。
@@ -11,14 +11,14 @@
 - `internal/manager/apply.go`：配置应用事务与错误码。
 - `internal/manager/diagnose.go`：诊断输入与输出。
 - `internal/manager/mcp.go`：MCP 启动、访问快照与运行状态。
-- `internal/mcp/server.go`、`internal/mcp/tool.go`：MCP HTTP 鉴权、协议与 `flows` 工具。
+- `internal/mcp/server.go`、`internal/mcp/tool.go`、`internal/mcp/analysis.go`：MCP HTTP 鉴权、协议、`flows` 与分析工具。
 - `internal/config/types.go`：完整配置结构。
 
 ## 1. 传输与包装
 
 - 本机 Unix 套接字默认 `/var/run/capture-proxy/manager.sock`，目录权限 `0700`，套接字权限 `0600`。仅此入口使用 `POST /rpc`，请求按 `Content-Type: application/json` 发送。
 - 独立 Web 控制台使用 manager 内置 HTTP 服务；其认证后的 `POST /api/rpc` 复用同一 `{method, params}` 包装与完整方法集，要求会话 Cookie 与 `X-CSRF-Token`，请求同样为 `application/json`，详见第 3 节。
-- rpcd 包装与 LuCI ACL 只接受 `get_basic`、`apply_basic`；其它方法在 rpcd 包装脚本层即以 `method_not_found` 拒绝，不会到达 manager。完整方法集仍通过 Unix socket 与已认证的 `/api/rpc` 提供。
+- rpcd 包装与 LuCI ACL 只接受 `get_basic`、`apply_basic`、`service_status`、`service_start`、`service_stop`；其它方法在 rpcd 包装脚本层即以 `method_not_found` 拒绝。前两个是 manager RPC；后三个由包装脚本处理：`service_status` 直接查询 procd 实例且不启动 Go；没有实例时 `service_start` 同步调用 init `start`，仅残留实例时后台清理后再启动并返回 `pending`；`service_stop` 在后台调用 init 停止并立即返回 `stopping`。启停不在插件进程内等待完整清理，调用方轮询状态，避免受 rpcd exec 插件的执行时限影响。完整管理方法集仍通过 Unix socket 与已认证的 `/api/rpc` 提供。
 - Unix socket 与独立 Web 的 RPC 请求体上限均为 `8 MiB`。
 - 外层请求：
 
@@ -67,7 +67,7 @@ HTTP 状态码用于粗粒度区分，调用方应以 `error.code` 为准。映�
 - nft 是否已应用、规则统计、最近错误、QUIC 拒绝计数。
 - 监听器数量、fake 映射条数（`mapping_count`）与存在租约的设备数（`lease_count`）；设备项内的 `lease_count` 是该设备租约条数。
 - 设备运行时列表、插件可用性与命中/失败计数。
-- 协议内容插件目录 `protocol_plugins`：`id`、名称、版本、来源、描述、`build_tag` 与 `available`；未编译项带 `reason`。该目录只反映构建可用性，协议内容插件没有设备级启停或配置，编入后自动用于命中策略的流量。
+- 协议内容插件目录 `protocol_plugins`：`id`、名称、版本、来源、描述、`build_tag` 与 `available`；未编译项带 `reason`。该目录只反映构建可用性，协议内容插件没有设备级启停或配置，编入后自动用于命中策略的流量。普通插件初始化失败时 `reason` 为固定公开文案，原始错误只写入服务日志。
 - 风险列表：`emudhra_disabled`、`unsafe_compat`。
 - 计数器快照、连接数、上次配置应用结果。
 - MCP 运行状态 `mcp`：`running`、实际监听 `listen`、最近一次启动/服务错误 `last_error`、配置与运行是否需要重启 `restart_required`。`last_error` 在配置修改后仍保留，成功启动后清空。令牌轮换不触发重启提示；配置启用状态或监听地址变化可能触发。
@@ -161,7 +161,21 @@ Web 凭据规则：
 4. 成功返回与 `get_basic` 相同的结构：递增后的 `revision`、`capture_enabled`、已保存的 `web`（`listen`、`username`、`password_set`）以及当前运行状态 `web_status`。不返回密码明文或哈希。
 5. 用户名或密码哈希变化会使所有 Web 会话立即失效。不会热切换监听；仅当实例存在且其监听配置与保存值不同时，`web_status.restart_required` 才为 `true`。绑定失败时检查 `web_status.running` 和 `web_status.last_error`，排除错误后仍需重启 manager。
 
-`get_basic` 与 `apply_basic` 是 rpcd 包装和 LuCI ACL 唯一暴露的方法；完整方法集仍由 Unix socket 与已认证的 `/api/rpc` 提供。
+`get_basic` 与 `apply_basic` 是 rpcd/LuCI 暴露的仅有两个 manager RPC 方法；完整方法集仍由 Unix socket 与已认证的 `/api/rpc` 提供。
+
+### 服务状态与启停（仅 rpcd）
+
+以下方法由 `/usr/libexec/rpcd/luci-capture-proxy` 直接处理，不进入 manager RPC，因此服务关闭时也能使用。Unix socket 与独立 Web 的 `/api/rpc` 没有这些方法。
+
+- `service_status` 无参数，返回 `{"result":{"running":true|false,"active":true|false}}`。`running` 表示 manager 实例是否运行；`active` 表示 manager 或 guard 的 procd 实例条目仍存在，包括进程暂未运行、正在等待 procd 重启的实例。它直接查询 procd 服务实例，不执行 init 脚本（停止流程会持有 init 的 procd 锁），因此停止期间仍可轮询；查询使用有界 ubus 超时，不启动 Go，并先校验实例 JSON 可解析。`running=false`、`active=true` 可能表示仅剩 guard，或 manager/guard 正在等待重启，调用方不得只凭 `running` 判断停稳。它是只读方法，对应 ACL 读权限。
+- `service_start` 无参数。已经运行时不重复启动，返回 `{"result":{"started":true,"already_running":true}}`；没有实例时（`running=false` 且 `active=false`）同步调用 init `start` 并快速返回 `{"result":{"started":true}}`，manager 仍可能在启动中；仍有实例但 manager 未运行时（如仅剩 guard 或等待 procd 重启的实例），由后台先清理再启动，返回 `{"result":{"started":true,"pending":true}}`。它不调用 `enable`，不会设置开机自启。对应 ACL 写权限。
+- `service_stop` 无参数。没有任何实例时（`running=false` 且 `active=false`）幂等返回 `{"result":{"stopped":true,"already_stopped":true}}`；仍有实例时在后台启动 init 停止流程并立即返回 `{"result":{"stopping":true}}`，其中也包括清理等待 procd 重启的实例并取消其待重启状态。调用方必须轮询 `service_status`，直到 `running` 与 `active` 都为 `false`；manager 与 guard 的清理都在该后台流程中完成。对应 ACL 写权限。
+- rpcd 对 exec 插件有执行时限，停止等待可能超过该时限，因此 `service_start` 的残留清理与 `service_stop` 都不在插件进程内同步等待；无实例的正常启动直接调用 init `start`。LuCI 基础设置页为启停请求设置显式 RPC 超时，并以覆盖 init 的 manager 停止等待、guard 清理等待与 procd `term_timeout` 的状态轮询窗口等待；自动测试校验该窗口大于这些 init 常量之和。
+- 同一时间仅应执行一个启停操作：页面在操作期间禁用开关，直接调用 rpcd 的客户端应轮询到终态后再发起下一次操作。停止尚未完成时调用 `service_start` 可能因 manager 仍运行而返回 `already_running`，但停止流程会继续，不能据此认定服务会保持运行。
+- 失败响应沿用 `{"error":{"code","message"}}`，可能为 `service_unavailable`（init 脚本不可用、procd 状态查询失败或 JSON 解析失败）或 `service_start_failed`（无实例时启动失败）。后台清理、后台停止或 `pending` 路径后台启动的失败不通过该响应返回，页面在状态轮询失败或超时后显示错误。这些方法不返回日志或配置。
+- `service_start` 的普通与 `pending` 返回、`service_stop` 的 `stopping` 返回只表示 init 启动/停止请求已被接受或后台任务已安排；manager 或 guard 仍可能在处理中或随后失败。基础设置页在启动后轮询状态与 `get_basic`，管理接口就绪后才显示表单；停止后独立 Web、MCP 与捕获均不可用。
+
+安装脚本不调用包管理器的默认 postinst helper，避免它自动 `enable` 并 `start` 服务；安装或升级时先停止旧服务，再执行 `disable` 清除已有 rc.d 自启链接，随后清理 LuCI 缓存并重载 rpcd。服务开关与安装流程都不写开机自启，设备重启后服务保持关闭。
 
 ### `list_flows`
 
@@ -216,7 +230,7 @@ Web 凭据规则：
 
 ### `flow_stats`
 
-手动统计全部匹配记录。参数与 `list_flows` 的筛选项一致，不传分页参数；非零 `offset` 或 `limit` 返回 `bad_request`。例如 `{"status":"failed","protocol":"h2"}`。在单个只读快照中扫描并累加，不返回会话明细。数据量大时请限定时间范围。此方法只通过本机管理 RPC 及认证后的 Web 提供，不加入 LuCI 或 MCP。
+手动统计全部匹配记录。参数与 `list_flows` 的筛选项一致，不传分页参数；非零 `offset` 或 `limit` 返回 `bad_request`。例如 `{"status":"failed","protocol":"h2"}`。在单个只读快照中扫描并累加，不返回会话明细。数据量大时请限定时间范围。此方法不经过 LuCI 或 rpcd；同等统计能力由 MCP `flows` 的 `action=stats` 提供。
 
 结果示例：
 
@@ -348,7 +362,7 @@ Web 凭据规则：
 {"clients": [{"mac": "...", "ip": "...", "hostname": "...", "sources": ["lease"], "configured": false}]}
 ```
 
-`sources` 的取值为 `lease`（DHCP 租约）与 `arp`（ARP 邻居），同时命中时为排序后的两项。任一来源不存在视为空；其他读取错误返回 `internal_error`。
+`sources` 的取值为 `lease`（DHCP 租约）与 `arp`（ARP 邻居），同时命中时为排序后的两项。任一来源不存在视为空；其他读取错误返回 `internal_error`，错误消息不包含内部路径，原始错误写入服务日志。
 
 ## 3. 独立 Web HTTP API
 
@@ -384,7 +398,7 @@ manager 启动时在抓包核心与 Unix socket RPC 之后启动内嵌 Web 服�
 
 ## 4. MCP 只读端点
 
-MCP 不改变上面的 RPC 方法，也不通过 Unix socket；它是可选的、独立的只读 HTTP 端点。配置位于顶层 `mcp`：
+MCP 不改变上面的 RPC 方法，也不通过 Unix socket；它是可选的、独立的只读 HTTP 端点。MCP 由 manager 托管，因此服务未启动时不存在；设备重启后服务默认关闭，需要先在 LuCI 基础设置中手动启动服务。配置位于顶层 `mcp`：
 
 客户端配置步骤、Claude Code/Cursor/DSH Connectors 示例、验证与排错见 [MCP 客户端接入教程](mcp-client-setup.md)。设置页内提供同一流程的精简版本。
 
@@ -403,7 +417,7 @@ MCP 不改变上面的 RPC 方法，也不通过 Unix socket；它是可选的�
 - 客户端 POST 必须带 `Accept: application/json, text/event-stream`（`*/*` 也可）；官方 SDK 自动设置。缺少该头由 Streamable HTTP 处理返回 `400`；不支持的 `MCP-Protocol-Version` 或无法解析的 JSON-RPC 报文也返回 `400`。
 - 请求必须有 `Authorization: Bearer <mcp.token>`。未带、错误、已关闭或配置监听与运行监听不一致时统一返回 `401`，并带 `WWW-Authenticate: Bearer`。鉴权使用常量时间比较；不记录 Authorization 或令牌。
 - 请求体上限与 HTTP 超时由 `internal/mcp` 固定常量和 HTTP server 约束；端点不提供 CORS，不主动修改防火墙。
-- 服务端只暴露一个只读工具 `flows`，不提供 resources、prompts 或写工具。工具注解为只读、幂等。
+- 服务端只暴露 `flows`、`status`、`devices`、`clients`、`plugins`、`diagnose` 六个只读工具，不提供 resources、prompts 或写工具。所有工具注解均为只读、幂等。
 - 官方客户端示例中的 URL 主机必须填 AI 所在机器可达的路由器 LAN IPv4，端口取 `mcp.listen`；通配监听地址 `0.0.0.0` 只用于绑定，不能作为客户端地址。令牌通过 Bearer 字段或 `Authorization` 请求头提交，不通过 URL 查询参数传输。
 
 ### 4.2 `flows` 工具
@@ -412,15 +426,17 @@ MCP 不改变上面的 RPC 方法，也不通过 Unix socket；它是可选的�
 
 | 字段 | 类型 | 适用 | 说明 |
 | --- | --- | --- | --- |
-| `action` | string | list/get | 必填，只能是 `list` 或 `get` |
+| `action` | string | list/get/stats | 必填，只能是 `list`、`get` 或 `stats` |
 | `id` | string | get | flow ID |
-| `device_mac`、`host`、`upstream` | string | list | 与管理面 `list_flows` 同语义、同归一化 |
-| `since`、`until` | string | list | RFC 3339；左闭右开 |
+| `device_mac`、`host`、`upstream`、`method`、`protocol`、`status`、`keyword` | string | list/stats | 与管理面 `list_flows`/`flow_stats` 同语义、同归一化；`protocol` 只接受 `http1`、`h2`、`websocket` |
+| `since`、`until` | string | list/stats | RFC 3339；左闭右开 |
 | `offset` | integer | list | 默认 0 |
 | `limit` | integer | list | 省略时使用 `internal/mcp` 的默认页，小于管理面 `list_flows` 的默认页；显式值必须为正，上限和归一化沿用管理面 |
 | `body_bytes` | integer | get | 请求与响应各侧返回的文本预算，同时也是全部协议内容记录合计的文本预算；省略时使用 `internal/mcp` 的默认预算；显式值必须为正 |
 
-`list` 调用 `Manager.ListFlows`，返回 `{"flows": [...]}`；元素为不含头部、正文、协议内容与 `route_id` 的摘要。没有 `next_offset`；调用方用 `offset + len(flows)` 继续。`get` 调用 `Manager.GetFlow`，返回 `{"flow": {...}}`，包含头部、路由、正文样本与 `protocol_content` 数组。
+`list` 调用 `Manager.ListFlows`，返回 `{"flows": [...]}`；元素为不含头部、正文、协议内容与 `route_id` 的摘要。没有 `next_offset`；调用方用 `offset + len(flows)` 继续。`get` 调用 `Manager.GetFlow`，返回 `{"flow": {...}}`，包含头部、路由、正文样本与 `protocol_content` 数组。`stats` 调用 `Manager.FlowStats`，返回 `{"stats": {...}}`，字段为 `count`、`failed`、`request_bytes`、`response_bytes`、`mean_ms`、`max_ms`、`statuses`，统计全部匹配记录。
+
+只有 `list` 接受 `offset` 和 `limit`；`get` 与 `stats` 只要出现非零 `offset` 或非空 `limit` 就返回工具错误，不会悄悄忽略分页参数。过滤条件只影响所属动作，`get` 只使用 `id` 与 `body_bytes`。工具参数错误、flow 不存在或管理接口错误返回 MCP 工具错误（`isError=true`）；schema 枚举、必填项等协议级校验失败由 MCP 返回协议错误。
 
 正文样本不再是管理面 `get_flow` 的 base64 字节数组，而是：
 
@@ -466,9 +482,19 @@ MCP 不改变上面的 RPC 方法，也不通过 Unix socket；它是可选的�
 - 协议内容的全部记录共享 `body_bytes` 的文本预算，按记录顺序分配；请求、响应与协议内容三部分互不占用对方预算。二进制或空内容不消耗文本预算。
 - `protocol_content` 为空时返回 `[]`，不省略该字段。
 
-### 4.3 安全边界
+### 4.3 分析工具
 
-一个 MCP 令牌即可读取当前保留期内所有已捕获 flow 的头部与正文样本，包括可能的 Cookie、Authorization 与业务数据；没有按设备、域名或调用者的细粒度授权。端点不提供 TLS，Bearer 令牌与返回内容均为明文 HTTP。默认回环监听不暴露到 LAN；改为 LAN 地址或通配地址后，必须用防火墙只允许可信内网来源。令牌只写不回显；运行监听与配置一致时轮换令牌立即影响鉴权，停用 MCP 立即拒绝请求但释放监听需要重启；启用时不能清除令牌，须先停用。令牌与上游密码一样以明文保存在权限受控的配置文件中。
+除 `flows` 外还有五个工具：`status`、`devices`、`clients`、`plugins` 与 `diagnose`。它们没有参数（`diagnose` 除外），结果均为单个 JSON 对象，空数组输出 `[]`、空对象输出 `{}`。这些工具不返回 Web/MCP 令牌、密码哈希、上游凭据、CA 私钥、启动日志或插件数据文件路径。
+
+- `status`：返回 `version`、`revision`、`capture_enabled`、`build_tags`、`lan_interface`、`listen_address`、`listeners`、`mapping_count`、`lease_count`、`device_count`、`capturing_device_count`，以及 `nft`、`connections`、`metrics` 与 `risks`。`nft` 包含 `table`、`applied`、`rules`、`active_devices`、`lease_devices`、`capture_port_count`、`last_attempt_at`、`last_success_at`、`quic_rejected`，有错误时附带固定公开提示 `last_error` 或 `quic_rejected_error`，不包含原始错误详情。`connections` 包含 `total` 与 `per_device`；`risks` 元素包含 `level`、`code`、`message` 及可选的 `device_mac`、`pattern`。不包含 `web`、`mcp`、`ca` 和 `last_apply`。
+- `devices`：返回 `{"devices":[...]}`。设备字段为 `name`、`mac`、`slot`、`enabled`、`ip_san`、`policies`、`proxy_port`、`dns_port`、`capture_active`、`has_lease`、`lease_count` 与 `plugins`；`plugins` 是该设备运行时启用的插件 ID。
+- `clients`：复用管理器 DHCP 租约与 ARP 合并结果，返回 `{"clients":[...]}`。字段为 `mac`、可选的 `ip`/`hostname`、`sources` 与 `configured`；不进行主动扫描或网络请求。
+- `plugins`：返回 `{"plugins":[...],"protocol_plugins":[...],"build_tags":[...]}`。普通插件字段为 `id`、`name`、`version`、`description`、`available`、`default_enabled`、`reason`、`hits`、`failures`；协议插件字段为 `id`、`name`、`version`、`description`、`available`、`build_tag`、`reason`。`reason` 只使用未编译或固定初始化失败文案，原始错误只写入服务日志。内部数据文件路径与数据来源字段不返回。
+- `diagnose`：必填 `device_mac`、`destination_ip`、`port`；可选 `sni`、`host`、`method`、`alpn`、`ech`。返回 `path`、`reason`、可选的 `protocol`/`host`/`host_source`/`lease_until`、`policy_hit`、`capture_active`、`ech`、`alpn`、`mapping_found`、`enabled_plugins`、`applied_plugins` 与 `route`（`matched`、`fallback_direct`，以及未命中时省略的 `route_id`/`upstream_id`/`upstream_name`）。它只按当前配置和 fake 映射做本地模拟，不访问网络、不做 DNS 查询、不连接客户端或上游；非法目的 IP/端口返回工具错误。
+
+### 4.4 安全边界
+
+一个 MCP 令牌即可读取当前保留期内所有已捕获 flow 的头部与正文样本，包括可能的 Cookie、Authorization 与业务数据；还可读取设备、DHCP/ARP 客户端、插件运行指标、服务概览与诊断结果。没有按设备、域名或调用者的细粒度授权。端点不提供 TLS，Bearer 令牌与返回内容均为明文 HTTP。默认回环监听不暴露到 LAN；改为 LAN 地址或通配地址后，必须用防火墙只允许可信内网来源。令牌只写不回显；运行监听与配置一致时轮换令牌立即影响鉴权，停用 MCP 立即拒绝请求但释放监听需要重启；启用时不能清除令牌，须先停用。令牌与上游密码一样以明文保存在权限受控的配置文件中。
 
 ## 5. 命令行与 rpcd
 
@@ -490,14 +516,15 @@ capture-proxy rpc get_flow_content '{"id":"f-..."}'
 
 rpcd 包装脚本 `/usr/libexec/rpcd/luci-capture-proxy`：
 
-- `list` 只输出 `get_basic` 与 `apply_basic` 及参数名。
-- `call <method>` 仅接受这两个方法，执行 `capture-proxy rpc --rpcd <method>`。此专用模式从标准输入读取 JSON 参数，只移除顶层 `ubus_rpc_session`，再经 Unix socket 调用 manager。其余字段仍按方法严格校验，未知字段（包括嵌套在 `web` 中的 `ubus_rpc_session`）返回 `bad_request`。普通 `rpc --stdin` 行为不变，不剥离任何字段。
-- 其它方法（包括旧的业务方法）在包装层返回 `method_not_found`，不会调用 manager。完整方法集仍通过 Unix socket 与已认证的独立 Web `/api/rpc` 可达。
-- rpcd 对象名为 `luci-capture-proxy`，ACL 位于 `/usr/share/rpcd/acl.d/luci-capture-proxy.json`，读方法为 `get_basic`、写方法为 `apply_basic`；LuCI 菜单只保留“抓包代理 → 基础设置”页面。
+- `list` 只输出 `get_basic`、`apply_basic`、`service_status`、`service_start`、`service_stop` 及参数名。
+- `call get_basic` 与 `call apply_basic` 执行 `capture-proxy rpc --rpcd <method>`。此专用模式从标准输入读取 JSON 参数，只移除顶层 `ubus_rpc_session`，再经 Unix socket 调用 manager。其余字段仍按方法严格校验，未知字段（包括嵌套在 `web` 中的 `ubus_rpc_session`）返回 `bad_request`。普通 `rpc --stdin` 行为不变，不剥离任何字段。
+- `call service_status` 不启动 Go；`call service_start` 与 `call service_stop` 调用 init（正常启动同步，停止与残留清理异步）并输出相同的 JSON 响应包，调用方按“服务状态与启停”轮询 `running` 与 `active`。
+- 其它方法（包括旧的业务方法）在包装层返回 `method_not_found`，不会调用 manager。完整管理方法集仍通过 Unix socket 与已认证的独立 Web `/api/rpc` 可达。
+- rpcd 对象名为 `luci-capture-proxy`，ACL 位于 `/usr/share/rpcd/acl.d/luci-capture-proxy.json`：读方法为 `get_basic`、`service_status`，写方法为 `apply_basic`、`service_start`、`service_stop`；LuCI 菜单只在“服务”下注册“抓包代理”入口（页面为基础设置，视图路径 `capture-proxy/basic`）。
 
 ## 6. 安全边界
 
-- Unix socket 仅本机 root 可访问；独立 Web `/api/rpc` 需要已认证会话与 CSRF 令牌；rpcd/LuCI 只暴露 `get_basic`/`apply_basic`，完整业务方法不经过 LuCI ACL。MCP 是单独启用的只读 HTTP 端点，认证为 `mcp.token`。证书扫码下载使用独立、短时、仅能读取 CA 根证书的下载凭证，不是管理会话替代品。
+- Unix socket 仅本机 root 可访问；独立 Web `/api/rpc` 需要已认证会话与 CSRF 令牌；rpcd/LuCI 只暴露 `get_basic`、`apply_basic` 与服务状态/启停方法，完整业务方法不经过 LuCI ACL。服务启停需要 ACL 写权限，只读用户只能查询状态。MCP 是单独启用的只读 HTTP 端点，认证为 `mcp.token`。证书扫码下载使用独立、短时、仅能读取 CA 根证书的下载凭证，不是管理会话替代品。
 - Web 管理员密码只保存 bcrypt 哈希，管理接口不返回哈希或明文。启动时若没有哈希才生成随机密码并仅在本次启动日志打印一次；修改用户名或密码会使所有 Web 会话失效。Web 控制台为 HTTP 明文且默认监听所有接口，不得暴露到不可信网络；会话仅存内存，重启后需重新登录。
 - 不记录上游密码；配置日志和错误尽量不包含敏感值。
 - MCP 令牌不记录、不回显；错误日志不包含 Authorization 或令牌。MCP 不把请求内容写入日志，但持有令牌即可读取已捕获的头部与样本正文。

@@ -67,7 +67,7 @@
 | 协议内容 | 协议内容插件按方向输出的结构化记录，存储在 flow 中，与请求/响应正文样本分开读取 |
 | 插件数据 | 带版本号、随包分发、由插件读取的只读数据文件 |
 | flow | 一条被记录的 HTTP 请求/响应；HTTP/2 下对应一个 stream |
-| MCP | Model Context Protocol；本项目的只读分析端点，只提供一个 `flows` 工具 |
+| MCP | Model Context Protocol；本项目的只读分析端点，提供 `flows`、`status`、`devices`、`clients`、`plugins`、`diagnose` 六个只读工具 |
 | 租约 | fake IP 与设备、host 的绑定在策略失效后的残留有效期，长度与 `dns.fake_ttl` 相同 |
 
 ## 3. 默认参数
@@ -485,10 +485,10 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 
 - 传输：无状态 Streamable HTTP，仅 `POST /mcp` 与 JSON 响应，不提供 GET SSE；请求要求 JSON 媒体类型，非 POST 返回 405，未知路径返回 404。客户端 POST 必须带 `Accept: application/json, text/event-stream`，否则 SDK 返回 400。HTTP 超时与请求体上限在 `internal/mcp` 中以常量约束。
 - 认证：独立 `mcp.token` 通过 `Authorization: Bearer` 传入，常量时间比较；缺失、错误、关闭或监听配置不一致统一 401。令牌只写不读，长度与字符集由 `internal/config` 校验；令牌轮换和关闭立即生效，启用状态或监听地址变化后旧监听在重启前持续拒绝请求（即使配置改回原值），运行状态通过 `status.mcp` 暴露。
-- 工具面：仅一个只读、幂等工具 `flows`。`action=list` 复用 `Manager.ListFlows` 的过滤、归一化与上限，返回轻量摘要；`action=get` 复用 `Manager.GetFlow`，返回头部、路由、正文样本与 `protocol_content` 数组。MCP 层只负责 action、正文预算、时间格式与输出投影，不重复 flow 存储与业务校验。显式 `limit`、`body_bytes` 必须为正数。
+- 工具面：六个只读、幂等工具。`flows` 的 `action=list` 复用 `Manager.ListFlows` 的过滤、归一化与上限，返回轻量摘要，支持设备、Host、上游、方法、协议、状态、关键字与时间过滤；`action=get` 复用 `Manager.GetFlow`，返回头部、路由、正文样本与 `protocol_content` 数组；`action=stats` 复用 `Manager.FlowStats`，返回全部匹配 flow 的汇总。`status`、`devices`、`clients`、`plugins` 提供只读概览与目录，`diagnose` 按当前配置本地模拟路径。MCP 层只负责参数校验、正文预算、时间格式与输出投影，不重复 flow 存储、设备或路由业务校验。只有 `list` 接受分页参数；显式 `limit`、`body_bytes` 必须为正数。
 - 正文：先按完整存储样本判定是否为压缩、有效 UTF-8 且控制字符符合阈值的文本，再按预算截断；压缩或二进制正文只报告类型、样本长度与截断标记，不返回 base64。`get` 支持 `body_bytes`，默认预算较小、可显式调大，最大不超过存储样本；存储样本本身受 `flows.body_sample_max` 限制。
 - 协议内容：`get` 始终返回 `protocol_content` 数组，每条内容把存储字节投影为与正文样本相同的文本/二进制视图，不返回 base64；协议记录文本标记为 false 或字段不符合文本阈值时按二进制报告。请求、响应各使用一份 `body_bytes` 预算，全部协议内容合计共用另一份预算，互不扣减；协议记录的数据字节数与 flow 级截断标记原样保留。
-- 访问控制：单个令牌可读取全部保留 flow；不按设备、域名或调用者分权。端点默认仅监听回环，不自动修改防火墙；直连内网时必须显式改监听地址并自行限制来源。HTTP 明文传输，不提供 TLS。
+- 访问控制：单个令牌可读取全部保留 flow，以及设备、客户端、插件指标、服务概览与诊断结果；不按设备、域名或调用者分权，也不返回令牌、密码哈希、上游凭据或 CA 私钥。端点默认仅监听回环，不自动修改防火墙；直连内网时必须显式改监听地址并自行限制来源。HTTP 明文传输，不提供 TLS。
 
 ## 12. 安全、隐私与性能
 
@@ -498,7 +498,7 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 - IP-SAN 会先解密无 SNI 的连接才能得知 Host；仅对显式启用的设备生效，非策略请求也不记录但已被本地终结。
 - 原始直通不解密、不缓存 body、不执行插件。
 - ECH 不尝试降级或 MITM。
-- MCP 只读端点返回已捕获 flow 的头部、正文样本与协议内容；持有令牌即等于读取保留期内全部策略命中请求，不按设备或域名隔离。默认关闭且仅监听回环，启用前应确认内网信任边界。
+- MCP 只读端点返回已捕获 flow 的头部、正文样本与协议内容，以及设备、DHCP/ARP 客户端、插件运行指标、服务概览与诊断结果；持有令牌即等于读取保留期内全部策略命中请求和这些运行信息，不按设备或域名隔离。默认关闭且仅监听回环，启用前应确认内网信任边界。
 
 ### 12.2 安全约束
 
@@ -817,17 +817,19 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 - Then 不创建 MCP 监听，`status.mcp.running=false` 且不需要重启
 - Given 启用 MCP 并设置有效令牌
 - When MCP 客户端初始化并列出工具
-- Then 只列出只读、幂等的 `flows` 工具，不提供 resources、prompts 或写工具
+- Then 只列出只读、幂等的 `flows`、`status`、`devices`、`clients`、`plugins`、`diagnose` 六个工具，不提供 resources、prompts 或写工具
 
 ### 场景：AI 从问题定位请求
 
 - Given 已捕获设备甲的 flow，用户询问该设备最近访问 `example.com` 的请求内容，AI 已知或已从列表获得设备 MAC
-- When AI 调用 `flows list`，以设备 MAC 和 Host 过滤
+- When AI 调用 `flows list`，以设备 MAC、Host、方法、协议、状态或关键字过滤
 - Then 返回不含头部与正文的摘要；过滤、归一化与分页上限沿用管理面，`limit` 省略时使用比管理面更小的默认页
 - When 显式传入非正 `limit` 或 `body_bytes`
 - Then 工具返回参数错误
 - When AI 取摘要中的 ID 调用 `flows get`
 - Then 返回头部、路由与正文样本，AI 可在两次工具调用内定位并分析该请求
+- When AI 用相同条件调用 `flows stats`
+- Then 返回全部匹配 flow 的计数、失败数、字节数、平均耗时、最大耗时与状态分布，不分页
 - And 不修改配置、flow 或捕获状态
 
 ### 场景：MCP 鉴权与 HTTP 方法边界
@@ -892,7 +894,7 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 - HTTP、HTTPS、SOCKS5 上游代理与域名路由；代理失败默认不回退。
 - Go 编译期插件体系：Go build tag 选择插件集合；TLS 修复插件包含 eMudhra 过渡（官方构建默认安全基线）与 AIA 补链，按设备启用/关闭；协议内容插件包含 WebSocket 双向解析与 SSE 事件解析，编入后只读自动生效。
 - 单个持久 CA 根与叶子证书缓存；不提供 CA 在线轮换。
-- 只读 MCP 端点：单个 `flows` 工具提供 list/get，Bearer 令牌、默认回环监听、正文与协议内容文本预算；不提供写操作、resources、prompts、stdio 或按设备分权。
+- 只读 MCP 端点：`flows`（list/get/stats）、`status`、`devices`、`clients`、`plugins`、`diagnose` 六个工具，Bearer 令牌、默认回环监听、正文与协议内容文本预算；不提供写操作、resources、prompts、stdio 或按设备分权。
 - LuCI 管理页、CA、flows、guard、nft、验收测试。
 
 ### 14.2 后续阶段
@@ -934,7 +936,7 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 - 仓库测试入口为 `scripts/test.sh`，默认带四个官方 build tags；`GO_TAGS="" sh scripts/test.sh` 覆盖无插件构建。
 - MCP 使用官方 Go SDK，版本固定在仍支持 Go 1.23 的 v1.3.1；采用无状态 Streamable HTTP 与 JSON 响应，不自行实现协议。
 - MCP 监听在 manager 启动时按配置创建；启用状态与监听地址变化需要重启。令牌轮换和关闭通过访问快照立即生效，`status.mcp` 报告实际监听、最近错误与 `restart_required`。MCP 绑定失败只影响 MCP。
-- MCP 仅提供只读 `flows` 工具的 list/get；查询复用 `Manager.ListFlows`/`Manager.GetFlow`。正文与协议内容只返回可读文本，压缩或二进制仅报告元数据，不输出 base64；`body_bytes` 对请求、响应各一份预算，对协议内容全部记录合计一份预算；默认预算与列表默认值由 `internal/mcp` 常量约束。
+- MCP 提供只读 `flows`、`status`、`devices`、`clients`、`plugins`、`diagnose` 六个工具；`flows` 的 list/get/stats 分别复用 `Manager.ListFlows`/`Manager.GetFlow`/`Manager.FlowStats`，其他工具复用 `Manager.Status`、`Manager.ListClients` 与 `Manager.Diagnose`。正文与协议内容只返回可读文本，压缩或二进制仅报告元数据，不输出 base64；`body_bytes` 对请求、响应各一份预算，对协议内容全部记录合计一份预算；默认预算与列表默认值由 `internal/mcp` 常量约束。
 - MCP 令牌只写不读，请求鉴权失败统一 401；单个令牌可读全部保留 flow，不按设备或域名分权，端点不提供 TLS。
 - Flows 页列表通过不含 headers、正文样本与协议内容的轻量 `list_flows` 读取，进入详情时联合 `get_flow` 与 `get_flow_content`；列表对长文本摘要截断且分页上限与默认值一致，配置校验限制头部、正文采样上限与上游名称长度；最大允许配置下的 `get_flow` 与 `get_flow_content` 各自低于 ubus 单条消息上限。
 - flow 详情按 ID 扫描全表并解码完整记录，列表摘要同样解码完整记录后再裁剪字段；大记录集下的列表与详情延迟随保留集线性增长，当前未建立独立索引或摘要分桶。

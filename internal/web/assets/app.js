@@ -141,7 +141,7 @@
 			]),
 			errorNode,
 			submitButton,
-			E('p', { 'class': 'cp-login-note' }, '忘记密码？请在路由器 LuCI 的“抓包代理 → 基础设置”中重置 Web 管理员密码。'),
+			E('p', { 'class': 'cp-login-note' }, '忘记密码？请在路由器 LuCI 的“服务 → 抓包代理”页面中重置 Web 管理员密码。'),
 			E('p', { 'class': 'cp-login-warning' }, '控制台使用 HTTP 明文传输，请仅在可信网络中管理。')
 		]);
 		var page = E('div', { 'class': 'cp-login-page' }, [

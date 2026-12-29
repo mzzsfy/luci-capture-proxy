@@ -7,6 +7,12 @@
 var OBJECT = 'luci-capture-proxy';
 var CODE_REVISION_CONFLICT = 'revision_conflict';
 var CODE_RPC_FAILED = 'rpc_failed';
+var SERVICE_READY_TIMEOUT_MS = 20 * 1000;
+var SERVICE_READY_POLL_MS = 500;
+var SERVICE_READY_ATTEMPTS = Math.ceil(SERVICE_READY_TIMEOUT_MS / SERVICE_READY_POLL_MS);
+// 服务启停等待（包含残留实例清理）需要覆盖 init 的 manager/guard 等待与 procd 强制终止预算。
+var SERVICE_CONTROL_WAIT_SECONDS = 90;
+var SERVICE_CONTROL_ATTEMPTS = Math.ceil(SERVICE_CONTROL_WAIT_SECONDS * 1000 / SERVICE_READY_POLL_MS);
 
 var api = {
 	get_basic: rpc.declare({
@@ -19,6 +25,24 @@ var api = {
 		object: OBJECT,
 		method: 'apply_basic',
 		params: [ 'expected_revision', 'capture_enabled', 'web' ],
+		reject: true
+	}),
+	service_status: rpc.declare({
+		object: OBJECT,
+		method: 'service_status',
+		params: [],
+		reject: true
+	}),
+	service_start: rpc.declare({
+		object: OBJECT,
+		method: 'service_start',
+		params: [],
+		reject: true
+	}),
+	service_stop: rpc.declare({
+		object: OBJECT,
+		method: 'service_stop',
+		params: [],
 		reject: true
 	})
 };
@@ -76,6 +100,60 @@ function callBasic(method, params) {
 		return action.apply(null, params || []);
 	}).then(unwrap).then(ensureBasic).catch(function(err) {
 		throw normalizeError(err);
+	});
+}
+
+function callService(method, params) {
+	var action = api[method];
+	if (!action)
+		return Promise.reject(makeError('bad_request', '未知服务控制方法: ' + method));
+	return Promise.resolve().then(function() {
+		if (method === 'service_start' || method === 'service_stop')
+			return withServiceRpcTimeout(function() {
+				return action.apply(null, params || []);
+			});
+		return action.apply(null, params || []);
+	}).then(unwrap).then(function(result) {
+		if (!result || typeof(result) !== 'object' || Array.isArray(result))
+			throw makeError('invalid_response', '服务控制响应格式异常');
+		return result;
+	}).catch(function(err) {
+		throw normalizeError(err);
+	});
+}
+
+function withServiceRpcTimeout(run) {
+	var env = L && L.env;
+	if (!env)
+		return run();
+	var hadPrevious = Object.prototype.hasOwnProperty.call(env, 'rpctimeout');
+	var previous = env.rpctimeout;
+	var current = Number(previous);
+	if (!isFinite(current) || current < SERVICE_CONTROL_WAIT_SECONDS)
+		env.rpctimeout = SERVICE_CONTROL_WAIT_SECONDS;
+	function restore() {
+		if (hadPrevious)
+			env.rpctimeout = previous;
+		else
+			delete env.rpctimeout;
+	}
+	try {
+		return Promise.resolve(run()).then(function(value) {
+			restore();
+			return value;
+		}, function(err) {
+			restore();
+			throw err;
+		});
+	} catch (err) {
+		restore();
+		throw err;
+	}
+}
+
+function delay(ms) {
+	return new Promise(function(resolve) {
+		setTimeout(resolve, ms);
 	});
 }
 
@@ -196,42 +274,116 @@ return view.extend({
 	handleReset: null,
 
 	load: function() {
-		return callBasic('get_basic', []).then(function(result) {
-			return { basic: result };
+		var currentService = null;
+		return callService('service_status', []).then(function(status) {
+			if (typeof(status.running) !== 'boolean')
+				throw makeError('invalid_response', '服务状态响应缺少 running 字段');
+			currentService = status;
+			if (!status.running)
+				return { service: status, basic: null };
+			return callBasic('get_basic', []).then(function(result) {
+				return { service: status, basic: result };
+			});
 		}).catch(function(err) {
 			err = normalizeError(err);
 			notifyError(err);
-			return { error: err };
+			return {
+				error: err,
+				service: currentService,
+				errorLabel: currentService ? '读取基础设置失败：' : '读取服务状态失败：'
+			};
 		});
 	},
 
 	render: function(data) {
 		this.root = E('div', { 'class': 'capture-proxy-page' });
-		if (data && data.error) {
-			dom.content(this.root, [
-				E('h2', {}, [ '基础设置' ]),
-				E('p', {}, [ '读取基础设置失败：' + data.error.message ]),
-				E('button', {
-					type: 'button',
-					'class': 'cbi-button cbi-button-action',
-					click: function() { window.location.reload(); }
-				}, [ '重新加载' ])
-			]);
-			return this.root;
-		}
-		this.store = data.basic;
+		data = data || {};
+		this.service = data.service || null;
+		this.serviceKnown = !!(this.service && typeof(this.service.running) === 'boolean');
+		this.serviceRunning = this.serviceKnown ? this.service.running : false;
+		this.store = data.basic || null;
+		this.error = data.error || null;
+		this.errorLabel = data.errorLabel || '读取基础设置失败：';
+		this.busy = false;
+		this.serviceActivity = '';
 		this.draw();
 		return this.root;
 	},
 
 	draw: function() {
-		dom.content(this.root, this.build());
+		var nodes;
+		if (!this.serviceKnown) {
+			nodes = [
+				E('h2', {}, [ '基础设置' ]),
+				this.buildErrorSection()
+			];
+		} else if (this.serviceRunning && this.store) {
+			nodes = this.build();
+		} else if (this.serviceRunning) {
+			nodes = [
+				E('h2', {}, [ '基础设置' ]),
+				this.buildErrorSection(),
+				this.buildServiceSection()
+			];
+		} else {
+			nodes = [
+				E('h2', {}, [ '基础设置' ]),
+				E('p', {}, [ this.serviceActivity === 'starting'
+					? '正在启动服务并等待管理接口就绪。'
+					: '服务未启动时，独立 Web、MCP、Flows 与捕获均不可用。启动服务后在本页加载基础设置。' ]),
+				this.buildServiceSection()
+			];
+			if (this.error)
+				nodes.push(this.buildErrorSection());
+		}
+		dom.content(this.root, nodes);
+	},
+
+	buildErrorSection: function() {
+		if (!this.error)
+			return E('p', {}, [ '暂无可用内容。' ]);
+		return E('div', { 'class': 'cbi-section' }, [
+			E('p', { role: 'alert' }, [ this.errorLabel + this.error.message ]),
+			E('button', {
+				type: 'button',
+				'class': 'cbi-button cbi-button-action',
+				click: function() { window.location.reload(); }
+			}, [ '重新加载' ])
+		]);
+	},
+
+	buildServiceSection: function() {
+		var self = this;
+		var starting = this.serviceActivity === 'starting';
+		var stopping = this.serviceActivity === 'stopping';
+		var state = this.serviceRunning ? '运行中' : '未启动';
+		if (starting)
+			state = '启动中';
+		else if (stopping)
+			state = '停止中';
+		this.serviceInput = E('input', {
+			type: 'checkbox',
+			id: 'cp-basic-service',
+			checked: (this.serviceRunning || starting) ? 'checked' : null
+		});
+		this.serviceInput.addEventListener('change', function() {
+			return self.toggleService(!!self.serviceInput.checked);
+		});
+		if (this.busy || !L.hasViewPermission())
+			this.serviceInput.disabled = true;
+		return E('div', { 'class': 'cbi-section' }, [
+			E('h3', {}, [ '服务运行' ]),
+			valueRow('运行服务', this.serviceInput, '服务默认不启动，每次重启后保持关闭。打开会启动 Go 后台、捕获、独立 Web 与 MCP；关闭会停止 Go 后台并清理网络规则；本开关不设置开机自启。', 'cp-basic-service'),
+			valueRow('服务状态', E('strong', {}, [ state ]))
+		]);
 	},
 
 	setBusy: function(busy) {
 		this.busy = !!busy;
 		if (this.saveButton)
 			this.saveButton.disabled = !!busy || !L.hasViewPermission();
+		if (this.serviceInput)
+			this.serviceInput.disabled = !!busy || !L.hasViewPermission();
 	},
 
 	build: function() {
@@ -297,11 +449,16 @@ return view.extend({
 		if (status.last_error)
 			statusRows.push(valueRow('最近错误', status.last_error));
 		if (status.restart_required)
-			statusRows.push(valueRow('配置变更', 'Web 监听地址已修改，需重启 manager 后生效。'));
+			statusRows.push(valueRow('配置变更', 'Web 监听地址已修改，需重启 manager 后生效；可关闭再打开服务开关。'));
 
-		return [
+		var nodes = [
 			E('h2', {}, [ '基础设置' ]),
-			E('p', {}, [ '设备、上游与路由、Flows、插件、诊断和业务设置已迁移到独立 Web 控制台；本页只管理捕获总开关与 Web 入口凭据。' ]),
+			E('p', {}, [ '设备、上游与路由、Flows、插件、诊断和业务设置已迁移到独立 Web 控制台；本页管理服务启停、捕获总开关与 Web 入口凭据。' ]),
+			this.buildServiceSection()
+		];
+		if (this.error)
+			nodes.push(this.buildErrorSection());
+		return nodes.concat([
 			E('div', { 'class': 'cbi-section' }, [
 				E('h3', {}, [ '捕获与 Web 凭据' ]),
 				valueRow('启用全局捕获', this.captureInput, '总开关；关闭后所有设备停止捕获与 QUIC 拒绝，已缓存的 fake 租约在到期前直通。', 'cp-basic-capture'),
@@ -313,7 +470,119 @@ return view.extend({
 				E('h3', {}, [ 'Web 控制台状态' ])
 			].concat(statusRows)),
 			E('div', { 'class': 'cbi-page-actions' }, [ this.saveButton ])
-		];
+		]);
+	},
+
+	toggleService: function(wantRunning) {
+		if (this.busy || !L.hasViewPermission()) {
+			this.draw();
+			return;
+		}
+		if (wantRunning)
+			return this.startService();
+		return this.stopService();
+	},
+
+	startService: function() {
+		var self = this;
+		this.busy = true;
+		this.serviceActivity = 'starting';
+		this.store = null;
+		this.error = null;
+		this.errorLabel = '';
+		this.draw();
+		return callService('service_start', []).then(function(result) {
+			return self.waitForService(result.pending ? SERVICE_CONTROL_ATTEMPTS : SERVICE_READY_ATTEMPTS);
+		}).then(function(basic) {
+			self.store = basic;
+			self.serviceKnown = true;
+			self.serviceRunning = true;
+			self.busy = false;
+			self.serviceActivity = '';
+			self.draw();
+			notify('info', '服务已启动');
+		}).catch(function(err) {
+			return self.handleServiceError(err, '启动服务失败：');
+		});
+	},
+
+	stopService: function() {
+		var self = this;
+		this.busy = true;
+		this.serviceActivity = 'stopping';
+		this.error = null;
+		this.errorLabel = '';
+		this.draw();
+		return callService('service_stop', []).then(function() {
+			return self.waitForServiceStop(SERVICE_CONTROL_ATTEMPTS);
+		}).then(function() {
+			self.store = null;
+			self.serviceRunning = false;
+			self.serviceKnown = true;
+			self.busy = false;
+			self.serviceActivity = '';
+			self.draw();
+			notify('info', '服务已停止，独立 Web 与 MCP 已关闭');
+		}).catch(function(err) {
+			return self.handleServiceError(err, '停止服务失败：');
+		});
+	},
+
+	waitForService: function(attempts) {
+		var self = this;
+		function retry(err) {
+			err = normalizeError(err);
+			if (attempts <= 0)
+				return Promise.reject(makeError('service_not_ready', '等待服务就绪超时：' + err.message));
+			return delay(SERVICE_READY_POLL_MS).then(function() {
+				return self.waitForService(attempts - 1);
+			});
+		}
+		return callService('service_status', []).then(function(status) {
+			if (!status.running)
+				return retry(makeError('service_not_ready', '服务尚未运行'));
+			return callBasic('get_basic', []).catch(retry);
+		}, retry);
+	},
+
+	waitForServiceStop: function(attempts) {
+		var self = this;
+		function retry(err) {
+			err = normalizeError(err);
+			if (attempts <= 0)
+				return Promise.reject(makeError('service_not_stopped', '等待服务停止超时：' + err.message));
+			return delay(SERVICE_READY_POLL_MS).then(function() {
+				return self.waitForServiceStop(attempts - 1);
+			});
+		}
+		return callService('service_status', []).then(function(status) {
+			if (status.running === false && status.active === false)
+				return status;
+			if (typeof(status.running) !== 'boolean' || typeof(status.active) !== 'boolean')
+				return retry(makeError('invalid_response', '服务状态响应缺少 running 或 active 字段'));
+			return retry(makeError('service_not_stopped', '服务尚未完全停止'));
+		}, retry);
+	},
+
+	handleServiceError: function(err, label) {
+		var self = this;
+		err = normalizeError(err);
+		this.busy = false;
+		this.serviceActivity = '';
+		this.error = err;
+		this.errorLabel = label;
+		return callService('service_status', []).then(function(status) {
+			if (typeof(status.running) === 'boolean') {
+				self.serviceKnown = true;
+				self.serviceRunning = status.running;
+				if (!status.running)
+					self.store = null;
+			}
+		}).catch(function() {
+		}).then(function() {
+			self.draw();
+			notifyError(err);
+		});
 	},
 
 	save: function() {

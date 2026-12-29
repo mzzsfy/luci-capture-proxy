@@ -154,13 +154,13 @@ function buildMCPGuide(mcp, runtime) {
 				' 重启 manager，重启后需重新登录。'
 			]),
 			E('li', {}, '在支持 Streamable HTTP 且能自定义请求头或 Bearer 令牌的 AI 客户端中新增 MCP 服务器。'),
-			E('li', {}, '连接后只应看到工具 flows：先用 list 找到记录，再用 get 按 id 读取请求头、正文样本与协议内容。'),
-			E('li', {}, '在 AI 中验证：“用 flows 工具执行 list，列出最近 5 条抓包记录。”成功后可按 id 读取正文。'),
+			E('li', {}, '连接后应看到六个只读工具：status（服务概览）、devices（设备）、clients（局域网客户端）、plugins（插件）、flows（请求检索、详情与统计）和 diagnose（本地路径诊断）。'),
+			E('li', {}, '在 AI 中验证：“先调用 status 和 devices，再用 flows list 列出最近 5 条抓包记录。”随后可用 flows get 读取详情、flows stats 汇总全部匹配结果，并用 devices 中的设备 MAC 和目标 IP/端口调用 diagnose；必要时用 clients 与 plugins 查看客户端和插件目录。'),
 			E('li', {}, '若防火墙已收紧，或 AI 经 VPN/内网隧道访问，只放行该 AI 或隧道来源地址到该 TCP 端口；不要把端口暴露到公网。')
 		]),
 		mcpGuideBlock('Claude Code 命令', claudeCommand, '复制 Claude Code 命令'),
 		mcpGuideBlock('Cursor 配置（.cursor/mcp.json）', cursorConfig, '复制 Cursor 配置'),
-		E('p', {}, 'DSH Connectors（插件页的“连接器”标签；若未显示，先在“实验性插件”下启用“连接器”）：添加 MCP 服务器，连接方式选择 URL，URL 填上方地址；认证选择“Bearer 令牌”并填原始令牌。只有认证选择“无”时才在“请求头”中添加完整的 Authorization；保存后可用“测试连接”验证。'),
+		E('p', {}, 'DSH Connectors（插件页的“连接器”标签；若未显示，先在“实验性插件”下启用“连接器”）：添加 MCP 服务器，连接方式选择 URL，URL 填上方地址；认证选择“Bearer 令牌”并填原始令牌。只有认证选择“无”时才在“请求头”中添加完整的 Authorization；保存后可用“测试连接”验证，连接成功后应看到上述六个只读工具。'),
 		E('p', { 'class': 'cp-muted' }, '已保存的令牌不会回显，教程中的占位符 <MCP 令牌> 不能直接使用。忘记令牌时，在“访问令牌”处重新生成并保存，再更新客户端。监听已按配置生效时，修改令牌立即影响鉴权；停用 MCP 立即拒绝请求，但释放监听需要重启；启用状态下不能清空令牌，须先停用并保存。'),
 		E('p', { 'class': 'cp-muted' }, '客户端只支持旧式 SSE 或 stdio、无法设置 Bearer 请求头时，不能直接接入。MCP 为 HTTP 明文，只应在可信内网使用；令牌可读取保留期内全部 flow 的头部和正文样本。'),
 		E('ul', { 'class': 'cp-guide-errors' }, [
@@ -327,7 +327,7 @@ CP.views.define('settings', {
 		});
 
 		var mcpRows = [
-			common.formRow('启用 MCP', this.mcpEnabledInput, '单工具只读分析已捕获的 flow，需 Bearer 令牌。'),
+			common.formRow('启用 MCP', this.mcpEnabledInput, '六个只读分析工具：抓包概览、设备、客户端、插件、flows 与诊断，需 Bearer 令牌。'),
 			common.formRow('监听地址', this.mcpListenInput, 'IPv4 host:port；默认仅回环。供局域网 AI 直连时改为局域网可路由的 IPv4 地址或通配地址，并自行限制防火墙来源。'),
 			common.formRow('访问令牌', E('div', {}, [
 				this.mcpTokenInput,
@@ -342,7 +342,7 @@ CP.views.define('settings', {
 		var nodes = [
 			E('h2', {}, '设置'),
 			E('p', {}, '所有配置项通过 get_config 完整读取、保存时完整提交整个 config 对象；未知字段会被服务端拒绝。时间字段为 Go duration 文本（如 30s、24h、10m），由服务端校验。'),
-			E('p', { 'class': 'cp-muted' }, '捕获总开关、Web 监听地址、管理员用户名与密码不在本页修改；请在 LuCI 的“抓包代理 → 基础设置”中管理。'),
+			E('p', { 'class': 'cp-muted' }, '捕获总开关、Web 监听地址、管理员用户名与密码不在本页修改；请在 LuCI 的“服务 → 抓包代理”页面中管理。'),
 			E('div', { 'class': 'cp-actions' }, [ saveTop, refreshTop ]),
 
 			common.section('网络', [

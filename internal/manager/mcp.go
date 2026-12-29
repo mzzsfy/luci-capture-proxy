@@ -19,11 +19,12 @@ func (m *Manager) startMCPLocked(cfg config.Config) {
 		return
 	}
 	server, err := mcpserver.Start(mcpserver.Options{
-		Listen:  cfg.MCP.Listen,
-		Token:   cfg.MCP.Token,
-		Version: m.opts.Version,
-		Flows:   m,
-		Logger:  m.logger,
+		Listen:   cfg.MCP.Listen,
+		Token:    cfg.MCP.Token,
+		Version:  m.opts.Version,
+		Flows:    m,
+		Analysis: mcpAnalysis{manager: m},
+		Logger:   m.logger,
 	})
 	if err != nil {
 		m.mcpLastError = err.Error()

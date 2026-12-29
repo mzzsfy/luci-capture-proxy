@@ -4,14 +4,17 @@
 		"read": {
 			"ubus": {
 				"luci-capture-proxy": [
-					"get_basic"
+					"get_basic",
+					"service_status"
 				]
 			}
 		},
 		"write": {
 			"ubus": {
 				"luci-capture-proxy": [
-					"apply_basic"
+					"apply_basic",
+					"service_start",
+					"service_stop"
 				]
 			}
 		}

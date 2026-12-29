@@ -2,7 +2,7 @@
 
 ## 目标
 
-将设备、上游、路由、Flows、插件、诊断与业务抓包参数迁入 manager 进程内托管的独立 Web 控制台，登录后才能管理。LuCI 只保留一个“基础设置”页面：捕获总开关、Web 监听地址、管理员用户名与密码、打开独立 Web 的入口。
+将设备、上游、路由、Flows、插件、诊断与业务抓包参数迁入 manager 进程内托管的独立 Web 控制台，登录后才能管理。LuCI 只保留一个“基础设置”页面：服务启动开关、捕获总开关、Web 监听地址、管理员用户名与密码、打开独立 Web 的入口。服务安装后不自动启动，每次路由器重启后保持关闭；启动开关只控制当前运行，不设置开机自启。
 
 Web 管理员密码由 LuCI 管理。配置只保存 bcrypt 哈希；未配置密码时 manager 启动生成随机密码，只在本次启动日志打印一次明文。后续启动不再打印，任何管理接口都不能读回密码或哈希。
 
@@ -10,8 +10,9 @@ Web 管理员密码由 LuCI 管理。配置只保存 bcrypt 哈希；未配置�
 
 - 独立 Web：概览、设备、上游与路由、Flows、插件、诊断、业务设置（网络、DNS、代理、限制、Flows、插件默认值、MCP）。
 - 独立 Web：登录、退出、会话、密码/用户名变更后的会话失效。
-- LuCI：一个基础设置页面与打开独立 Web 的入口；只暴露 `get_basic`、`apply_basic` 两个 rpcd 方法。
-- 管理面：保留 Unix socket JSON RPC，供 `capture-proxy rpc` 与外部本地管理使用；所有既有业务方法与 MCP、协议内容功能不变。
+- LuCI：一个基础设置页面，提供服务状态/启停、捕获总开关、Web 凭据与打开独立 Web 的入口。
+- 服务生命周期：默认不启动；LuCI 启动开关只控制当前运行，不写入开机自启；安装与升级后移除已有 rc.d 自启链接。
+- 管理面：保留 Unix socket JSON RPC，供 `capture-proxy rpc` 与外部本地管理使用；独立 Web 迁移不改变原有业务方法、MCP 的接入方式、鉴权与安全边界，MCP 工具面以本文更新后的清单为准。
 - 打包：Web 静态资源嵌入 manager 二进制，不增加常驻进程，不修改 init 启停顺序。
 
 不在本次范围：Web HTTPS 与 Web 服务器证书管理、反向代理子路径、多管理员/多角色、运行时加载协议插件、LuCI 继续承载业务页面。
@@ -21,8 +22,10 @@ Web 管理员密码由 LuCI 管理。配置只保存 bcrypt 哈希；未配置�
 ```text
 浏览器
   ├─ LuCI 基础设置页（LuCI 会话）
-  │    └─ rpcd 白名单 get_basic / apply_basic
-  │         └─ /usr/bin/capture-proxy rpc --rpcd <method> ──> Unix socket POST /rpc
+  │    ├─ rpcd 白名单 get_basic / apply_basic
+  │    │    └─ /usr/bin/capture-proxy rpc --rpcd <method> ──> Unix socket POST /rpc
+  │    └─ rpcd 服务方法 service_status / service_start / service_stop
+  │         └─ /etc/init.d/capture-proxy（状态查询直接读 procd 且不启动 Go；正常启动同步交给 init，停止与残留清理后台执行）
   └─ 独立 Web 控制台（Web 会话 Cookie + CSRF）
        ├─ 静态资源（manager 内嵌）
        ├─ 认证接口 /api/login /api/logout /api/session
@@ -86,7 +89,20 @@ web: { listen, username, password }
 
 manager 以当前完整配置为底稿，沿用既有配置事务、版本冲突与持久化流程。基础设置不能修改设备、插件、网络等其它字段，因此关闭安全基线等风险确认不会经由 LuCI 基础页触发。
 
-`get_basic` 与 `apply_basic` 加入 manager RPC，同时只有这两个方法进入 rpcd 包装脚本与 LuCI ACL；独立 Web 的认证会话中的 `/api/rpc` 可调用完整管理 RPC，Unix socket 保持完整方法集。
+`get_basic` 与 `apply_basic` 加入 manager RPC，并进入 rpcd 包装脚本与 LuCI ACL；独立 Web 的认证会话中的 `/api/rpc` 可调用完整管理 RPC，Unix socket 保持完整方法集。
+
+### 服务状态与启停
+
+服务控制是 rpcd 包装脚本的独立方法，不是 manager RPC，因此服务未启动时也能查询和启动。ACL 读权限允许 `get_basic`、`service_status`，写权限允许 `apply_basic`、`service_start`、`service_stop`。
+
+- `service_status`：无参数。直接查询 procd 实例状态，不执行 init 脚本且不启动 Go；返回 `running` 与 `active`。`running` 表示 manager 实例运行，`active` 表示 manager 或 guard 的 procd 实例条目仍存在，包括 `running=false` 的等待重启实例，供停止与残留清理期间轮询。停止流程执行 init 时会持有 procd 锁，因此状态查询不能复用 init 的 `running` 动作，否则轮询会被正在进行的停止阻塞；实例 JSON 无法解析时查询失败。
+- `service_start`：无参数。manager 已运行时幂等返回 `started=true` 与 `already_running=true`；没有实例时（`running=false` 且 `active=false`）同步调用 init `start` 并快速返回 `started=true`；仍有实例但 manager 未运行时（如仅 guard 残留或等待 procd 重启）由后台先停止再启动，返回 `started=true` 与 `pending=true`。它不调用 `enable`，不改变 rc.d 开关。
+- `service_stop`：无参数。没有任何实例时幂等返回 `stopped=true` 与 `already_stopped=true`；仍有实例时在后台调用 init 停止并立即返回 `stopping=true`，调用方轮询 `running` 与 `active` 都为 `false` 才视为停稳；这也会清理等待 procd 重启的实例并取消其待重启状态。
+- rpcd 的 exec 插件有执行时限，停止等待可能超过该时限；启停类方法不得在插件进程内同步等待 manager 与 guard 清理，正常启动的无实例分支直接调用 init `start`。基础设置页为启停请求保留显式 RPC 超时，并用覆盖 init 的 manager 停止等待、guard 清理等待与 procd `term_timeout` 的状态轮询窗口等待停稳；自动测试校验该窗口大于这些 init 常量之和。
+- 同一时间仅进行一次启停操作；页面在操作期间禁用开关，直接调用方应轮询到终态后再发起下一次操作。停止尚未完成时调用 `service_start` 可能因 manager 仍在运行而返回 `already_running`，不能据此认为服务保持运行。
+- 不可用或失败时沿用 `{"error":{"code","message"}}`，可能的代码为 `service_unavailable`（init 脚本不可用、procd 查询失败或 JSON 解析失败）、`service_start_failed`。后台清理、后台停止或残留清理后的后台启动失败由轮询超时反映；响应不包含运行日志、令牌或配置。
+
+安装脚本不再调用会自动 `enable` 并 `start` 服务的包管理 helper；安装或升级时先停止运行中的旧服务，再执行 `disable` 清除 rc.d 自启链接，之后重载 rpcd。否则旧版本遗留的 rc.d 链接会让升级后仍自动启动。服务开关不写开机自启，重启后必须再次手动启动。
 
 ### 独立 Web HTTP API
 
@@ -116,6 +132,7 @@ manager 以当前完整配置为底稿，沿用既有配置事务、版本冲突
 
 ## 监听生命周期
 
+- 服务未启动时 manager、独立 Web 与 MCP 均不存在；LuCI 基础设置页只调用服务方法，不调用 `get_basic`，因此不会为了读取页面而启动 Go。启动成功并等待 manager 管理接口就绪后，页面才读取基础设置并显示捕获与 Web 状态。
 - manager 启动时在抓包核心与管理 RPC 之后启动 Web 监听；绑定失败只记录错误并在状态中显示，不阻止抓包启动。独立 Web 是功能入口，但抓包与管理可用性不因端口冲突整体失效。
 - `status.web.listen` 是实例启动时采用的配置，`status.web.bound_listen` 是实际套接字地址（配置端口为 0 时用系统分配的端口）。仅当实例存在且其 `listen` 与已保存的 `web.listen` 不同时，`restart_required` 才为 `true`。绑定失败时没有实例，标志为 `false`；应根据 `running=false` 和 `last_error` 排查，修复后仍需重启 manager。
 - 修改 Web 监听地址不热迁移监听器，保存后需要重启 manager；用户名或密码哈希变化时即时更新 Web 凭据并使旧会话失效。启动时读取当前配置监听。
@@ -129,17 +146,21 @@ manager 以当前完整配置为底稿，沿用既有配置事务、版本冲突
 - 切页时按视图版本隔离在途 RPC，退出或切换会话后忽略旧会话的迟到响应。旧页面的结果或错误不能覆盖当前页面、重新打开弹窗或使新会话退出；忽略响应不代表撤销服务端已执行的操作。
 - 概览与设置页的 CA 区块提供普通下载和“扫码下载 CA 根证书”。扫码弹窗展示二维码、到期时间、可复制的下载地址及 iOS/Android 信任前提；当前页面经回环地址打开时不申请手机不可访问的链接，而是提示改用 LAN 地址。二维码申请按视图版本隔离，切页后的迟到响应不能打开弹窗。
 - 设置页的“MCP 只读分析”区块内嵌折叠式接入教程，按已保存监听推导 MCP 地址，处理通配监听、回环监听和重启提示，并提供 Claude Code、Cursor 与 DSH Connectors 配置。教程只展示不可用的占位令牌，不回显已保存令牌；复制地址或配置通过 Clipboard API 或本地回退完成。
-- 登录页不显示默认密码或当前密码，只提供用户名/密码输入，并说明忘记密码需在路由器 LuCI 基础设置中重置。成功退出后返回登录页。
+- 登录页不显示默认密码或当前密码，只提供用户名/密码输入，并说明忘记密码需在路由器 LuCI“服务 → 抓包代理”页面中重置。成功退出后返回登录页。
 - 顶部提供控制台导航、当前用户名与退出；使用哈希路由 `/#/overview`、`/#/devices`、`/#/upstreams`、`/#/flows`、`/#/plugins`、`/#/diagnose`、`/#/settings`，刷新可恢复页面。
 - 独立 Web 设置页保留业务配置，不含捕获总开关、Web 监听、用户名或密码；概览移除全局捕获开关，只保留状态展示。
 - 视图模块保持“加载数据 → 构建 DOM”的职责划分；错误态使用页面内提示并提供重载动作；删除/关闭安全基线等危险操作继续要求确认。
 
 ## LuCI 精简
 
-- 菜单只剩一个视图：基础设置。页面展示捕获总开关、Web 监听地址、管理员用户名、密码设置状态与密码输入、Web 运行状态与“打开独立 Web”链接。
+- LuCI 菜单只在“服务”下注册一个“抓包代理”入口（视图路径 `capture-proxy/basic`，页面内容为基础设置）；不创建自定义顶层菜单。页面展示服务启动开关与服务状态、捕获总开关、Web 监听地址、管理员用户名、密码设置状态与密码输入、Web 运行状态与“打开独立 Web”链接。
+- 页面先查询 `service_status`。服务关闭时不构建基础设置表单，不发送 `get_basic`；只展示服务开关和未启动说明。开关按钮不会设置开机自启，页面明确提示设备重启后保持关闭。
+- 打开开关调用 `service_start` 后，在有限时间内轮询 `service_status` 与 `get_basic`，直到 manager 就绪并可读取基础设置；返回 `pending` 的残留清理使用覆盖 init 停止与 procd 强制终止预算的更长轮询窗口。启动失败或超时会重新同步服务状态，展示错误和恢复入口；此时仍可关闭服务。
+- 关闭开关调用 `service_stop` 后轮询 `service_status` 的 `running` 与 `active`，两者都为 `false`（实例清理完成）才清除页面中的配置与 Web 入口。停止过程可能等待 init 脚本清理网络规则，期间开关与保存操作禁用并显示停止中；后台停止不占用 rpcd 插件的同步执行时限。
+- 如果服务已启动但读取基础设置失败，页面保留服务开关并显示配置读取错误和“重新加载”，允许直接停止服务。
 - 密码输入留空不修改；显示 `password_set` 状态，不读取或回显密码。监听地址变化保存后提示需重启 manager；运行中的 Web 监听地址与已保存值不一致时也显示该提示。
 - “打开独立 Web”链接使用 `get_basic.web_status.bound_listen` 的实际地址与端口；通配监听时使用当前 LuCI 主机名。Web 未运行、实际监听地址无效、无法确定主机名，或仅监听回环而当前 LuCI 主机不是回环时，显示原因而不提供链接。
-- 旧 LuCI 功能视图、菜单、rpcd/ACL 方法移除，旧文件先用 `mv` 备份到任务工作区再删除；静态测试同步改为断言仅一个基础设置页、rpcd 只列 `get_basic`/`apply_basic`。
+- 旧 LuCI 功能视图、菜单、rpcd/ACL 业务方法移除，旧文件先用 `mv` 备份到任务工作区再删除；静态测试同步改为断言仅一个基础设置页，rpcd 只列基础设置与服务启停方法。
 - 独立 Web 的所有页面即使绕过 LuCI 直接访问也必须经过 Web 会话认证。
 
 ## BDD 验收场景
@@ -215,14 +236,15 @@ manager 以当前完整配置为底稿，沿用既有配置事务、版本冲突
 
 - Given rpcd 与 ACL 配置
 - When LuCI 查询方法列表或执行基础设置保存
-- Then 只暴露 `get_basic`、`apply_basic`，其它管理方法不可经由 rpcd 调用
+- Then 只暴露 `get_basic`、`apply_basic` 与 `service_status`、`service_start`、`service_stop`，其它管理方法不可经由 rpcd 调用
+- And 服务状态方法只读，服务启停方法需要写权限
 - And 基础设置保存不能改变设备、插件、上游或 MCP 配置
 
 ### WEB-11 LuCI 单页与独立 Web 入口
 
 - Given manager 已就绪
-- When 打开 LuCI 抓包代理页面
-- Then 只有一个基础设置页，展示捕获开关、Web 监听、用户名、密码设置状态和运行状态
+- When 打开 LuCI“服务 → 抓包代理”页面
+- Then 菜单只在“服务”下注册一个“抓包代理”入口，不创建自定义顶层菜单，且只有一个基础设置页，展示服务开关、捕获开关、Web 监听、用户名、密码设置状态和运行状态
 - And Web 运行且可推导入口时，链接使用实际绑定的端口，通配监听使用当前 LuCI 主机名
 - And 监听地址或用户名变化后保存成功，密码留空不改变原密码
 - And Web 未运行、实际监听地址无效、无法确定主机名，或仅监听回环而 LuCI 主机不是回环时，显示原因而不提供链接
@@ -272,13 +294,28 @@ manager 以当前完整配置为底稿，沿用既有配置事务、版本冲突
 - Then 页面展示可推导的 Streamable HTTP 地址、Bearer 认证要求、启用/监听变更需重启的提示、常见问题，以及 Claude Code、Cursor、DSH Connectors 的配置示例与复制操作
 - And 通配监听在 LAN 页面使用当前主机名，在回环页面显示需替换的 LAN 地址占位符；回环监听提示仅同机可访问
 - And 示例只使用占位令牌，不回显已保存令牌；未启用或未监听时明确提示先保存并重启
+- And 教程列出 `status`、`devices`、`clients`、`plugins`、`flows`、`diagnose` 六个只读工具及用途；验证示例覆盖状态/设备查询、flows 过滤与统计、诊断，DSH 连接测试提示为上述六个只读工具
 - And 独立文档列出客户端接入步骤、验证、401/400/404/405/连接失败排错和令牌轮换安全边界
+
+### WEB-18 服务启动开关
+
+- Given 安装包刚安装且设备已重启
+- When 打开 LuCI 基础设置页
+- Then 服务处于关闭状态，不监听独立 Web 与 MCP，也不存在 manager 进程
+- And 页面只查询服务状态，不调用会启动 Go 的 `get_basic`
+- When 打开“运行服务”开关
+- Then 服务启动，页面在管理接口就绪后加载基础设置并显示独立 Web 入口
+- When 关闭开关
+- Then manager 与 guard 在 init 脚本的清理流程后停止，独立 Web 与 MCP 不再监听，页面回到未启动状态
+- And 停止与残留清理异步安排 init 操作并快速返回；正常启动调用 init `start`
+- And 页面轮询 `running` 与 `active` 直到实例清理完成；`active` 按 manager/guard 实例条目是否存在计算，覆盖等待 procd 重启的实例；等待窗口覆盖 init 停止与 procd 强制终止预算且不依赖 rpcd 插件同步执行
+- And 该开关不创建 rc.d 自启链接；设备重启后服务仍保持关闭
 
 ## 测试与交付
 
 - Go 单元测试：配置默认值/校验/哈希与脱敏、会话与限流、HTTP 认证/CSRF/头/静态资源/并发、证书二维码签发/下载/撤销/过期/请求校验、manager 启停与状态。
 - 集成测试：真实 manager 启动后通过 HTTP 登录并调用 RPC；密码变更导致旧会话失效；绑定失败降级；生成密码只打印一次。
-- Node 静态与模拟测试：rpcd/ACL/单页菜单、基础设置交互、独立 Web 运行时、证书扫码弹窗与迟到响应隔离、MCP 教程地址推导与复制回退、现有页面行为回归。
+- Node 静态与模拟测试：rpcd/ACL/单页菜单、服务关闭时不读取配置、开关启停与就绪轮询、服务状态按实例条目存在性计算 `active`、启停等待窗口覆盖 init 停止与 procd 终止预算、安装脚本禁止自动启动、基础设置交互、独立 Web 运行时、证书扫码弹窗与迟到响应隔离、MCP 六工具与教程地址推导及复制回退、现有页面行为回归。
 - 登录与浏览器验收：在隔离的 OpenWrt rootfs 内用首次随机密码通过 HTTP 登录，避免将启动日志中的明文带入浏览器录制。另用有头浏览器验证 LuCI 重置密码、新凭据登录独立 Web、主要页面和移动端宽度。
 - 打包与运行回归：重建 IPK，验证嵌入 Web 资源的安装文件、权限与 OpenWrt rootfs 下 manager 启动/停止、Web 登录、数据面清理。
 - 提交前执行默认与无标签全仓测试、Go 1.23 容器四标签 race/vet、独立审查；只提交计划内文件。
@@ -288,4 +325,4 @@ manager 以当前完整配置为底稿，沿用既有配置事务、版本冲突
 - Web 使用 HTTP；管理员密码在局域网明文传输。默认监听所有接口，部署者需确保 9876 不被暴露到不受信网络。
 - 用户名或密码变更导致所有会话失效，包括当前浏览器之外的会话；监听地址变更需要重启 manager。
 - 会话仅存内存，manager 重启或崩溃后需要重新登录。
-- 基础设置通过 rpcd 调用 manager；manager 未运行时只能显示错误，不能离线修改配置。
+- 基础设置通过 rpcd 调用 manager；manager 未运行时服务开关仍可查询和操作，但配置只能启动服务后再读写，或离线编辑配置文件。

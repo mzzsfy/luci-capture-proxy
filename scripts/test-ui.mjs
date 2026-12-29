@@ -358,6 +358,10 @@ function luciE(tag, attrs, children) {
 			: '',
 		checked: attrs.checked === 'checked',
 		disabled: !!attrs.disabled,
+		listeners: {},
+		addEventListener: function(type, listener) {
+			node.listeners[type] = listener;
+		},
 		appendChild: function(child) {
 			node.children.push(child);
 			return child;
@@ -414,7 +418,9 @@ function createBasicEnv(options) {
 	const notifications = [];
 	const calls = [];
 	const reloads = [];
-	const respond = options.respond || {};
+	const respond = Object.assign({
+		service_status: function() { return { result: { running: true, active: true } }; }
+	}, options.respond || {});
 	const window = {
 		location: {
 			hostname: options.hostname === undefined ? '192.168.1.1' : options.hostname,
@@ -455,11 +461,13 @@ function createBasicEnv(options) {
 			return properties;
 		}
 	};
+	const L = { hasViewPermission: () => !options.readOnly, env: {} };
 	const View = new Function('view', 'rpc', 'ui', 'dom', 'E', 'window', 'L', read(BASIC))(
-		view, rpc, ui, dom, luciE, window, { hasViewPermission: () => !options.readOnly }
+		view, rpc, ui, dom, luciE, window, L
 	);
 	return {
 		View: View,
+		L: L,
 		notifications: notifications,
 		calls: calls,
 		reloads: reloads,
@@ -510,12 +518,32 @@ function buildBasicLink(options) {
 
 // ========== 静态检查 ==========
 
-await test('rpcd 仅暴露 get_basic/apply_basic，参数 schema 与 manager 一致', function() {
+await test('rpcd 仅暴露基础设置与服务启停，参数 schema 与 manager 一致', function() {
 	assert.equal(execFileSync('sh', [ '-n', RPCD ], { cwd: ROOT, encoding: 'utf8' }), '');
 	assert.equal(execFileSync('sh', [ '-n', INIT ], { cwd: ROOT, encoding: 'utf8' }), '');
+	assert.equal(execFileSync('sh', [ '-n', 'packaging/postinst' ], { cwd: ROOT, encoding: 'utf8' }), '');
 	const list = JSON.parse(execFileSync('sh', [ RPCD, 'list' ], { cwd: ROOT, encoding: 'utf8' }));
-	assert.deepEqual(Object.keys(list).sort(), [ 'apply_basic', 'get_basic' ]);
+	assert.deepEqual(Object.keys(list).sort(),
+		[ 'apply_basic', 'get_basic', 'service_start', 'service_status', 'service_stop' ]);
 	assert.match(read(RPCD), /get_basic\|apply_basic\)\s+exec "\$PROG" rpc --rpcd "\$method"/, '基础设置必须走 rpcd 参数适配');
+	assert.equal((read(RPCD).match(/exec "\$PROG"/g) || []).length, 1,
+		'只有基础设置方法可以启动 Go 进程');
+	assert.match(read(RPCD),
+		/read_service_state\(\)[\s\S]*?ubus -t "\$STATE_QUERY_TIMEOUT_SECONDS" call service list/,
+		'服务状态必须直接查询 procd 实例，避免停止期间等待 init 锁');
+	assert.equal(/\$INIT" running/.test(read(RPCD)), false,
+		'服务状态不得执行 init 脚本或在停止期间等待 procd 锁');
+	const rpcdSource = read(RPCD);
+	assert.match(rpcdSource, /"running":true,"active":true/,
+		'服务状态必须同时报告 manager 运行状态');
+	assert.match(rpcdSource, /"running":false,"active":true/,
+		'服务状态必须报告残留 guard 清理状态');
+	assert.match(rpcdSource, /"stopping":true/, '停止服务必须异步返回');
+	assert.match(rpcdSource, /"pending":true/, '残留实例清理后的启动必须异步返回');
+	assert.equal(/\bif "\$INIT" stop\b/.test(rpcdSource), false,
+		'rpcd 插件不得同步等待可能超过执行时限的停止操作');
+	assert.match(rpcdSource, /\( "\$INIT" stop[^\n]*\) >\/dev\/null 2>&1 <\/dev\/null &/,
+		'后台停止必须关闭继承的 rpcd 管道');
 	assert.deepEqual(Object.keys(list.get_basic || {}), [], 'get_basic 必须无参数');
 
 	const rpcdApplyKeys = Object.keys(list.apply_basic).sort();
@@ -546,30 +574,110 @@ await test('rpcd 调用拒绝全部旧业务方法', function() {
 	assert.equal(unknown.error.code, 'method_not_found');
 });
 
-await test('ACL 读写仅包含 get_basic/apply_basic', function() {
+await test('rpcd 服务状态按实例条目存在性计算 active', function() {
+	const rpcdSource = read(RPCD);
+	const stateFunction = rpcdSource.match(/read_service_state\(\) \{[\s\S]*?\n\}/);
+	assert.ok(stateFunction, '缺少 read_service_state');
+	assert.equal(/instances\[\*\]\.running/.test(rpcdSource), false,
+		'active 必须按实例条目是否存在计算，不能只看运行中的实例');
+	assert.match(rpcdSource, /jsonfilter -e '@'/, '状态查询必须先验证 JSON 可解析');
+	assert.match(rpcdSource, /if \[ -n "\$manager_entry" \] \|\| \[ -n "\$guard_entry" \]/,
+		'active 必须由 manager/guard 实例条目是否存在决定');
+
+	const script = [
+		'SERVICE_NAME=capture-proxy',
+		'STATE_QUERY_TIMEOUT_SECONDS=5',
+		stateFunction[0],
+		'jsonfilter() {',
+		'  cat >/dev/null',
+		'  case "$2" in',
+		'    *"instances[\'manager\'].running"*) printf "%s" "${FAKE_MANAGER_RUNNING-}" ;;',
+		'    *"instances[\'manager\']"*) printf "%s" "${FAKE_MANAGER_ENTRY-}" ;;',
+		'    *"instances[\'guard\']"*) printf "%s" "${FAKE_GUARD_ENTRY-}" ;;',
+		'    "@") return "${FAKE_JSONFILTER_RC-0}" ;;',
+		'    *) return 1 ;;',
+		'  esac',
+		'}',
+		'ubus() {',
+		'  [ "${FAKE_UBUS_RC-0}" = 0 ] || return 1',
+		'  printf "%s" "{}"',
+		'}',
+		'run_case() {',
+		'  FAKE_MANAGER_ENTRY=$1',
+		'  FAKE_GUARD_ENTRY=$2',
+		'  FAKE_MANAGER_RUNNING=$3',
+		'  FAKE_UBUS_RC=${4:-0}',
+		'  FAKE_JSONFILTER_RC=${5:-0}',
+		'  if read_service_state; then',
+		'    echo "$STATE_RUNNING $STATE_ACTIVE"',
+		'  else',
+		'    echo fail',
+		'  fi',
+		'}',
+		'run_case present present true 0 0',
+		'run_case present present false 0 0',
+		'run_case "" present "" 0 0',
+		'run_case present "" false 0 0',
+		'run_case present "" true 0 0',
+		'run_case "" "" "" 0 0',
+		'run_case present "" "" 0 0',
+		'run_case present present false 1 0',
+		'run_case present present false 0 126'
+	].join('\n');
+	const lines = execFileSync('sh', [ '-c', script ], { cwd: ROOT, encoding: 'utf8' }).trim().split(/\r?\n/);
+	assert.deepEqual(lines, [
+		'1 1',
+		'0 1',
+		'0 1',
+		'0 1',
+		'1 1',
+		'0 0',
+		'0 1',
+		'fail',
+		'fail'
+	]);
+});
+
+await test('ACL 读写仅包含基础设置与服务启停', function() {
 	const acl = JSON.parse(read(ACL));
 	assert.deepEqual(Object.keys(acl), [ 'luci-capture-proxy' ]);
 	const entry = acl['luci-capture-proxy'];
-	assert.deepEqual(entry.read.ubus['luci-capture-proxy'].slice().sort(), [ 'get_basic' ]);
-	assert.deepEqual(entry.write.ubus['luci-capture-proxy'].slice().sort(), [ 'apply_basic' ]);
+	assert.deepEqual(entry.read.ubus['luci-capture-proxy'].slice().sort(), [ 'get_basic', 'service_status' ]);
+	assert.deepEqual(entry.write.ubus['luci-capture-proxy'].slice().sort(),
+		[ 'apply_basic', 'service_start', 'service_stop' ]);
 	const raw = read(ACL);
 	BUSINESS_METHODS.forEach(function(method) {
 		assert.equal(raw.indexOf('"' + method + '"') < 0, true, 'ACL 不应再包含旧业务方法 ' + method);
 	});
 });
 
-await test('LuCI 菜单只有根别名和基础设置视图', function() {
+await test('安装脚本不自动启动服务并移除既有开机自启', function() {
+	const active = read('packaging/postinst').split('\n').filter(function(line) {
+		return !/^\s*#/.test(line);
+	}).join('\n');
+	assert.equal(/\bdefault_postinst\b/.test(active), false,
+		'不得调用会自动 enable/start 的 default_postinst');
+	assert.match(active, /capture-proxy running/, '应先判断服务是否运行');
+	assert.match(active, /capture-proxy stop/, '安装或升级后应停止旧服务');
+	assert.match(active, /capture-proxy disable/, '安装或升级后应移除 rc.d 自启链接');
+	assert.equal(/\bcapture-proxy\s+(enable|start|restart)\b/.test(active), false,
+		'安装脚本不得启动或启用服务');
+});
+
+await test('LuCI 菜单只在服务下注册抓包代理入口', function() {
 	const menu = JSON.parse(read(MENU));
-	assert.deepEqual(Object.keys(menu).sort(), [ 'admin/capture-proxy', 'admin/capture-proxy/basic' ]);
-	const root = menu['admin/capture-proxy'];
-	assert.equal(root.action.type, 'alias');
-	assert.equal(root.action.path, 'admin/capture-proxy/basic');
-	const basic = menu['admin/capture-proxy/basic'];
-	assert.equal(basic.action.type, 'view');
-	assert.equal(basic.action.path, 'capture-proxy/basic');
-	Object.values(menu).forEach(function(item) {
-		assert.ok(item.depends && item.depends.acl && item.depends.acl.indexOf('luci-capture-proxy') >= 0);
+	assert.deepEqual(Object.keys(menu), [ 'admin/services/capture-proxy' ]);
+	const entry = menu['admin/services/capture-proxy'];
+	assert.equal(entry.title, '抓包代理');
+	assert.equal(entry.order, 60);
+	assert.equal(entry.action.type, 'view');
+	assert.equal(entry.action.path, 'capture-proxy/basic');
+	assert.deepEqual(entry.depends, { acl: [ 'luci-capture-proxy' ] });
+	Object.keys(menu).forEach(function(key) {
+		assert.ok(key.indexOf('admin/services/') === 0, '菜单必须挂在 LuCI 现有服务节点下: ' + key);
 	});
+	assert.equal(menu['admin/capture-proxy'], undefined, '不得创建自定义顶层菜单');
+	assert.equal(menu['admin/capture-proxy/basic'], undefined, '不得保留自定义层级');
 	const viewPaths = Object.values(menu)
 		.filter(function(item) { return item.action.type === 'view'; })
 		.map(function(item) { return item.action.path; });
@@ -592,7 +700,7 @@ await test('旧 LuCI 功能视图已删除，basic.js 不依赖旧 common 或业
 	assert.equal(/view\.capture-proxy\.common|capture-proxy\/common/.test(source), false,
 		'basic.js 不得依赖旧的 view.capture-proxy.common');
 	const methods = Array.from(source.matchAll(/method:\s*'([^']+)'/g)).map(function(match) { return match[1]; }).sort();
-	assert.deepEqual(methods, [ 'apply_basic', 'get_basic' ]);
+	assert.deepEqual(methods, [ 'apply_basic', 'get_basic', 'service_start', 'service_status', 'service_stop' ]);
 	assert.equal(/get_config|apply_config/.test(source), false, '基础设置页不得调用 get_config/apply_config');
 });
 
@@ -2064,12 +2172,17 @@ await test('设置页 MCP 接入教程：可用地址、客户端示例、必备
 	assert.ok(text.indexOf('"mcpServers"') >= 0);
 	assert.ok(text.indexOf('"Authorization": "Bearer <MCP 令牌>"') >= 0);
 	assert.ok(text.indexOf('flows') >= 0 && text.indexOf('list') >= 0 && text.indexOf('get') >= 0);
+	for (const tool of [ 'status', 'devices', 'clients', 'plugins', 'diagnose', 'stats', '六个只读工具' ])
+		assert.ok(text.indexOf(tool) >= 0, '教程应说明新增 MCP 工具: ' + tool);
+	assert.ok(text.indexOf('目标 IP/端口调用 diagnose') >= 0, '教程验证示例应包含 diagnose');
 	assert.ok(text.indexOf('重启') >= 0 && text.indexOf('防火墙') >= 0);
 	assert.ok(text.indexOf('/etc/init.d/capture-proxy restart') >= 0, '教程应给出可执行的重启命令');
 	assert.ok(text.indexOf('重启后需重新登录') >= 0);
 	assert.ok(text.indexOf('只放行该 AI 或隧道来源地址到该 TCP 端口') >= 0, '教程应说明需要限制来源时的防火墙动作');
 	assert.ok(text.indexOf('连接方式选择 URL') >= 0 && text.indexOf('测试连接') >= 0,
 		'DSH 步骤应使用真实界面字段并提供连接测试');
+	assert.ok(text.indexOf('连接成功后应看到上述六个只读工具') >= 0,
+		'DSH 连接测试应提示六个只读工具');
 	assert.ok(text.indexOf('实验性插件') >= 0, '教程应说明 DSH 连接器默认未启用时的入口');
 	assert.ok(text.indexOf('停用 MCP 立即拒绝请求') >= 0 && text.indexOf('不能清空令牌') >= 0,
 		'教程应分别说明停用、清除令牌和重启的生效条件');
@@ -4154,7 +4267,7 @@ await test('LuCI 基础设置加载并渲染开关、凭据状态、运行状态
 	assert.equal(link.attrs.href, 'http://192.168.1.1:9876/');
 	assert.equal(link.attrs.target, '_blank');
 	assert.equal(link.attrs.rel, 'noopener noreferrer');
-	assert.deepEqual(env.calls.map(function(call) { return call.method; }), [ 'get_basic' ]);
+	assert.deepEqual(env.calls.map(function(call) { return call.method; }), [ 'service_status', 'get_basic' ]);
 
 	const unsetEnv = createBasicEnv({
 		respond: {
@@ -4192,6 +4305,258 @@ await test('LuCI 基础设置 get_basic 失败进入错误态', async function()
 	assert.equal(env.reloads.length, 1);
 	assert.ok(env.notifications.some(function(n) {
 		return n.type === 'error' && n.text.indexOf('操作失败：配置读取失败') >= 0;
+	}));
+});
+
+await test('LuCI 服务未启动时不读取基础设置', async function() {
+	let getCalls = 0;
+	const env = createBasicEnv({ respond: {
+		service_status: function() { return { result: { running: false, active: false } }; },
+		get_basic: function() {
+			getCalls++;
+			return { result: basicFixture() };
+		}
+	} });
+	const rendered = await renderBasic(env);
+	assert.equal(rendered.loaded.basic, null);
+	assert.equal(getCalls, 0, '服务关闭时不得启动 Go 读取配置');
+	assert.deepEqual(env.calls.map(function(call) { return call.method; }), [ 'service_status' ]);
+	assert.equal(rendered.instance.serviceInput.checked, false);
+	assert.equal(rendered.instance.captureInput, undefined, '服务关闭时不应构建设置表单');
+	const text = luciTextOf(rendered.instance.root);
+	assert.ok(text.indexOf('未启动') >= 0);
+	assert.ok(text.indexOf('每次重启后保持关闭') >= 0);
+	assert.ok(text.indexOf('启动服务后在本页加载基础设置') >= 0);
+});
+
+await test('LuCI 读取服务状态失败进入错误态', async function() {
+	const env = createBasicEnv({ respond: {
+		service_status: function() {
+			return { error: { code: 'service_unavailable', message: '服务脚本不可用' } };
+		}
+	} });
+	const instance = Object.create(env.View);
+	const loaded = await instance.load();
+	assert.equal(loaded.error.code, 'service_unavailable');
+	assert.equal(loaded.service, null);
+	const root = instance.render(loaded);
+	const text = luciTextOf(root);
+	assert.ok(text.indexOf('读取服务状态失败：服务脚本不可用') >= 0);
+	assert.ok(luciFindAll(root, function(node) {
+		return node.tag === 'button' && luciTextOf(node) === '重新加载';
+	})[0]);
+});
+
+await test('LuCI 服务启动后等待就绪并加载基础设置', async function() {
+	let running = false;
+	let getCalls = 0;
+	const env = createBasicEnv({ respond: {
+		service_status: function() { return { result: { running: running, active: running } }; },
+		service_start: function() {
+			running = true;
+			return { result: { started: true } };
+		},
+		get_basic: function() {
+			getCalls++;
+			return { result: basicFixture() };
+		}
+	} });
+	const rendered = await renderBasic(env);
+	const instance = rendered.instance;
+	assert.equal(instance.serviceRunning, false);
+	await instance.toggleService(true);
+	assert.equal(running, true);
+	assert.equal(instance.serviceRunning, true);
+	assert.ok(instance.store, '启动就绪后应保存基础设置');
+	assert.equal(getCalls, 1);
+	assert.equal(instance.captureInput.checked, true);
+	assert.deepEqual(env.calls.map(function(call) { return call.method; }),
+		[ 'service_status', 'service_start', 'service_status', 'get_basic' ]);
+	assert.ok(env.notifications.some(function(n) {
+		return n.type === 'info' && n.text.indexOf('服务已启动') >= 0;
+	}));
+});
+
+await test('LuCI 服务启动后管理接口短暂未就绪会自动重试', async function() {
+	let running = false;
+	let getCalls = 0;
+	const env = createBasicEnv({ respond: {
+		service_status: function() { return { result: { running: running, active: running } }; },
+		service_start: function() {
+			running = true;
+			return { result: { started: true } };
+		},
+		get_basic: function() {
+			getCalls++;
+			if (getCalls === 1)
+				return { error: { code: 'not_ready', message: 'manager 尚未就绪' } };
+			return { result: basicFixture() };
+		}
+	} });
+	const rendered = await renderBasic(env);
+	await rendered.instance.toggleService(true);
+	assert.equal(getCalls, 2);
+	assert.ok(rendered.instance.store);
+	assert.equal(rendered.instance.serviceRunning, true);
+});
+
+await test('LuCI 关闭服务开关后清除基础设置且不再调用基础设置 RPC', async function() {
+	let running = true;
+	let active = true;
+	let getCalls = 0;
+	const env = createBasicEnv({ respond: {
+		service_status: function() { return { result: { running: running, active: active } }; },
+		get_basic: function() {
+			getCalls++;
+			return { result: basicFixture() };
+		},
+		service_stop: function() {
+			running = false;
+			active = false;
+			return { result: { stopping: true } };
+		}
+	} });
+	const rendered = await renderBasic(env);
+	const instance = rendered.instance;
+	assert.equal(getCalls, 1);
+	instance.serviceInput.checked = false;
+	await instance.serviceInput.listeners.change();
+	assert.equal(running, false);
+	assert.equal(instance.serviceRunning, false);
+	assert.equal(instance.store, null);
+	assert.equal(getCalls, 1, '关闭服务不得再读取基础设置');
+	assert.deepEqual(env.calls.map(function(call) { return call.method; }),
+		[ 'service_status', 'get_basic', 'service_stop', 'service_status' ]);
+	assert.ok(luciTextOf(instance.root).indexOf('服务未启动时') >= 0);
+	assert.ok(env.notifications.some(function(n) {
+		return n.type === 'info' && n.text.indexOf('服务已停止') >= 0;
+	}));
+});
+
+await test('LuCI 关闭服务后等待 manager 与 guard 都退出', async function() {
+	let running = true;
+	let active = true;
+	let stopChecks = 0;
+	let getCalls = 0;
+	const env = createBasicEnv({ respond: {
+		service_status: function() {
+			if (stopChecks > 0) {
+				stopChecks++;
+				if (stopChecks >= 3)
+					active = false;
+			}
+			return { result: { running: running, active: active } };
+		},
+		get_basic: function() {
+			getCalls++;
+			return { result: basicFixture() };
+		},
+		service_stop: function() {
+			running = false;
+			stopChecks = 1;
+			return { result: { stopping: true } };
+		}
+	} });
+	const rendered = await renderBasic(env);
+	const instance = rendered.instance;
+	instance.serviceInput.checked = false;
+	await instance.serviceInput.listeners.change();
+	assert.equal(running, false);
+	assert.equal(active, false);
+	assert.equal(instance.serviceRunning, false);
+	assert.equal(instance.store, null);
+	assert.equal(getCalls, 1, '等待停止期间不得读取基础设置');
+	assert.equal(stopChecks, 3, '必须轮询到残留实例也退出');
+	assert.deepEqual(env.calls.map(function(call) { return call.method; }),
+		[ 'service_status', 'get_basic', 'service_stop', 'service_status', 'service_status' ]);
+	assert.ok(env.notifications.some(function(n) {
+		return n.type === 'info' && n.text.indexOf('服务已停止') >= 0;
+	}));
+});
+
+await test('LuCI 服务启动失败后同步状态并提示错误', async function() {
+	const env = createBasicEnv({ respond: {
+		service_status: function() { return { result: { running: false, active: false } }; },
+		service_start: function() {
+			return { error: { code: 'service_start_failed', message: '启动服务失败' } };
+		}
+	} });
+	const rendered = await renderBasic(env);
+	const instance = rendered.instance;
+	await instance.toggleService(true);
+	assert.equal(instance.serviceRunning, false);
+	assert.equal(instance.serviceInput.checked, false);
+	assert.ok(luciTextOf(instance.root).indexOf('启动服务失败：启动服务失败') >= 0);
+	assert.ok(env.notifications.some(function(n) {
+		return n.type === 'error' && n.text.indexOf('启动服务失败') >= 0;
+	}));
+	assert.deepEqual(env.calls.map(function(call) { return call.method; }),
+		[ 'service_status', 'service_start', 'service_status' ]);
+});
+
+await test('LuCI 服务启停等待覆盖 init 停止预算并在完成后恢复超时', async function() {
+	const init = read(INIT);
+	const managerWait = Number((init.match(/MANAGER_STOP_WAIT_SECONDS=(\d+)/) || [])[1]);
+	const guardWait = Number((init.match(/GUARD_CLEANUP_WAIT_SECONDS=(\d+)/) || [])[1]);
+	const termTimeout = Number((init.match(/TERM_TIMEOUT_SECONDS=(\d+)/) || [])[1]);
+	const timeout = Number((read(BASIC).match(/SERVICE_CONTROL_WAIT_SECONDS = (\d+)/) || [])[1]);
+	assert.ok(Number.isFinite(managerWait) && Number.isFinite(guardWait) && Number.isFinite(termTimeout),
+		'未找到 init 停止等待常量');
+	assert.ok(timeout > managerWait + guardWait + termTimeout,
+		'服务启停等待未覆盖 init 停止与 procd 强制终止预算');
+	assert.match(read(BASIC),
+		/var SERVICE_CONTROL_ATTEMPTS = Math\.ceil\(SERVICE_CONTROL_WAIT_SECONDS \* 1000 \/ SERVICE_READY_POLL_MS\);/,
+		'状态轮询窗口必须由覆盖 init 停止与 procd 终止预算的等待时间推导');
+
+	let started = false;
+	let enteredStart;
+	let resolveStart;
+	const startEntered = new Promise(function(resolve) { enteredStart = resolve; });
+	const startResponse = new Promise(function(resolve) { resolveStart = resolve; });
+	const env = createBasicEnv({ respond: {
+		service_status: function() { return { result: { running: started, active: started } }; },
+		service_start: function() {
+			enteredStart();
+			return startResponse;
+		},
+		get_basic: function() { return { result: basicFixture() }; }
+	} });
+	const rendered = await renderBasic(env);
+	const starting = rendered.instance.startService();
+	await startEntered;
+	assert.equal(env.L.env.rpctimeout, timeout, '启动 RPC 必须使用显式超时');
+	started = true;
+	resolveStart({ result: { started: true } });
+	await starting;
+	assert.equal(Object.prototype.hasOwnProperty.call(env.L.env, 'rpctimeout'), false, '启动完成后必须恢复原超时');
+	assert.equal(rendered.instance.serviceRunning, true);
+});
+
+await test('LuCI 停止服务超时后恢复原超时并同步状态', async function() {
+	const timeout = Number((read(BASIC).match(/SERVICE_CONTROL_WAIT_SECONDS = (\d+)/) || [])[1]);
+	let enteredStop;
+	let rejectStop;
+	const stopEntered = new Promise(function(resolve) { enteredStop = resolve; });
+	const stopResponse = new Promise(function(_, reject) { rejectStop = reject; });
+	const env = createBasicEnv({ respond: {
+		service_status: function() { return { result: { running: true, active: true } }; },
+		get_basic: function() { return { result: basicFixture() }; },
+		service_stop: function() {
+			enteredStop();
+			return stopResponse;
+		}
+	} });
+	env.L.env.rpctimeout = 30;
+	const rendered = await renderBasic(env);
+	const stopping = rendered.instance.stopService();
+	await stopEntered;
+	assert.equal(env.L.env.rpctimeout, timeout, '停止 RPC 必须使用显式超时');
+	rejectStop(new Error('服务停止响应超时'));
+	await stopping;
+	assert.equal(env.L.env.rpctimeout, 30, '停止结束后必须恢复原超时');
+	assert.equal(rendered.instance.serviceRunning, true);
+	assert.ok(env.notifications.some(function(n) {
+		return n.type === 'error' && n.text.indexOf('服务停止响应超时') >= 0;
 	}));
 });
 
@@ -4288,8 +4653,10 @@ await test('LuCI 只读权限下无法提交基础设置', async function() {
 	const env = createBasicEnv({ readOnly: true, respond: { get_basic: () => ({ result: basicFixture() }) } });
 	const { instance } = await renderBasic(env);
 	assert.ok(instance.saveButton.disabled);
+	assert.ok(instance.serviceInput.disabled, '只读权限下服务开关必须禁用');
 	await instance.save();
-	assert.equal(env.calls.length, 1);
+	await instance.toggleService(true);
+	assert.equal(env.calls.length, 2, '只读权限下不得调用服务启动');
 });
 
 await test('LuCI 基础设置提交新用户名并提示会话失效', async function() {
@@ -4353,7 +4720,8 @@ await test('LuCI 基础设置 revision_conflict 重新加载并提示且不自�
 	await instance.save();
 	assert.equal(applyCalls, 1, '冲突后不应自动重试 apply_basic');
 	assert.equal(getCalls, 2, '冲突后应重新 get_basic');
-	assert.deepEqual(env.calls.map(function(call) { return call.method; }), [ 'get_basic', 'apply_basic', 'get_basic' ]);
+	assert.deepEqual(env.calls.map(function(call) { return call.method; }),
+		[ 'service_status', 'get_basic', 'apply_basic', 'get_basic' ]);
 	assert.equal(instance.store.revision, 5);
 	assert.equal(instance.listenInput.value, ':10000');
 	assert.equal(instance.usernameInput.value, 'fresh');
@@ -4493,9 +4861,18 @@ await test('文档：扫码证书下载与 MCP 接入教程覆盖操作步骤和
 	assert.ok(readme.indexOf('docs/mcp-client-setup.md') >= 0);
 	assert.ok(readme.indexOf('POST /api/certificate/qr') >= 0 &&
 		readme.indexOf('扫码下载') >= 0);
+	assert.ok(readme.indexOf('安装不会启动服务') >= 0 && readme.indexOf('重启后保持关闭') >= 0,
+		'README 应说明服务默认关闭与重启后关闭');
+	assert.ok(readme.indexOf('六个只读工具') >= 0, 'README 应列出六个 MCP 工具');
+	assert.ok(readme.indexOf('service_status') >= 0 && readme.indexOf('service_start') >= 0,
+		'README 应说明 LuCI 服务启停能力');
+	assert.ok(setup.indexOf('六个只读工具') >= 0 && setup.indexOf('diagnose') >= 0,
+		'MCP 教程应列出分析工具并说明先启动服务');
 	assert.ok(api.indexOf('GET /api/certificate/<token>') >= 0 &&
 		api.indexOf('不包含证书正文') >= 0);
-	assert.ok(design.indexOf('WEB-16') >= 0 && design.indexOf('WEB-17') >= 0);
+	assert.ok(api.indexOf('服务状态与启停') >= 0 && api.indexOf('### 4.3 分析工具') >= 0);
+	assert.ok(design.indexOf('WEB-16') >= 0 && design.indexOf('WEB-17') >= 0 &&
+		design.indexOf('WEB-18') >= 0);
 });
 
 if (failed) {

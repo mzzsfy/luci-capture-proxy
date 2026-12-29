@@ -1,4 +1,4 @@
-// Package mcp 提供只读 flow 分析用的 MCP 端点。
+// Package mcp 提供只读抓包分析用的 MCP 端点。
 package mcp
 
 import (
@@ -42,15 +42,17 @@ type Access struct {
 type Flows interface {
 	ListFlows(query flow.Query) ([]flow.Summary, error)
 	GetFlow(id string) (flow.Flow, error)
+	FlowStats(ctx context.Context, query flow.Query) (flow.Stats, error)
 }
 
 // Options 是启动 MCP 端点的依赖与初始访问配置。
 type Options struct {
-	Listen  string
-	Token   string
-	Version string
-	Flows   Flows
-	Logger  *slog.Logger
+	Listen   string
+	Token    string
+	Version  string
+	Flows    Flows
+	Analysis Analysis
+	Logger   *slog.Logger
 }
 
 // Server 是单个 MCP HTTP 监听的生命周期与访问控制。
@@ -60,6 +62,7 @@ type Server struct {
 	http     *http.Server
 	done     chan struct{}
 	flows    Flows
+	analysis Analysis
 	logger   *slog.Logger
 	access   atomic.Pointer[Access]
 
@@ -71,6 +74,9 @@ type Server struct {
 func Start(opts Options) (*Server, error) {
 	if opts.Flows == nil {
 		return nil, errors.New("MCP 缺少 flow 查询依赖")
+	}
+	if opts.Analysis == nil {
+		return nil, errors.New("MCP 缺少分析查询依赖")
 	}
 	if opts.Token == "" {
 		return nil, errors.New("MCP 令牌不能为空")
@@ -85,27 +91,63 @@ func Start(opts Options) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	emptySchema, err := emptyInputSchema()
+	if err != nil {
+		return nil, err
+	}
+	diagnoseSchema, err := diagnoseToolInputSchema()
+	if err != nil {
+		return nil, err
+	}
 
 	sdkServer := sdk.NewServer(
 		&sdk.Implementation{Name: serverImplementation, Version: opts.Version},
-		&sdk.ServerOptions{Instructions: flowToolInstructions, Logger: opts.Logger},
+		&sdk.ServerOptions{Instructions: serverInstructions, Logger: opts.Logger},
 	)
 	server := &Server{
-		listen: opts.Listen,
-		flows:  opts.Flows,
-		logger: opts.Logger,
-		done:   make(chan struct{}),
+		listen:   opts.Listen,
+		flows:    opts.Flows,
+		analysis: opts.Analysis,
+		logger:   opts.Logger,
+		done:     make(chan struct{}),
 	}
 	server.UpdateAccess(Access{Enabled: true, Listen: opts.Listen, Token: opts.Token})
 	sdk.AddTool(sdkServer, &sdk.Tool{
 		Name:        flowToolName,
 		Description: flowToolDescription(),
 		InputSchema: inputSchema,
-		Annotations: &sdk.ToolAnnotations{
-			ReadOnlyHint:   true,
-			IdempotentHint: true,
-		},
+		Annotations: readOnlyAnnotations(),
 	}, server.handleFlows)
+	sdk.AddTool(sdkServer, &sdk.Tool{
+		Name:        statusToolName,
+		Description: statusToolDescription(),
+		InputSchema: emptySchema,
+		Annotations: readOnlyAnnotations(),
+	}, server.handleStatus)
+	sdk.AddTool(sdkServer, &sdk.Tool{
+		Name:        devicesToolName,
+		Description: devicesToolDescription(),
+		InputSchema: emptySchema,
+		Annotations: readOnlyAnnotations(),
+	}, server.handleDevices)
+	sdk.AddTool(sdkServer, &sdk.Tool{
+		Name:        clientsToolName,
+		Description: clientsToolDescription(),
+		InputSchema: emptySchema,
+		Annotations: readOnlyAnnotations(),
+	}, server.handleClients)
+	sdk.AddTool(sdkServer, &sdk.Tool{
+		Name:        pluginsToolName,
+		Description: pluginsToolDescription(),
+		InputSchema: emptySchema,
+		Annotations: readOnlyAnnotations(),
+	}, server.handlePlugins)
+	sdk.AddTool(sdkServer, &sdk.Tool{
+		Name:        diagnoseToolName,
+		Description: diagnoseToolDescription(),
+		InputSchema: diagnoseSchema,
+		Annotations: readOnlyAnnotations(),
+	}, server.handleDiagnose)
 
 	streamable := sdk.NewStreamableHTTPHandler(
 		func(*http.Request) *sdk.Server { return sdkServer },

@@ -259,7 +259,7 @@ func (m *Manager) Start() error {
 	if m.systemRoots, err = x509.SystemCertPool(); err != nil {
 		return fmt.Errorf("读取系统根证书: %w", err)
 	}
-	if m.plugins, err = loadPluginCatalog(m.opts.PluginDataDir); err != nil {
+	if m.plugins, err = loadPluginCatalog(m.opts.PluginDataDir, m.logger); err != nil {
 		return err
 	}
 	state, err := m.buildRuntimeState(compiled)

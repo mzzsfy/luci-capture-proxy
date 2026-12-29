@@ -1,9 +1,36 @@
 #!/bin/sh
-# rpcd 传统 exec 插件：LuCI 只允许访问基础设置方法。
-# 管理接口由 /usr/bin/capture-proxy rpc --rpcd <method> 读取 stdin 参数并输出
-# {"result": ...} 或 {"error": {"code","message","details"}} 响应包。
+# rpcd 传统 exec 插件：LuCI 只允许访问基础设置和服务启停。
+# 基础设置由 /usr/bin/capture-proxy rpc --rpcd <method> 读取 stdin 参数；
+# 状态查询直接读取 procd 实例；正常启动同步调用 init，停止与残留清理在后台执行，
+# 包装脚本不直接执行 Go CLI。响应沿用
+# {"result": ...} 或 {"error": {"code","message"}} 响应包。
 
 PROG=/usr/bin/capture-proxy
+INIT=/etc/init.d/capture-proxy
+SERVICE_NAME="${INIT##*/}"
+STATE_QUERY_TIMEOUT_SECONDS=5
+
+write_error() {
+	printf '{"error":{"code":"%s","message":"%s"}}\n' "$1" "$2"
+}
+
+read_service_state() {
+	local list manager guard_entry manager_entry
+
+	list="$(ubus -t "$STATE_QUERY_TIMEOUT_SECONDS" call service list "{\"name\":\"$SERVICE_NAME\"}" 2>/dev/null)" || return 1
+	# 校验 JSON 可解析，避免 jsonfilter 缺失或输出异常时把未知状态误当成无实例。
+	printf '%s' "$list" | jsonfilter -e '@' >/dev/null 2>&1 || return 1
+	manager_entry="$(printf '%s' "$list" | jsonfilter -e "@['$SERVICE_NAME'].instances['manager']" 2>/dev/null || true)"
+	guard_entry="$(printf '%s' "$list" | jsonfilter -e "@['$SERVICE_NAME'].instances['guard']" 2>/dev/null || true)"
+	manager="$(printf '%s' "$list" | jsonfilter -e "@['$SERVICE_NAME'].instances['manager'].running" 2>/dev/null || true)"
+	STATE_RUNNING=0
+	STATE_ACTIVE=0
+	case "$manager" in true) STATE_RUNNING=1 ;; esac
+	# running=false 仍可能是 procd 等待重启的实例，active 按实例条目是否存在计算。
+	if [ -n "$manager_entry" ] || [ -n "$guard_entry" ]; then
+		STATE_ACTIVE=1
+	fi
+}
 
 case "$1" in
 list)
@@ -18,7 +45,10 @@ list)
 			"username": "",
 			"password": ""
 		}
-	}
+	},
+	"service_status": {},
+	"service_start": {},
+	"service_stop": {}
 }
 EOF
 	;;
@@ -28,9 +58,63 @@ call)
 		get_basic|apply_basic)
 			exec "$PROG" rpc --rpcd "$method"
 			;;
+		service_status)
+			if [ ! -x "$INIT" ]; then
+				write_error service_unavailable '服务脚本不可用'
+			elif ! read_service_state; then
+				write_error service_unavailable '服务状态查询失败'
+			elif [ "$STATE_RUNNING" = 1 ]; then
+				printf '{"result":{"running":true,"active":true}}\n'
+			elif [ "$STATE_ACTIVE" = 1 ]; then
+				printf '{"result":{"running":false,"active":true}}\n'
+			else
+				printf '{"result":{"running":false,"active":false}}\n'
+			fi
+			;;
+		service_start)
+			if [ ! -x "$INIT" ]; then
+				write_error service_unavailable '服务脚本不可用'
+				exit 0
+			fi
+			if ! read_service_state; then
+				write_error service_unavailable '服务状态查询失败'
+				exit 0
+			fi
+			if [ "$STATE_RUNNING" = 1 ]; then
+				printf '{"result":{"started":true,"already_running":true}}\n'
+				exit 0
+			fi
+			if [ "$STATE_ACTIVE" = 1 ]; then
+				# rpcd 的 exec 插件有执行时限；残留实例由后台清理后再启动，页面轮询等待。
+				( "$INIT" stop >/dev/null 2>&1 </dev/null; "$INIT" start >/dev/null 2>&1 </dev/null ) >/dev/null 2>&1 </dev/null &
+				printf '{"result":{"started":true,"pending":true}}\n'
+				exit 0
+			fi
+			if "$INIT" start >/dev/null 2>&1; then
+				printf '{"result":{"started":true}}\n'
+			else
+				write_error service_start_failed '启动服务失败'
+			fi
+			;;
+		service_stop)
+			if [ ! -x "$INIT" ]; then
+				write_error service_unavailable '服务脚本不可用'
+				exit 0
+			fi
+			if ! read_service_state; then
+				write_error service_unavailable '服务状态查询失败'
+				exit 0
+			fi
+			if [ "$STATE_ACTIVE" = 0 ]; then
+				printf '{"result":{"stopped":true,"already_stopped":true}}\n'
+				exit 0
+			fi
+			# 停止可能超过 rpcd 插件的执行时限；后台执行停止流程，页面轮询运行与残留状态。
+			( "$INIT" stop >/dev/null 2>&1 </dev/null ) >/dev/null 2>&1 </dev/null &
+			printf '{"result":{"stopping":true}}\n'
+			;;
 		*)
-			printf '%s\n' '{"error":{"code":"method_not_found","message":"未知方法"}}'
-			exit 0
+			write_error method_not_found '未知方法'
 			;;
 	esac
 	;;

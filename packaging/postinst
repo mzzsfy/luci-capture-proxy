@@ -3,11 +3,14 @@
 [ -n "${IPKG_INSTROOT}" ] || {
 	rm -f /tmp/luci-indexcache*
 	rm -rf /tmp/luci-modulecache/
+	if [ -x /etc/init.d/capture-proxy ]; then
+		/etc/init.d/capture-proxy running >/dev/null 2>&1 && \
+			/etc/init.d/capture-proxy stop >/dev/null 2>&1 || true
+		/etc/init.d/capture-proxy disable >/dev/null 2>&1 || true
+	fi
 	[ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd reload >/dev/null 2>&1 || true
 }
 
-[ "${IPKG_NO_SCRIPT:-}" = "1" ] && exit 0
-[ -s "${IPKG_INSTROOT}/lib/functions.sh" ] || exit 0
-
-. "${IPKG_INSTROOT}/lib/functions.sh"
-default_postinst "$0" "$@"
+# 不调用 default_postinst：它会对新安装自动 enable 并 start 服务。
+# 本项目由用户通过 LuCI 显式启动，且每次重启后保持关闭。
+exit 0

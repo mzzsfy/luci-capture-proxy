@@ -49,14 +49,19 @@ func connectManagerMCP(t *testing.T, listen, token string) *sdk.ClientSession {
 
 func managerMCPText(t *testing.T, session *sdk.ClientSession, arguments map[string]any) string {
 	t.Helper()
+	return managerMCPTool(t, session, "flows", arguments)
+}
+
+func managerMCPTool(t *testing.T, session *sdk.ClientSession, name string, arguments map[string]any) string {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	result, err := session.CallTool(ctx, &sdk.CallToolParams{Name: "flows", Arguments: arguments})
+	result, err := session.CallTool(ctx, &sdk.CallToolParams{Name: name, Arguments: arguments})
 	if err != nil {
-		t.Fatalf("调用 manager MCP flows: %v", err)
+		t.Fatalf("调用 manager MCP %s: %v", name, err)
 	}
 	if result.IsError {
-		t.Fatalf("manager MCP flows 返回工具错误: %+v", result.Content)
+		t.Fatalf("manager MCP %s 返回工具错误: %+v", name, result.Content)
 	}
 	if len(result.Content) != 1 {
 		t.Fatalf("manager MCP 内容块数 = %d", len(result.Content))

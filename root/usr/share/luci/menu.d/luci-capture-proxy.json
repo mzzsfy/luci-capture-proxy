@@ -1,18 +1,7 @@
 {
-	"admin/capture-proxy": {
+	"admin/services/capture-proxy": {
 		"title": "抓包代理",
 		"order": 60,
-		"action": {
-			"type": "alias",
-			"path": "admin/capture-proxy/basic"
-		},
-		"depends": {
-			"acl": [ "luci-capture-proxy" ]
-		}
-	},
-	"admin/capture-proxy/basic": {
-		"title": "基础设置",
-		"order": 10,
 		"action": {
 			"type": "view",
 			"path": "capture-proxy/basic"

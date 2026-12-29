@@ -22,13 +22,17 @@ import (
 const testToken = "test-token-0123456789abcdef"
 
 type fakeFlows struct {
-	mu        sync.Mutex
-	summaries []flow.Summary
-	detail    flow.Flow
-	listErr   error
-	getErr    error
-	queries   []flow.Query
-	getIDs    []string
+	mu           sync.Mutex
+	summaries    []flow.Summary
+	detail       flow.Flow
+	stats        flow.Stats
+	listErr      error
+	getErr       error
+	statsErr     error
+	queries      []flow.Query
+	getIDs       []string
+	statsQueries []flow.Query
+	statsCtxs    []context.Context
 }
 
 func (f *fakeFlows) ListFlows(query flow.Query) ([]flow.Summary, error) {
@@ -51,6 +55,60 @@ func (f *fakeFlows) GetFlow(id string) (flow.Flow, error) {
 	return f.detail, nil
 }
 
+func (f *fakeFlows) FlowStats(ctx context.Context, query flow.Query) (flow.Stats, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.statsQueries = append(f.statsQueries, query)
+	f.statsCtxs = append(f.statsCtxs, ctx)
+	if f.statsErr != nil {
+		return flow.Stats{}, f.statsErr
+	}
+	return f.stats, nil
+}
+
+type fakeAnalysis struct {
+	mu               sync.Mutex
+	overview         Overview
+	clients          []Client
+	diagnose         DiagnoseResult
+	overviewErr      error
+	clientsErr       error
+	diagnoseErr      error
+	overviewCalls    int
+	clientsCalls     int
+	diagnoseRequests []DiagnoseRequest
+}
+
+func (f *fakeAnalysis) Overview(ctx context.Context) (Overview, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.overviewCalls++
+	if f.overviewErr != nil {
+		return Overview{}, f.overviewErr
+	}
+	return f.overview, nil
+}
+
+func (f *fakeAnalysis) Clients(ctx context.Context) ([]Client, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.clientsCalls++
+	if f.clientsErr != nil {
+		return nil, f.clientsErr
+	}
+	return f.clients, nil
+}
+
+func (f *fakeAnalysis) Diagnose(ctx context.Context, request DiagnoseRequest) (DiagnoseResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.diagnoseRequests = append(f.diagnoseRequests, request)
+	if f.diagnoseErr != nil {
+		return DiagnoseResult{}, f.diagnoseErr
+	}
+	return f.diagnose, nil
+}
+
 func (f *fakeFlows) setDetail(detail flow.Flow) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -63,12 +121,18 @@ func testLogger() *slog.Logger {
 
 func startTestServer(t *testing.T, flows Flows) *Server {
 	t.Helper()
+	return startTestServerWithAnalysis(t, flows, &fakeAnalysis{})
+}
+
+func startTestServerWithAnalysis(t *testing.T, flows Flows, analysis Analysis) *Server {
+	t.Helper()
 	server, err := Start(Options{
-		Listen:  "127.0.0.1:0",
-		Token:   testToken,
-		Version: "test",
-		Flows:   flows,
-		Logger:  testLogger(),
+		Listen:   "127.0.0.1:0",
+		Token:    testToken,
+		Version:  "test",
+		Flows:    flows,
+		Analysis: analysis,
+		Logger:   testLogger(),
 	})
 	if err != nil {
 		t.Fatalf("启动 MCP server: %v", err)
@@ -156,11 +220,16 @@ func toolText(t *testing.T, result *sdk.CallToolResult) string {
 
 func callTool(t *testing.T, session *sdk.ClientSession, arguments map[string]any) *sdk.CallToolResult {
 	t.Helper()
+	return callNamedTool(t, session, flowToolName, arguments)
+}
+
+func callNamedTool(t *testing.T, session *sdk.ClientSession, name string, arguments map[string]any) *sdk.CallToolResult {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	result, err := session.CallTool(ctx, &sdk.CallToolParams{Name: flowToolName, Arguments: arguments})
+	result, err := session.CallTool(ctx, &sdk.CallToolParams{Name: name, Arguments: arguments})
 	if err != nil {
-		t.Fatalf("调用工具: %v", err)
+		t.Fatalf("调用工具 %s: %v", name, err)
 	}
 	return result
 }
@@ -244,7 +313,7 @@ func TestServer_HTTPBoundaries(t *testing.T) {
 	}
 }
 
-func TestServer_ExposesSingleReadOnlyFlowTool(t *testing.T) {
+func TestServer_ExposesSixReadOnlyTools(t *testing.T) {
 	// Given 一个 MCP 会话
 	server := startTestServer(t, &fakeFlows{})
 	session := connectTestClient(t, server, testToken)
@@ -257,26 +326,44 @@ func TestServer_ExposesSingleReadOnlyFlowTool(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Then 只暴露一个只读且幂等的 flows 工具
-	if len(list.Tools) != 1 {
+	// Then 只暴露六个只读且幂等的分析工具
+	wantNames := []string{flowToolName, statusToolName, devicesToolName, clientsToolName, pluginsToolName, diagnoseToolName}
+	if len(list.Tools) != len(wantNames) {
 		t.Fatalf("工具数量 = %d", len(list.Tools))
 	}
-	tool := list.Tools[0]
-	if tool.Name != flowToolName {
-		t.Fatalf("工具名 = %q", tool.Name)
+	tools := make(map[string]*sdk.Tool, len(list.Tools))
+	for _, tool := range list.Tools {
+		tools[tool.Name] = tool
 	}
-	if tool.Annotations == nil || !tool.Annotations.ReadOnlyHint || !tool.Annotations.IdempotentHint {
-		t.Fatalf("工具注解 = %+v", tool.Annotations)
+	for _, name := range wantNames {
+		tool, ok := tools[name]
+		if !ok {
+			t.Fatalf("缺少工具 %q", name)
+		}
+		if tool.Annotations == nil || !tool.Annotations.ReadOnlyHint || !tool.Annotations.IdempotentHint {
+			t.Fatalf("工具 %s 注解 = %+v", name, tool.Annotations)
+		}
+		if !strings.Contains(tool.Description, "只读") {
+			t.Fatalf("工具 %s 描述未声明只读: %q", name, tool.Description)
+		}
 	}
+
+	// And Instructions 覆盖工具用途与只读边界
+	initializeResult := session.InitializeResult()
+	if initializeResult == nil ||
+		!strings.Contains(initializeResult.Instructions, "只读") ||
+		!strings.Contains(initializeResult.Instructions, "diagnose") {
+		t.Fatalf("服务 Instructions = %+v", initializeResult)
+	}
+
+	// And flows 工具声明三种动作、完整过滤字段与协议枚举
+	tool := tools[flowToolName]
 	if !strings.Contains(tool.Description, "只读") || !strings.Contains(tool.Description, "list") || !strings.Contains(tool.Description, "get") {
 		t.Fatalf("工具描述 = %q", tool.Description)
 	}
 	schema, err := json.Marshal(tool.InputSchema)
 	if err != nil {
 		t.Fatal(err)
-	}
-	if !strings.Contains(string(schema), `"action"`) || !strings.Contains(string(schema), `"id"`) {
-		t.Fatalf("工具 schema = %s", schema)
 	}
 	var schemaBody struct {
 		Properties map[string]struct {
@@ -287,8 +374,53 @@ func TestServer_ExposesSingleReadOnlyFlowTool(t *testing.T) {
 		t.Fatalf("解析工具 schema: %v", err)
 	}
 	action := schemaBody.Properties["action"]
-	if len(action.Enum) != 2 || action.Enum[0] != flowActionList || action.Enum[1] != flowActionGet {
+	if len(action.Enum) != 3 || action.Enum[0] != flowActionList || action.Enum[1] != flowActionGet || action.Enum[2] != flowActionStats {
 		t.Fatalf("action 枚举 = %v", action.Enum)
+	}
+	protocol := schemaBody.Properties["protocol"]
+	if len(protocol.Enum) != 3 ||
+		protocol.Enum[0] != string(flow.ProtocolHTTP1) ||
+		protocol.Enum[1] != string(flow.ProtocolH2) ||
+		protocol.Enum[2] != string(flow.ProtocolWebSocket) {
+		t.Fatalf("protocol 枚举 = %v", protocol.Enum)
+	}
+	for _, field := range []string{
+		"action", "id", "device_mac", "host", "upstream", "method", "protocol",
+		"status", "keyword", "since", "until", "offset", "limit", "body_bytes",
+	} {
+		if _, ok := schemaBody.Properties[field]; !ok {
+			t.Fatalf("flows schema 缺少字段 %q: %s", field, schema)
+		}
+	}
+
+	// And diagnose 必填输入与可选输入可从 schema 发现
+	diagnoseSchema, err := json.Marshal(tools[diagnoseToolName].InputSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var diagnoseBody struct {
+		Required   []string                   `json:"required"`
+		Properties map[string]json.RawMessage `json:"properties"`
+	}
+	if err := json.Unmarshal(diagnoseSchema, &diagnoseBody); err != nil {
+		t.Fatal(err)
+	}
+	required := make(map[string]bool, len(diagnoseBody.Required))
+	for _, field := range diagnoseBody.Required {
+		required[field] = true
+	}
+	for _, field := range []string{"device_mac", "destination_ip", "port"} {
+		if !required[field] {
+			t.Fatalf("diagnose schema 缺少必填字段 %q: %s", field, diagnoseSchema)
+		}
+	}
+	for _, field := range []string{"sni", "host", "method", "alpn", "ech"} {
+		if _, ok := diagnoseBody.Properties[field]; !ok {
+			t.Fatalf("diagnose schema 缺少字段 %q: %s", field, diagnoseSchema)
+		}
+		if required[field] {
+			t.Fatalf("diagnose 字段 %q 不应为必填: %s", field, diagnoseSchema)
+		}
 	}
 }
 
@@ -323,6 +455,10 @@ func TestServer_FlowsListForwardsQueryAndDefaultLimit(t *testing.T) {
 		"device_mac": "AA:BB:CC:DD:EE:01",
 		"host":       "Example.COM",
 		"upstream":   "proxy",
+		"method":     "POST",
+		"protocol":   "h2",
+		"status":     "2xx",
+		"keyword":    "api",
 		"since":      "2026-01-02T03:04:05Z",
 		"until":      "2026-01-02T04:00:00Z",
 		"offset":     2,
@@ -332,7 +468,8 @@ func TestServer_FlowsListForwardsQueryAndDefaultLimit(t *testing.T) {
 		t.Fatalf("带过滤 list 返回错误: %s", toolText(t, result))
 	}
 	query := fake.queries[len(fake.queries)-1]
-	if query.DeviceMAC != "AA:BB:CC:DD:EE:01" || query.Host != "Example.COM" || query.Upstream != "proxy" {
+	if query.DeviceMAC != "AA:BB:CC:DD:EE:01" || query.Host != "Example.COM" || query.Upstream != "proxy" ||
+		query.Method != "POST" || query.Protocol != flow.ProtocolH2 || query.Status != "2xx" || query.Keyword != "api" {
 		t.Fatalf("过滤条件 = %+v", query)
 	}
 	if query.Offset != 2 || query.Limit != 5 {
@@ -786,6 +923,8 @@ func TestServer_FlowsToolErrors(t *testing.T) {
 		{name: "list limit 非正数", arguments: map[string]any{"action": flowActionList, "limit": 0}, contains: "limit"},
 		{name: "list since 非 RFC3339", arguments: map[string]any{"action": flowActionList, "since": "yesterday"}, contains: "since"},
 		{name: "list until 非 RFC3339", arguments: map[string]any{"action": flowActionList, "until": "tomorrow"}, contains: "until"},
+		{name: "get 携带 offset", arguments: map[string]any{"action": flowActionGet, "id": "x", "offset": 1}, contains: "offset"},
+		{name: "get 携带 limit", arguments: map[string]any{"action": flowActionGet, "id": "x", "limit": 0}, contains: "limit"},
 		{name: "get 透传不存在错误", arguments: map[string]any{"action": flowActionGet, "id": "missing"}, contains: "不存在"},
 	}
 	for _, tt := range tests {
@@ -919,11 +1058,12 @@ func TestServer_UpdateAccessRevokesImmediately(t *testing.T) {
 func TestServer_CloseReleasesListener(t *testing.T) {
 	// Given 一个监听随机端口的服务
 	first, err := Start(Options{
-		Listen:  "127.0.0.1:0",
-		Token:   testToken,
-		Version: "test",
-		Flows:   &fakeFlows{},
-		Logger:  testLogger(),
+		Listen:   "127.0.0.1:0",
+		Token:    testToken,
+		Version:  "test",
+		Flows:    &fakeFlows{},
+		Analysis: &fakeAnalysis{},
+		Logger:   testLogger(),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -939,11 +1079,12 @@ func TestServer_CloseReleasesListener(t *testing.T) {
 
 	// Then 相同地址可再次绑定
 	second, err := Start(Options{
-		Listen:  address,
-		Token:   testToken,
-		Version: "test",
-		Flows:   &fakeFlows{},
-		Logger:  testLogger(),
+		Listen:   address,
+		Token:    testToken,
+		Version:  "test",
+		Flows:    &fakeFlows{},
+		Analysis: &fakeAnalysis{},
+		Logger:   testLogger(),
 	})
 	if err != nil {
 		t.Fatalf("重新绑定已释放地址: %v", err)
@@ -953,4 +1094,37 @@ func TestServer_CloseReleasesListener(t *testing.T) {
 		defer closeCancel()
 		_ = second.Close(closeCtx)
 	}()
+}
+
+func TestStart_RequiresFlowAndAnalysisDependencies(t *testing.T) {
+	tests := []struct {
+		name     string
+		options  Options
+		contains string
+	}{
+		{
+			name:     "缺少 flow 查询依赖",
+			options:  Options{Listen: "127.0.0.1:0", Token: testToken, Analysis: &fakeAnalysis{}},
+			contains: "flow",
+		},
+		{
+			name:     "缺少分析查询依赖",
+			options:  Options{Listen: "127.0.0.1:0", Token: testToken, Flows: &fakeFlows{}},
+			contains: "分析",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server, err := Start(tt.options)
+			if err == nil {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_ = server.Close(ctx)
+				t.Fatal("期望启动失败")
+			}
+			if !strings.Contains(err.Error(), tt.contains) {
+				t.Fatalf("错误 = %q，期望包含 %q", err.Error(), tt.contains)
+			}
+		})
+	}
 }

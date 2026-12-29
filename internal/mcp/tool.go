@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -19,8 +20,9 @@ import (
 const (
 	flowToolName = "flows"
 
-	flowActionList = "list"
-	flowActionGet  = "get"
+	flowActionList  = "list"
+	flowActionGet   = "get"
+	flowActionStats = "stats"
 
 	defaultFlowListLimit = 20
 	defaultBodyBytes     = 16 << 10
@@ -49,16 +51,20 @@ const (
 	utf8F4SecondMax      = 0x8F
 )
 
-const flowToolInstructions = "只读抓包分析。先用 flows 的 list 动作定位 flow，再用 get 按 id 读取头、正文样本与协议内容；不要请求不需要的正文。"
+const serverInstructions = "只读抓包分析。flows 用于检索、查看与汇总已捕获请求；status、devices、clients、plugins 提供服务、设备、客户端与插件概览；diagnose 仅按当前配置本地模拟连接路径。所有工具只读，不提供抓包、配置、证书或脚本写操作；diagnose 不访问网络、不做 DNS 查询或连接测试。不要请求不需要的正文。"
 
 type flowToolInput struct {
-	Action    string `json:"action" jsonschema:"动作：list 查看最近 flow 摘要；get 按 id 查看单条 flow 的头、正文样本与协议内容"`
+	Action    string `json:"action" jsonschema:"动作：list 查看最近 flow 摘要；get 按 id 查看单条 flow 的头、正文样本与协议内容；stats 汇总匹配 flow"`
 	ID        string `json:"id,omitempty" jsonschema:"get 必填：flow id"`
-	DeviceMAC string `json:"device_mac,omitempty" jsonschema:"list 可选：设备 MAC，忽略大小写并精确匹配"`
-	Host      string `json:"host,omitempty" jsonschema:"list 可选：Host，忽略大小写并精确匹配"`
-	Upstream  string `json:"upstream,omitempty" jsonschema:"list 可选：上游名称，精确匹配"`
-	Since     string `json:"since,omitempty" jsonschema:"list 可选：RFC3339 起始时间，包含边界"`
-	Until     string `json:"until,omitempty" jsonschema:"list 可选：RFC3339 结束时间，不包含边界"`
+	DeviceMAC string `json:"device_mac,omitempty" jsonschema:"list/stats 可选：设备 MAC，忽略大小写并精确匹配"`
+	Host      string `json:"host,omitempty" jsonschema:"list/stats 可选：Host，忽略大小写并精确匹配"`
+	Upstream  string `json:"upstream,omitempty" jsonschema:"list/stats 可选：上游名称，精确匹配"`
+	Method    string `json:"method,omitempty" jsonschema:"list/stats 可选：HTTP 方法，忽略大小写并精确匹配"`
+	Protocol  string `json:"protocol,omitempty" jsonschema:"list/stats 可选：协议，http1、h2 或 websocket"`
+	Status    string `json:"status,omitempty" jsonschema:"list/stats 可选：状态码、状态类别（如 2xx）、error 或 failed"`
+	Keyword   string `json:"keyword,omitempty" jsonschema:"list/stats 可选：搜索 Host 与 Path 的关键字"`
+	Since     string `json:"since,omitempty" jsonschema:"list/stats 可选：RFC3339 起始时间，包含边界"`
+	Until     string `json:"until,omitempty" jsonschema:"list/stats 可选：RFC3339 结束时间，不包含边界"`
 	Offset    int    `json:"offset,omitempty" jsonschema:"list 可选：跳过条数，默认 0"`
 	Limit     *int   `json:"limit,omitempty" jsonschema:"list 可选：返回条数；未提供时使用较小的默认值，最大值沿用管理面限制"`
 	BodyBytes *int   `json:"body_bytes,omitempty" jsonschema:"get 可选：请求与响应各自返回的正文文本字节上限，协议内容合计共用同一预算；仅返回可读文本，压缩或二进制正文不返回内容"`
@@ -70,6 +76,10 @@ type flowListResult struct {
 
 type flowGetResult struct {
 	Flow flowDetail `json:"flow"`
+}
+
+type flowStatsResult struct {
+	Stats flow.Stats `json:"stats"`
 }
 
 type flowDetail struct {
@@ -99,7 +109,7 @@ type protocolContentView struct {
 
 func flowToolDescription() string {
 	return fmt.Sprintf(
-		"只读分析已捕获的请求。action=list 返回最近 flow 摘要，默认 %d 条，可按设备 MAC、Host、上游与时间过滤，并用 offset/limit 翻页；action=get 按 id 返回单条 flow 的头、路由、正文样本与协议内容（如 WebSocket/SSE），默认请求与响应各自、协议内容合计最多 %d 字节可读文本，可用 body_bytes 调整。压缩或二进制正文只报告样本长度，不返回内容。该工具不会修改配置、flow 或捕获状态。",
+		"只读分析已捕获的请求。action=list 返回最近 flow 摘要，默认 %d 条，可按设备 MAC、Host、上游、方法、协议、状态、关键字与时间过滤，并用 offset/limit 翻页；action=get 按 id 返回单条 flow 的头、路由、正文样本与协议内容（如 WebSocket/SSE），默认请求与响应各自、协议内容合计最多 %d 字节可读文本，可用 body_bytes 调整；action=stats 按相同过滤条件汇总全部匹配 flow，不分页且不接受 offset/limit。压缩或二进制正文只报告样本长度，不返回内容。该工具不会修改配置、flow 或捕获状态。",
 		defaultFlowListLimit,
 		defaultBodyBytes,
 	)
@@ -114,7 +124,16 @@ func flowToolInputSchema() (*jsonschema.Schema, error) {
 	if !ok {
 		return nil, fmt.Errorf("flows 工具 schema 缺少 action")
 	}
-	action.Enum = []any{flowActionList, flowActionGet}
+	action.Enum = []any{flowActionList, flowActionGet, flowActionStats}
+	protocol, ok := schema.Properties["protocol"]
+	if !ok {
+		return nil, fmt.Errorf("flows 工具 schema 缺少 protocol")
+	}
+	protocol.Enum = []any{
+		string(flow.ProtocolHTTP1),
+		string(flow.ProtocolH2),
+		string(flow.ProtocolWebSocket),
+	}
 	return schema, nil
 }
 
@@ -135,8 +154,14 @@ func (s *Server) handleFlows(ctx context.Context, _ *sdk.CallToolRequest, input 
 			return nil, nil, err
 		}
 		return jsonToolResult(result)
+	case flowActionStats:
+		result, err := s.statsFlows(ctx, input)
+		if err != nil {
+			return nil, nil, err
+		}
+		return jsonToolResult(result)
 	default:
-		return nil, nil, fmt.Errorf("action 必须为 %q 或 %q", flowActionList, flowActionGet)
+		return nil, nil, fmt.Errorf("action 必须为 %q、%q 或 %q", flowActionList, flowActionGet, flowActionStats)
 	}
 }
 
@@ -144,27 +169,16 @@ func (s *Server) listFlows(input flowToolInput) (flowListResult, error) {
 	if input.Limit != nil && *input.Limit <= 0 {
 		return flowListResult{}, fmt.Errorf("limit 必须为正整数")
 	}
-	since, err := parseFlowTime("since", input.Since)
+	query, err := flowQuery(input)
 	if err != nil {
 		return flowListResult{}, err
 	}
-	until, err := parseFlowTime("until", input.Until)
-	if err != nil {
-		return flowListResult{}, err
-	}
-	limit := defaultFlowListLimit
+	query.Offset = input.Offset
+	query.Limit = defaultFlowListLimit
 	if input.Limit != nil {
-		limit = *input.Limit
+		query.Limit = *input.Limit
 	}
-	flows, err := s.flows.ListFlows(flow.Query{
-		DeviceMAC: input.DeviceMAC,
-		Host:      input.Host,
-		Upstream:  input.Upstream,
-		Since:     since,
-		Until:     until,
-		Offset:    input.Offset,
-		Limit:     limit,
-	})
+	flows, err := s.flows.ListFlows(query)
 	if err != nil {
 		return flowListResult{}, err
 	}
@@ -174,7 +188,50 @@ func (s *Server) listFlows(input flowToolInput) (flowListResult, error) {
 	return flowListResult{Flows: flows}, nil
 }
 
+func (s *Server) statsFlows(ctx context.Context, input flowToolInput) (flowStatsResult, error) {
+	if input.Offset != 0 || input.Limit != nil {
+		return flowStatsResult{}, errors.New("stats 不支持 offset 或 limit 分页")
+	}
+	query, err := flowQuery(input)
+	if err != nil {
+		return flowStatsResult{}, err
+	}
+	stats, err := s.flows.FlowStats(ctx, query)
+	if err != nil {
+		return flowStatsResult{}, err
+	}
+	if stats.Statuses == nil {
+		stats.Statuses = map[string]int64{}
+	}
+	return flowStatsResult{Stats: stats}, nil
+}
+
+func flowQuery(input flowToolInput) (flow.Query, error) {
+	since, err := parseFlowTime("since", input.Since)
+	if err != nil {
+		return flow.Query{}, err
+	}
+	until, err := parseFlowTime("until", input.Until)
+	if err != nil {
+		return flow.Query{}, err
+	}
+	return flow.Query{
+		DeviceMAC: input.DeviceMAC,
+		Host:      input.Host,
+		Upstream:  input.Upstream,
+		Method:    input.Method,
+		Protocol:  flow.Protocol(input.Protocol),
+		Status:    input.Status,
+		Keyword:   input.Keyword,
+		Since:     since,
+		Until:     until,
+	}, nil
+}
+
 func (s *Server) getFlow(input flowToolInput) (flowGetResult, error) {
+	if input.Offset != 0 || input.Limit != nil {
+		return flowGetResult{}, errors.New("get 不支持 offset 或 limit 分页")
+	}
 	id := strings.TrimSpace(input.ID)
 	if id == "" {
 		return flowGetResult{}, fmt.Errorf("id 必填")

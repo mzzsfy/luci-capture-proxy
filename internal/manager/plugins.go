@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/netip"
 	"os"
@@ -19,6 +20,8 @@ import (
 	"github.com/mzzsfy/luci-capture-proxy/internal/proxy"
 	"github.com/mzzsfy/luci-capture-proxy/internal/tlsverify"
 )
+
+const pluginInitializationFailedReason = "插件初始化失败"
 
 type pluginDataMeta struct {
 	Version string `json:"version"`
@@ -78,7 +81,7 @@ func (u *verifierUpgrader) Handshake(ctx context.Context, raw net.Conn, host str
 	return conn, nil
 }
 
-func loadPluginCatalog(dataDir string) (*pluginCatalog, error) {
+func loadPluginCatalog(dataDir string, logger *slog.Logger) (*pluginCatalog, error) {
 	definitions := make(map[string]plugin.Definition)
 	for _, definition := range pluginregistry.Definitions() {
 		if err := definition.Validate(); err != nil {
@@ -111,7 +114,7 @@ func loadPluginCatalog(dataDir string) (*pluginCatalog, error) {
 		default:
 			if _, err := entry.definition.Build(nil, dataDir); err != nil {
 				entry.info.Available = false
-				entry.reason = err.Error()
+				entry.reason = pluginInitializationFailureReason(info.ID, err, logger)
 			}
 		}
 		catalog.entries[info.ID] = entry
@@ -126,6 +129,13 @@ func pluginUnavailableReason(buildTag string) string {
 		return "当前二进制未编译该插件"
 	}
 	return fmt.Sprintf("当前二进制未编译该插件（需要 build tag %s）", buildTag)
+}
+
+func pluginInitializationFailureReason(pluginID string, err error, logger *slog.Logger) string {
+	if logger != nil {
+		logger.Warn("插件初始化失败", "plugin", pluginID, "error", err)
+	}
+	return pluginInitializationFailedReason
 }
 
 func readPluginDataMeta(path string) (pluginDataMeta, error) {

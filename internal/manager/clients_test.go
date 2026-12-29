@@ -1,6 +1,11 @@
 package manager
 
 import (
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -57,5 +62,40 @@ func TestMergeClients_CombinesAndMarksConfigured(t *testing.T) {
 	}
 	if clients[1].IP != "192.168.1.11" || clients[1].Hostname != "" {
 		t.Fatalf("ARP 客户端 = %+v", clients[1])
+	}
+}
+
+func TestClientReadErrorHidesSourcePath(t *testing.T) {
+	var logs strings.Builder
+	raw := &os.PathError{Op: "open", Path: "/var/run/dhcp.leases", Err: errors.New("permission denied")}
+
+	err := clientReadError(slog.New(slog.NewTextHandler(&logs, nil)), "读取 DHCP 租约", raw)
+
+	if err == nil || err.Error() != "读取 DHCP 租约失败" || strings.Contains(err.Error(), raw.Path) {
+		t.Fatalf("客户端读取错误 = %v", err)
+	}
+	if !strings.Contains(logs.String(), raw.Path) {
+		t.Fatalf("客户端读取日志缺少原始错误: %s", logs.String())
+	}
+}
+
+func TestListClientsSanitizesReadFailure(t *testing.T) {
+	dir := t.TempDir()
+	var logs strings.Builder
+
+	_, err := listClients(map[string]bool{}, dir, filepath.Join(dir, "arp"), time.Unix(1000, 0), slog.New(slog.NewJSONHandler(&logs, nil)))
+
+	if err == nil || strings.Contains(err.Error(), dir) {
+		t.Fatalf("客户端读取错误 = %v", err)
+	}
+	var record struct {
+		Message string `json:"msg"`
+		Error   string `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(logs.String())), &record); err != nil {
+		t.Fatalf("解析客户端读取日志: %v: %s", err, logs.String())
+	}
+	if record.Message != "读取 DHCP 租约失败" || !strings.Contains(record.Error, dir) {
+		t.Fatalf("客户端读取日志缺少原始错误: %+v", record)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"io"
+	"log/slog"
 	"os"
 	"sort"
 	"strconv"
@@ -48,25 +49,36 @@ func (m *Manager) ListClients() ([]Client, error) {
 			configured[device.MAC] = true
 		}
 	}
-	leaseFile, err := os.Open(dhcpLeasePath)
+	return listClients(configured, dhcpLeasePath, arpTablePath, m.now(), m.logger)
+}
+
+func listClients(configured map[string]bool, leasePath, arpPath string, now time.Time, logger *slog.Logger) ([]Client, error) {
+	leaseFile, err := os.Open(leasePath)
 	leases := make([]leaseRecord, 0)
 	if err == nil {
-		leases, err = parseLeases(leaseFile, m.now())
+		leases, err = parseLeases(leaseFile, now)
 		_ = leaseFile.Close()
 	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
+		return nil, clientReadError(logger, "读取 DHCP 租约", err)
 	}
-	arpFile, err := os.Open(arpTablePath)
+	arpFile, err := os.Open(arpPath)
 	arp := make([]arpRecord, 0)
 	if err == nil {
 		arp, err = parseARP(arpFile)
 		_ = arpFile.Close()
 	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
+		return nil, clientReadError(logger, "读取 ARP 邻居表", err)
 	}
 	return mergeClients(leases, arp, configured), nil
+}
+
+func clientReadError(logger *slog.Logger, source string, err error) error {
+	if logger != nil {
+		logger.Warn(source+"失败", "error", err)
+	}
+	return errors.New(source + "失败")
 }
 
 func parseLeases(reader io.Reader, now time.Time) ([]leaseRecord, error) {
