@@ -2551,6 +2551,8 @@ await test('FLOW-09 勾选两条请求后读取详情并展示基本信息与头
 	checkCompare(root, 'cmp-a');
 	assert.equal(findButtonByText(root, '对比所选（1/2）').disabled, true);
 	checkCompare(root, 'cmp-b');
+	assert.ok(compareBox(root, 'cmp-a').getAttribute('aria-label').includes('cmp-a'));
+	assert.ok(compareBox(root, 'cmp-b').getAttribute('aria-label').includes('cmp-b'));
 	const button = findButtonByText(root, '对比所选（2/2）');
 	assert.equal(button.disabled, false);
 	click(button);
@@ -2844,6 +2846,28 @@ await test('FLOW-09 长差异限制展示行数与单行长度并明确提示', 
 	click(findButtonByText(longLine.root, '对比所选（2/2）'));
 	await settle(3);
 	assert.ok(textOf(lineModals[0].content).includes('…（本行已截断）'));
+});
+
+await test('FLOW-09 自动刷新保留当前页已选请求并恢复表格位置', async function() {
+	const flows = [ makeLightFlow('keep-a'), makeLightFlow('keep-b'), makeLightFlow('keep-c') ];
+	const reordered = [ flows[1], flows[0], flows[2] ];
+	const { env, root } = comparePage(flows, {
+		list_flows: () => ({ result: { flows: reordered } })
+	});
+	checkCompare(root, 'keep-a');
+	checkCompare(root, 'keep-b');
+	const table = root.querySelector('.cp-table-scroll.cp-flow-table');
+	assert.ok(table);
+	table.scrollLeft = 180;
+	click(findButtonByText(root, '自动刷新'));
+	env.timers.runNext();
+	await settle(3);
+	assert.equal(compareBox(root, 'keep-a').checked, true);
+	assert.equal(compareBox(root, 'keep-b').checked, true);
+	assert.equal(compareBox(root, 'keep-c').checked, false);
+	assert.equal(findButtonByText(root, '对比所选（2/2）').disabled, false);
+	assert.equal(root.querySelector('.cp-table-scroll.cp-flow-table').scrollLeft, 180);
+	click(findButtonByText(root, '暂停刷新'));
 });
 
 // WEB-06、WEB-13：详情请求与页面、会话变更交错。
