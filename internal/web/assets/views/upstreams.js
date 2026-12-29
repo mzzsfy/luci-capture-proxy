@@ -1,8 +1,9 @@
 'use strict';
-'require view';
-'require ui';
-'require dom';
-'require view.capture-proxy.common as common';
+(function(CP) {
+
+var E = CP.dom.el;
+var dom = CP.dom;
+var common = CP.common;
 
 var ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
@@ -48,7 +49,7 @@ function throwIf(condition, message) {
 		throw new Error(message);
 }
 
-return view.extend({
+CP.views.define('upstreams', {
 	load: function() {
 		return this.fetch().catch(function(err) {
 			err = common.normalizeError(err);
@@ -57,11 +58,7 @@ return view.extend({
 		});
 	},
 
-	fetch: function() {
-		return Promise.all([ common.call('status', {}), common.getConfig() ]).then(function(res) {
-			return { status: res[0], config: res[1].config, revision: res[1].revision };
-		});
-	},
+	fetch: common.getConfig,
 
 	refresh: function() {
 		var self = this;
@@ -74,7 +71,6 @@ return view.extend({
 	},
 
 	render: function(data) {
-		common.ensureStyle();
 		this.root = E('div', { 'class': 'capture-proxy-page' });
 
 		if (data.error) {
@@ -765,3 +761,4 @@ return view.extend({
 		]);
 	}
 });
+})(window.CaptureProxy);

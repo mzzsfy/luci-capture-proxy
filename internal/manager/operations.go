@@ -104,6 +104,9 @@ func (m *Manager) ListFlows(query flow.Query) ([]flow.Summary, error) {
 		}
 		query.Host = host
 	}
+	if err := query.ValidateFilters(); err != nil {
+		return nil, newApplyError(CodeBadRequest, err.Error(), nil)
+	}
 	store := m.flowStore()
 	if store == nil {
 		return nil, newApplyError(CodeNotReady, "flow 存储未就绪", nil)

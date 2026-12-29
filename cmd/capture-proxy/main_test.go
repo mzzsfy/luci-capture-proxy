@@ -74,6 +74,24 @@ func TestRunRPC_SendsMethodAndStdinParams(t *testing.T) {
 	}
 }
 
+func TestRunRPC_RpcdDropsOnlyTransportSession(t *testing.T) {
+	socket, requests := startTestRPCServer(t)
+	for _, tc := range []struct{ option, method, input, want string }{
+		{"--rpcd", "get_basic", `{"ubus_rpc_session":"test"}`, `{}`},
+		{"--rpcd", "apply_basic", `{"ubus_rpc_session":"test","capture_enabled":false,"expected_revision":9007199254740993,"web":{"listen":":9876","username":"test","password":""}}`, `{"capture_enabled":false,"expected_revision":9007199254740993,"web":{"listen":":9876","username":"test","password":""}}`},
+		{"--rpcd", "get_basic", `{"ubus_rpc_session":"test","unknown":1}`, `{"unknown":1}`},
+		{"--stdin", "get_basic", `{"ubus_rpc_session":"test"}`, `{"ubus_rpc_session":"test"}`},
+	} {
+		if err := runRPC([]string{"--socket", socket, tc.option, tc.method}, strings.NewReader(tc.input), io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		got := <-requests
+		if got.method != tc.method || string(got.params) != tc.want {
+			t.Errorf("转发 %s %s 得到 %s %s", tc.option, tc.method, got.method, got.params)
+		}
+	}
+}
+
 func TestRunRPC_ApplicationErrorStillPrintsAndSucceeds(t *testing.T) {
 	socket, requests := startTestRPCServer(t)
 	var output bytes.Buffer

@@ -1,26 +1,17 @@
 {
 	"luci-capture-proxy": {
-		"description": "Capture Proxy 管理（配置读写分权）",
+		"description": "Capture Proxy 基础设置",
 		"read": {
 			"ubus": {
 				"luci-capture-proxy": [
-					"status",
-					"get_config",
-					"list_flows",
-					"get_flow",
-					"get_flow_content",
-					"ca_cert",
-					"diagnose",
-					"list_clients"
+					"get_basic"
 				]
 			}
 		},
 		"write": {
 			"ubus": {
 				"luci-capture-proxy": [
-					"apply_config",
-					"clear_flows",
-					"test_upstream"
+					"apply_basic"
 				]
 			}
 		}

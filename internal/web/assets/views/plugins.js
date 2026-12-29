@@ -1,8 +1,9 @@
 'use strict';
-'require view';
-'require ui';
-'require dom';
-'require view.capture-proxy.common as common';
+(function(CP) {
+
+var E = CP.dom.el;
+var dom = CP.dom;
+var common = CP.common;
 
 function overrideSummary(config, pluginId) {
 	var parts = [];
@@ -29,7 +30,7 @@ function captureState(device) {
 	return { label: '未捕获', type: 'warn' };
 }
 
-return view.extend({
+CP.views.define('plugins', {
 	load: function() {
 		return this.fetch().catch(function(err) {
 			err = common.normalizeError(err);
@@ -55,7 +56,6 @@ return view.extend({
 	},
 
 	render: function(data) {
-		common.ensureStyle();
 		this.root = E('div', { 'class': 'capture-proxy-page' });
 
 		if (data.error) {
@@ -215,17 +215,20 @@ return view.extend({
 
 		nodes.push(common.section('设备运行时启用的插件', [
 			devices.length
-				? E('table', { 'class': 'table' }, [
-					E('tr', { 'class': 'tr' }, [
-						E('th', { 'class': 'th' }, '设备'),
-						E('th', { 'class': 'th' }, '捕获状态'),
-						E('th', { 'class': 'th' }, 'IP-SAN'),
-						E('th', { 'class': 'th' }, '已启用插件')
-					])
-				].concat(deviceRows))
+				? E('div', { 'class': 'cp-table-scroll' }, [
+					E('table', { 'class': 'table' }, [
+						E('tr', { 'class': 'tr' }, [
+							E('th', { 'class': 'th' }, '设备'),
+							E('th', { 'class': 'th' }, '捕获状态'),
+							E('th', { 'class': 'th' }, 'IP-SAN'),
+							E('th', { 'class': 'th' }, '已启用插件')
+						])
+					].concat(deviceRows))
+				])
 				: E('p', { 'class': 'cp-muted' }, '尚未配置设备。')
 		]));
 
 		return nodes;
 	}
 });
+})(window.CaptureProxy);

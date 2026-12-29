@@ -63,7 +63,7 @@ func usage(w io.Writer) {
 	fmt.Fprintln(w, "用法:")
 	fmt.Fprintln(w, "  capture-proxy run")
 	fmt.Fprintln(w, "  capture-proxy guard")
-	fmt.Fprintln(w, "  capture-proxy rpc [--socket PATH] [--stdin] METHOD [PARAMS_JSON]")
+	fmt.Fprintln(w, "  capture-proxy rpc [--socket PATH] [--stdin | --rpcd] METHOD [PARAMS_JSON]")
 	fmt.Fprintln(w, "  capture-proxy version")
 }
 
@@ -113,6 +113,7 @@ func runGuard(logger *slog.Logger) error {
 func runRPC(args []string, stdin io.Reader, stdout io.Writer) error {
 	socketPath := config.DefaultSocketPath
 	readStdin := false
+	fromRPCD := false
 	method := ""
 	paramsArg := ""
 	for index := 0; index < len(args); index++ {
@@ -126,6 +127,8 @@ func runRPC(args []string, stdin io.Reader, stdout io.Writer) error {
 			socketPath = args[index]
 		case "--stdin":
 			readStdin = true
+		case "--rpcd":
+			fromRPCD = true
 		default:
 			if strings.HasPrefix(arg, "-") {
 				return fmt.Errorf("未知选项: %s", arg)
@@ -145,7 +148,7 @@ func runRPC(args []string, stdin io.Reader, stdout io.Writer) error {
 	}
 	var params json.RawMessage
 	switch {
-	case readStdin:
+	case readStdin || fromRPCD:
 		raw, err := io.ReadAll(stdin)
 		if err != nil {
 			return fmt.Errorf("读取标准输入: %w", err)
@@ -155,6 +158,19 @@ func runRPC(args []string, stdin io.Reader, stdout io.Writer) error {
 		}
 	case paramsArg != "":
 		params = json.RawMessage(paramsArg)
+	}
+	if fromRPCD && len(params) != 0 {
+		// LuCI 经 ubus 附带的会话标识不属于 manager 业务参数。
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(params, &fields); err != nil {
+			return fmt.Errorf("解析 rpcd 参数: %w", err)
+		}
+		delete(fields, "ubus_rpc_session")
+		encoded, err := json.Marshal(fields)
+		if err != nil {
+			return fmt.Errorf("编码 rpcd 参数: %w", err)
+		}
+		params = encoded
 	}
 	client := &rpcclient.Client{SocketPath: socketPath, Timeout: defaultRPCTime}
 	body, status, err := client.Call(context.Background(), method, params)

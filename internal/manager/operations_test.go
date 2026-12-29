@@ -218,6 +218,63 @@ func TestManager_ListFlows_ReturnsSummaryAndKeepsFilterPaging(t *testing.T) {
 	}
 }
 
+func TestManager_ListFlows_QueryFilters(t *testing.T) {
+	env := startTestManager(t, testBaseConfig(t))
+	store := env.m.flowStore()
+	base := time.Now().Add(-time.Minute).UTC()
+	specs := []struct {
+		id, host, method, path string
+		protocol               flow.Protocol
+		status                 int
+	}{
+		{"other-host", "api.example.com", "GET", "/Orders?id=1", flow.ProtocolH2, 404},
+		{"first", "example.com", "GET", "/Orders?id=1", flow.ProtocolH2, 401},
+		{"other-method", "example.com", "POST", "/Orders?id=1", flow.ProtocolH2, 404},
+		{"other-path", "example.com", "GET", "/", flow.ProtocolH2, 404},
+		{"other-protocol", "example.com", "GET", "/Orders?id=1", flow.ProtocolHTTP1, 404},
+		{"other-status", "example.com", "GET", "/Orders?id=1", flow.ProtocolH2, 200},
+		{"second", "example.com", "GET", "/Orders?id=1", flow.ProtocolH2, 403},
+		{"third", "example.com", "GET", "/Orders?id=1", flow.ProtocolH2, 404},
+	}
+	for i, spec := range specs {
+		f := flowAPITestFlow(spec.id, base.Add(-time.Duration(i)*time.Second))
+		f.Host, f.Method, f.Path = spec.host, spec.method, spec.path
+		f.Protocol, f.Status = spec.protocol, spec.status
+		flowAPIRecord(t, store, f)
+	}
+	flowAPIWaitCount(t, env, len(specs))
+
+	// 组合过滤必须先于偏移和限长，且响应仍只包含摘要。
+	page, rpcErr, code := callRPC[flowAPIListResult](t, env.rpc, "list_flows", map[string]any{
+		"host": "EXAMPLE.COM", "method": " gEt ", "protocol": " H2 ", "status": " 4XX ",
+		"keyword": " orders? ", "offset": 1, "limit": 1,
+	})
+	if rpcErr != nil || code != http.StatusOK {
+		t.Fatalf("list_flows code=%d err=%+v", code, rpcErr)
+	}
+	if ids := flowAPIFlowIDs(t, page.Flows); !reflect.DeepEqual(ids, []string{"second"}) {
+		t.Fatalf("组合过滤分页 IDs = %v", ids)
+	}
+	flowAPIAssertSummaryFields(t, page.Flows[0])
+}
+
+func TestManager_ListFlows_RejectsInvalidFilters(t *testing.T) {
+	env := startTestManager(t, testBaseConfig(t))
+	for key, values := range map[string][]string{
+		"protocol": {" h3 ", "http/1.1", "ws"},
+		"status":   {"099", "600", "0xx", "6xx", "20x", "2x", "2xx0", "0200", "+200", "failure"},
+	} {
+		for _, value := range values {
+			t.Run(key+"="+value, func(t *testing.T) {
+				_, rpcErr, code := callRPC[flowAPIListResult](t, env.rpc, "list_flows", map[string]string{key: value})
+				if rpcErr == nil || rpcErr.Code != CodeBadRequest || code != http.StatusBadRequest {
+					t.Fatalf("list_flows code=%d err=%+v", code, rpcErr)
+				}
+			})
+		}
+	}
+}
+
 func TestManager_GetFlow_ReturnsFullFlowAndErrors(t *testing.T) {
 	env := startTestManager(t, testBaseConfig(t))
 	store := env.m.flowStore()

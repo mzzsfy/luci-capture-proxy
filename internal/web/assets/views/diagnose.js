@@ -1,8 +1,9 @@
 'use strict';
-'require view';
-'require ui';
-'require dom';
-'require view.capture-proxy.common as common';
+(function(CP) {
+
+var E = CP.dom.el;
+var dom = CP.dom;
+var common = CP.common;
 
 var PATH_LABELS = {
 	close: '关闭连接',
@@ -43,7 +44,7 @@ function defaultForm(config) {
 	};
 }
 
-return view.extend({
+CP.views.define('diagnose', {
 	load: function() {
 		return this.fetch().catch(function(err) {
 			err = common.normalizeError(err);
@@ -52,14 +53,9 @@ return view.extend({
 		});
 	},
 
-	fetch: function() {
-		return Promise.all([ common.call('status', {}), common.getConfig() ]).then(function(res) {
-			return { status: res[0], config: res[1].config, revision: res[1].revision };
-		});
-	},
+	fetch: common.getConfig,
 
 	render: function(data) {
-		common.ensureStyle();
 		this.root = E('div', { 'class': 'capture-proxy-page' });
 
 		if (data.error) {
@@ -71,7 +67,7 @@ return view.extend({
 			return this.root;
 		}
 
-		this.store = { status: data.status, config: data.config, revision: data.revision };
+		this.store = data;
 		this.form = defaultForm(data.config);
 		this.result = null;
 		this.draw();
@@ -81,7 +77,7 @@ return view.extend({
 	refresh: function() {
 		var self = this;
 		return this.fetch().then(function(data) {
-			self.store = { status: data.status, config: data.config, revision: data.revision };
+			self.store = data;
 			self.form = defaultForm(data.config);
 			self.result = null;
 			self.draw();
@@ -243,3 +239,4 @@ return view.extend({
 		});
 	}
 });
+})(window.CaptureProxy);

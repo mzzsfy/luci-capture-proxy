@@ -3,11 +3,23 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>抓包代理控制台</title>
 <link rel="stylesheet" href="/assets/app.css">
 </head>
 <body>
-<main id="app"></main>
-<script src="/assets/app.js"></script>
+<main id="app">
+<noscript><p class="cp-noscript">需要启用 JavaScript 才能使用抓包代理控制台。</p></noscript>
+</main>
+<script src="/assets/runtime.js" defer></script>
+<script src="/assets/views/common.js" defer></script>
+<script src="/assets/views/overview.js" defer></script>
+<script src="/assets/views/devices.js" defer></script>
+<script src="/assets/views/upstreams.js" defer></script>
+<script src="/assets/views/flows.js" defer></script>
+<script src="/assets/views/plugins.js" defer></script>
+<script src="/assets/views/diagnose.js" defer></script>
+<script src="/assets/views/settings.js" defer></script>
+<script src="/assets/app.js" defer></script>
 </body>
 </html>

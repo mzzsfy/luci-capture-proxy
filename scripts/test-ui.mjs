@@ -1,330 +1,766 @@
-// 纯 Node 静态检查 + common.js 逻辑测试（不依赖 LuCI/OpenWrt 运行时）。
+// 独立 Web 控制台与精简 LuCI 的静态检查和行为测试（纯 Node ESM，无第三方依赖）。
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import {
+	createDocument,
+	createTimers,
+	textOf,
+	walkElements,
+	dispatch,
+	dispatchDocument,
+	click
+} from './test-ui-dom.mjs';
 
-const ROOT = process.cwd();
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
 const RPCD = 'root/usr/libexec/rpcd/luci-capture-proxy';
 const ACL = 'root/usr/share/rpcd/acl.d/luci-capture-proxy.json';
 const MENU = 'root/usr/share/luci/menu.d/luci-capture-proxy.json';
 const INIT = 'root/etc/init.d/capture-proxy';
 const VIEW_DIR = 'root/www/luci-static/resources/view/capture-proxy';
+const BASIC = VIEW_DIR + '/basic.js';
+const WEB_DIR = 'internal/web/assets';
+
+const OLD_LUCI_VIEWS = [ 'common', 'overview', 'devices', 'flows', 'upstreams', 'plugins', 'settings', 'diagnose' ];
+const BUSINESS_METHODS = [
+	'status', 'get_config', 'apply_config', 'list_flows', 'get_flow', 'get_flow_content',
+	'clear_flows', 'ca_cert', 'diagnose', 'test_upstream', 'list_clients'
+];
 
 let passed = 0;
-function ok(name) {
-	passed++;
-	console.log('ok - ' + name);
+let failed = 0;
+
+async function test(name, fn) {
+	try {
+		await fn();
+		passed++;
+		console.log('ok - ' + name);
+	} catch (err) {
+		failed++;
+		console.error('not ok - ' + name, err);
+	}
 }
 
 function read(file) {
 	return fs.readFileSync(path.join(ROOT, file), 'utf8');
 }
 
-// ---------- E / ui 模拟 ----------
-function E(tag, attrs, children) {
+const FLOW_DEFAULT_LIMIT = Number(/var DEFAULT_LIMIT = (\d+);/.exec(read(WEB_DIR + '/views/flows.js'))[1]);
+
+function listAssetJs() {
+	const out = [];
+	function walk(dir) {
+		fs.readdirSync(dir, { withFileTypes: true }).forEach(function(entry) {
+			const full = path.join(dir, entry.name);
+			if (entry.isDirectory())
+				walk(full);
+			else if (entry.name.endsWith('.js'))
+				out.push(path.relative(ROOT, full).split(path.sep).join('/'));
+		});
+	}
+	walk(path.join(ROOT, WEB_DIR));
+	return out.sort();
+}
+
+function flush() {
+	return new Promise(function(resolve) { setImmediate(resolve); });
+}
+
+async function settle(rounds) {
+	for (let i = 0; i < (rounds || 2); i++)
+		await flush();
+}
+
+// ---------- Go 结构体与静态解析 ----------
+
+function goStructJSONFields(source, name) {
+	const match = new RegExp('type\\s+' + name + '\\s+struct\\s*\\{([\\s\\S]*?)\\n\\}').exec(source);
+	assert.ok(match, 'Go 源码缺少结构体 ' + name);
+	return Array.from(match[1].matchAll(/json:"([^",]+)/g)).map(function(item) { return item[1]; });
+}
+
+function goStructJSONKeys(source, name) {
+	return goStructJSONFields(source, name).sort();
+}
+
+function rpcStatusForCode(code) {
+	switch (code) {
+		case 'revision_conflict':
+		case 'risk_acknowledgement_required':
+			return 409;
+		case 'bad_request':
+		case 'invalid_config':
+		case 'method_not_found':
+			return 400;
+		case 'not_found':
+			return 404;
+		case 'not_ready':
+			return 503;
+		case 'upstream_test_failed':
+			return 502;
+		default:
+			return 500;
+	}
+}
+
+// ---------- 独立 Web 运行时测试环境 ----------
+
+function makeWindow(options) {
+	const location = {
+		hostname: options.hostname === undefined ? '192.168.1.1' : options.hostname,
+		hash: options.hash || '',
+		reload: function() { location.reloadCount = (location.reloadCount || 0) + 1; }
+	};
+	const history = {
+		replaceState: function(_state, _title, url) {
+			if (typeof(url) === 'string' && url.charAt(0) === '#')
+				location.hash = url;
+		}
+	};
+	const listeners = new Map();
 	return {
-		tag: tag,
-		attrs: attrs || {},
-		children: children === undefined ? [] : (Array.isArray(children) ? children : [ children ])
+		location: location,
+		history: history,
+		addEventListener: function(type, listener) {
+			const list = listeners.get(type) || [];
+			list.push(listener);
+			listeners.set(type, list);
+		},
+		dispatch: function(type, event) {
+			for (const listener of listeners.get(type) || [])
+				listener(event);
+		},
+		removeEventListener: function() {},
+		scrollTo: function() {}
 	};
 }
 
-function walk(node, cb) {
-	if (node === null || node === undefined)
-		return;
-	if (Array.isArray(node)) {
-		node.forEach(function(item) { walk(item, cb); });
-		return;
-	}
-	if (typeof(node) === 'object') {
-		if (node.tag)
-			cb(node);
-		walk(node.children, cb);
-	}
+function createTestCrypto() {
+	return {
+		getRandomValues: function(bytes) {
+			for (let i = 0; i < bytes.length; i++)
+				bytes[i] = 0xab;
+			return bytes;
+		}
+	};
 }
 
-function textOf(node) {
+function createWebEnv(options) {
+	options = options || {};
+	const document = createDocument();
+	const timers = createTimers();
+	const window = makeWindow(options);
+	if (options.seed)
+		window.CaptureProxy = options.seed;
+	const crypto = options.crypto || createTestCrypto();
+	const fetchCalls = [];
+	const respond = options.respond || function(record) {
+		return Promise.reject(new Error('未配置 fetch mock: ' + record.url));
+	};
+	const fetch = function(url, init) {
+		const record = { url: url, init: init || {} };
+		if (record.init.body !== undefined)
+			record.body = JSON.parse(record.init.body);
+		fetchCalls.push(record);
+		return respond(record);
+	};
+	new Function('window', 'document', 'fetch', 'setTimeout', 'clearTimeout', read(WEB_DIR + '/runtime.js'))(
+		window, document, fetch, timers.setTimeout, timers.clearTimeout
+	);
+	return {
+		window: window,
+		CP: window.CaptureProxy,
+		document: document,
+		timers: timers,
+		fetchCalls: fetchCalls,
+		crypto: crypto
+	};
+}
+
+function loadCommon(env) {
+	new Function('window', 'document', 'setTimeout', 'clearTimeout', 'Blob', 'URL', 'crypto', read(WEB_DIR + '/views/common.js'))(
+		env.window, env.document, env.timers.setTimeout, env.timers.clearTimeout,
+		globalThis.Blob, globalThis.URL, env.crypto
+	);
+	return env.CP.common;
+}
+
+function loadView(env, name) {
+	new Function('window', 'document', 'setTimeout', 'clearTimeout', 'Blob', 'URL', 'crypto', read(WEB_DIR + '/views/' + name + '.js'))(
+		env.window, env.document, env.timers.setTimeout, env.timers.clearTimeout,
+		globalThis.Blob, globalThis.URL, env.crypto
+	);
+}
+
+function loadApp(env) {
+	new Function('window', 'document', read(WEB_DIR + '/app.js'))(env.window, env.document);
+}
+
+function createViewEnv(options) {
+	options = options || {};
+	const env = createWebEnv(options);
+	loadCommon(env);
+	if (options.view)
+		loadView(env, options.view);
+	return env;
+}
+
+function makeView(env, name) {
+	const definition = env.CP.views.get(name);
+	assert.ok(definition, '视图未注册: ' + name);
+	return Object.create(definition);
+}
+
+function createHeaders(values) {
+	const map = new Map();
+	Object.keys(values || {}).forEach(function(key) {
+		map.set(key.toLowerCase(), String(values[key]));
+	});
+	return {
+		get: function(name) {
+			const key = String(name).toLowerCase();
+			return map.has(key) ? map.get(key) : null;
+		}
+	};
+}
+
+function rawResponse(status, text, headers) {
+	return {
+		ok: status >= 200 && status < 300,
+		status: status,
+		headers: createHeaders(headers),
+		text: function() { return Promise.resolve(text); }
+	};
+}
+
+function jsonResponse(status, payload, headers) {
+	return rawResponse(status, typeof(payload) === 'string' ? payload : JSON.stringify(payload), headers);
+}
+
+function isResponse(value) {
+	return !!value && typeof(value) === 'object' &&
+		typeof(value.text) === 'function' && typeof(value.ok) === 'boolean';
+}
+
+function rpcRespond(handlers) {
+	return function(record) {
+		if (record.url !== '/api/rpc')
+			return Promise.reject(new Error('未预期的请求: ' + record.url));
+		const body = record.body || {};
+		const handler = handlers[body.method];
+		if (!handler)
+			return Promise.reject(new Error('未预期的 RPC 方法: ' + body.method));
+		return Promise.resolve().then(function() {
+			return handler(body.params || {}, record);
+		}).then(function(out) {
+			if (isResponse(out))
+				return out;
+			if (out && typeof(out) === 'object' && out.error)
+				return jsonResponse(rpcStatusForCode(out.error.code), out);
+			return jsonResponse(200, out);
+		});
+	};
+}
+
+function rpcCalls(env, method) {
+	return env.fetchCalls.filter(function(record) {
+		return record.url === '/api/rpc' && record.body && record.body.method === method;
+	});
+}
+
+function recordNotifications(env) {
+	const notifications = [];
+	env.CP.runtime.notify = function(type, message) {
+		notifications.push({ type: type, message: message });
+	};
+	return notifications;
+}
+
+function stubModal(env, answer) {
+	const modals = [];
+	env.CP.runtime.modal = function(options) {
+		modals.push(options);
+		const value = typeof(answer) === 'function' ? answer(options) : answer;
+		return Promise.resolve(value);
+	};
+	return modals;
+}
+
+// ---------- 独立 Web DOM 查询助手 ----------
+
+function allElements(root) {
+	const out = [];
+	walkElements(root, function(el) { out.push(el); });
+	return out;
+}
+
+function findElement(root, predicate) {
+	return allElements(root).find(predicate) || null;
+}
+
+function findElements(root, predicate) {
+	return allElements(root).filter(predicate);
+}
+
+function findButtonByText(root, text) {
+	return findElement(root, function(el) {
+		return el.localName === 'button' && textOf(el).trim() === text;
+	});
+}
+
+function findRowByText(root, text) {
+	return findElement(root, function(el) {
+		return el.localName === 'tr' && textOf(el).indexOf(text) >= 0;
+	});
+}
+
+function findDetailButtons(root) {
+	return findElements(root, function(el) {
+		return el.localName === 'button' && textOf(el).trim() === '详情';
+	});
+}
+
+// ---------- LuCI 基础设置页 mock ----------
+
+function luciAppend(node, children) {
+	if (children === undefined || children === null)
+		return;
+	const list = Array.isArray(children) ? children : [ children ];
+	list.forEach(function(child) {
+		if (Array.isArray(child)) {
+			luciAppend(node, child);
+			return;
+		}
+		if (child === null || child === undefined || child === false || child === true)
+			return;
+		if (typeof(child) === 'object' && child.tag)
+			node.children.push(child);
+		else
+			node.children.push(String(child));
+	});
+}
+
+function luciE(tag, attrs, children) {
+	if (Array.isArray(attrs) || attrs === null || typeof(attrs) !== 'object') {
+		children = attrs;
+		attrs = {};
+	}
+	attrs = attrs || {};
+	const node = {
+		tag: tag,
+		attrs: attrs,
+		children: [],
+		value: Object.prototype.hasOwnProperty.call(attrs, 'value') && attrs.value !== undefined && attrs.value !== null
+			? String(attrs.value)
+			: '',
+		checked: attrs.checked === 'checked',
+		disabled: !!attrs.disabled,
+		appendChild: function(child) {
+			node.children.push(child);
+			return child;
+		}
+	};
+	luciAppend(node, children);
+	return node;
+}
+
+function luciDomContent(root, children) {
+	if (!root)
+		return;
+	root.children = [];
+	luciAppend(root, children);
+}
+
+function luciTextOf(node) {
 	if (node === null || node === undefined)
 		return '';
 	if (typeof(node) === 'string')
 		return node;
 	if (Array.isArray(node))
-		return node.map(textOf).join('');
+		return node.map(luciTextOf).join('');
 	if (typeof(node) === 'object')
-		return textOf(node.children);
+		return (node.children || []).map(luciTextOf).join('');
 	return String(node);
 }
 
-function classList(node) {
-	return String((node && node.attrs && node.attrs.class) || '').split(/\s+/).filter(Boolean);
-}
-
-function hasClass(node, name) {
-	return classList(node).indexOf(name) >= 0;
-}
-
-function walkWithAncestors(node, ancestors, cb) {
+function luciWalk(node, callback) {
+	if (!node)
+		return;
 	if (Array.isArray(node)) {
-		node.forEach(function(item) { walkWithAncestors(item, ancestors, cb); });
+		node.forEach(function(item) { luciWalk(item, callback); });
 		return;
 	}
-	if (!node || typeof(node) !== 'object')
-		return;
-	if (node.tag) {
-		cb(node, ancestors);
-		walkWithAncestors(node.children, ancestors.concat([ node ]), cb);
+	if (typeof(node) === 'object') {
+		if (node.tag)
+			callback(node);
+		luciWalk(node.children, callback);
 	}
 }
 
-function findRowByText(nodes, needle) {
-	let found = null;
-	walk(nodes, function(node) {
-		if (!found && node.tag === 'tr' && textOf(node).indexOf(needle) >= 0)
-			found = node;
+function luciFindAll(root, predicate) {
+	const out = [];
+	luciWalk(root, function(node) {
+		if (predicate(node))
+			out.push(node);
 	});
-	return found;
+	return out;
 }
 
-function makeUI(mode, notificationSignature) {
-	const state = { notifications: [], modals: [], dialogs: [], hideCount: 0 };
-
-	function recordNotification(title, content, timeout, classes) {
-		state.notifications.push({
-			title: title,
-			text: textOf(content),
-			timeout: timeout,
-			classes: classes,
-			type: classes[classes.length - 1]
-		});
-	}
-
-	function findButton(nodes, predicate) {
-		let found = null;
-		walk(nodes, function(node) {
-			if (!found && node.tag === 'button' && predicate(node))
-				found = node;
-		});
-		return found;
-	}
-
-	const ui = {
-		showModal(title, children) {
-			state.modals.push(title);
-			state.dialogs.push({ title: title, children: children });
-			if (mode === 'confirm') {
-				const button = findButton(children, function(node) {
-					return typeof(node.attrs.click) === 'function' && String(node.attrs.class || '').indexOf('cbi-button-negative') >= 0;
-				});
-				if (button)
-					button.attrs.click();
-			} else if (mode === 'cancel') {
-				const button = findButton(children, function(node) {
-					return typeof(node.attrs.click) === 'function' &&
-						String(node.attrs.class || '') === 'btn' && textOf(node) === '取消';
-				});
-				if (button)
-					button.attrs.click();
-			}
-		},
-		hideModal() { state.hideCount++; }
+function createBasicEnv(options) {
+	options = options || {};
+	const notifications = [];
+	const calls = [];
+	const reloads = [];
+	const respond = options.respond || {};
+	const window = {
+		location: {
+			hostname: options.hostname === undefined ? '192.168.1.1' : options.hostname,
+			reload: function() { reloads.push(1); }
+		}
 	};
-
-	if (notificationSignature === 'modern') {
-		ui.addNotification = function(title, content, ...classes) {
-			recordNotification(title, content, null, classes);
+	let ui;
+	if (options.notifySignature === 'legacy') {
+		ui = {
+			addNotification: function(title, content, ...rest) {
+				notifications.push({ title: title, text: luciTextOf(content), type: rest[0] });
+			}
 		};
 	} else {
-		ui.addNotification = function(title, content, timeout, ...classes) {
-			recordNotification(title, content, timeout, classes);
+		ui = {
+			addNotification: function(title, content, timeout, ...classes) {
+				notifications.push({ title: title, text: luciTextOf(content), timeout: timeout, type: classes[0] });
+			}
 		};
 	}
-
-	return { ui, state };
-}
-
-function loadCommon(handler, uiMode, notificationSignature) {
-	const calls = [];
-	const uiPack = makeUI(uiMode || 'none', notificationSignature || 'legacy');
-
-	function BaseClass() {}
-	BaseClass.extend = function(properties) {
-		function Cls() {}
-		Cls.prototype = Object.create(BaseClass.prototype);
-		Object.assign(Cls.prototype, properties);
-		Cls.prototype.constructor = Cls;
-		return Cls;
-	};
-
 	const rpc = {
-		declare(options) {
+		declare: function(declareOptions) {
 			return function() {
 				const args = Array.prototype.slice.call(arguments);
-				const params = {};
-				(options.params || []).forEach(function(name, index) {
-					if (args[index] !== undefined)
-						params[name] = args[index];
-				});
-				calls.push({ method: options.method, params: params, options: options });
+				calls.push({ method: declareOptions.method, args: args, options: declareOptions });
+				const handler = respond[declareOptions.method];
+				if (!handler)
+					return Promise.reject(new Error('未预期的 RPC: ' + declareOptions.method));
 				return Promise.resolve().then(function() {
-					return handler(options.method, params);
+					return handler.apply(null, args);
 				});
 			};
 		}
 	};
-
-	const source = read(path.join(VIEW_DIR, 'common.js'));
-	const factory = new Function('baseclass', 'rpc', 'ui', 'E', source);
-	const CommonClass = factory(BaseClass, rpc, uiPack.ui, E);
-	assert.equal(typeof CommonClass, 'function', 'common.js 必须返回 baseclass 子类（LuCI 会 new 它）');
-	const mod = new CommonClass();
-	return { mod: mod, calls: calls, ui: uiPack.ui, uiState: uiPack.state };
-}
-
-function makeViewBase() {
-	function View() {}
-	View.extend = function(properties) {
-		function Cls() {}
-		Cls.prototype = Object.create(View.prototype);
-		Object.assign(Cls.prototype, properties);
-		Cls.prototype.constructor = Cls;
-		return Cls;
-	};
-	return View;
-}
-
-function loadView(page, handler, uiMode, notificationSignature) {
-	const loaded = loadCommon(handler, uiMode, notificationSignature);
-	const dom = {
-		content(root, children) {
-			root.content = children;
+	const dom = { content: luciDomContent };
+	const view = {
+		extend: function(properties) {
+			return properties;
 		}
 	};
-	const source = read(path.join(VIEW_DIR, page + '.js'));
-	const factory = new Function('view', 'ui', 'dom', 'common', 'E', source);
-	const View = factory(makeViewBase(), loaded.ui, dom, loaded.mod, E);
-	const instance = new View();
-	return { view: instance, common: loaded.mod, calls: loaded.calls, uiState: loaded.uiState };
+	const View = new Function('view', 'rpc', 'ui', 'dom', 'E', 'window', 'L', read(BASIC))(
+		view, rpc, ui, dom, luciE, window, { hasViewPermission: () => !options.readOnly }
+	);
+	return {
+		View: View,
+		notifications: notifications,
+		calls: calls,
+		reloads: reloads,
+		window: window
+	};
 }
 
-function loadFlowsView(handler) {
-	const loaded = loadCommon(handler, 'none');
-	const dom = {
-		content(root, children) {
-			root.content = children;
+function basicFixture(overrides) {
+	const base = {
+		revision: 1,
+		capture_enabled: true,
+		web: { listen: ':9876', username: 'admin', password_set: true },
+		web_status: {
+			running: true,
+			listen: ':9876',
+			bound_listen: '0.0.0.0:9876',
+			last_error: '',
+			restart_required: false
 		}
 	};
-	const source = read(path.join(VIEW_DIR, 'flows.js'));
-	const factory = new Function('view', 'ui', 'dom', 'common', 'E', source);
-	const FlowsView = factory(makeViewBase(), loaded.ui, dom, loaded.mod, E);
-	const instance = new FlowsView();
-	instance.store = { status: {}, config: { devices: [], upstreams: [] }, revision: 1 };
-	instance.state = {
-		filters: { device_mac: '', host: '', upstream: '', since: '', until: '', limit: 20 },
-		offset: 0,
-		flows: [],
-		lastCount: 0
-	};
-	return { view: instance, common: loaded.mod, calls: loaded.calls, uiState: loaded.uiState };
+	if (!overrides)
+		return base;
+	return Object.assign(base, overrides);
 }
 
-function findDetailButtons(nodes) {
-	const buttons = [];
-	walk(nodes, function(node) {
-		if (node.tag === 'button' && textOf(node) === '详情')
-			buttons.push(node);
+async function renderBasic(env) {
+	const instance = Object.create(env.View);
+	const loaded = await instance.load();
+	instance.render(loaded);
+	return { instance: instance, loaded: loaded };
+}
+
+function buildBasicLink(options) {
+	const env = createBasicEnv({ hostname: options.hostname });
+	const instance = Object.create(env.View);
+	instance.store = {
+		revision: 1,
+		capture_enabled: true,
+		web: { listen: ':9876', username: 'admin', password_set: true },
+		web_status: options.status
+	};
+	const nodes = instance.build();
+	const anchors = luciFindAll(nodes, function(node) {
+		return node.tag === 'a' && luciTextOf(node).indexOf('打开独立 Web') >= 0;
 	});
-	return buttons;
+	return { env: env, instance: instance, nodes: nodes, anchors: anchors, text: luciTextOf(nodes) };
 }
 
-function flushTasks() {
-	return new Promise(function(resolve) { setTimeout(resolve, 0); });
-}
+// ========== 静态检查 ==========
 
-function envelopeError(code, message, details) {
-	const error = { code: code, message: message };
-	if (details !== undefined)
-		error.details = details;
-	return { error: error };
-}
+await test('rpcd 仅暴露 get_basic/apply_basic，参数 schema 与 manager 一致', function() {
+	assert.equal(execFileSync('sh', [ '-n', RPCD ], { cwd: ROOT, encoding: 'utf8' }), '');
+	assert.equal(execFileSync('sh', [ '-n', INIT ], { cwd: ROOT, encoding: 'utf8' }), '');
+	const list = JSON.parse(execFileSync('sh', [ RPCD, 'list' ], { cwd: ROOT, encoding: 'utf8' }));
+	assert.deepEqual(Object.keys(list).sort(), [ 'apply_basic', 'get_basic' ]);
+	assert.match(read(RPCD), /get_basic\|apply_basic\)\s+exec "\$PROG" rpc --rpcd "\$method"/, '基础设置必须走 rpcd 参数适配');
+	assert.deepEqual(Object.keys(list.get_basic || {}), [], 'get_basic 必须无参数');
 
-// ---------- 静态检查 ----------
-const shChecks = execFileSync('sh', [ '-n', RPCD ], { cwd: ROOT, encoding: 'utf8' });
-assert.equal(shChecks, '');
-ok('sh -n rpcd 脚本');
+	const rpcdApplyKeys = Object.keys(list.apply_basic).sort();
+	assert.deepEqual(rpcdApplyKeys, [ 'capture_enabled', 'expected_revision', 'web' ]);
+	const rpcdWeb = list.apply_basic.web || {};
+	assert.deepEqual(Object.keys(rpcdWeb).sort(), [ 'listen', 'password', 'username' ]);
 
-execFileSync('sh', [ '-n', INIT ], { cwd: ROOT, encoding: 'utf8' });
-ok('sh -n init.d 脚本');
+	const basicGo = read('internal/manager/basic.go');
+	assert.deepEqual(goStructJSONKeys(basicGo, 'applyBasicParams'), rpcdApplyKeys,
+		'apply_basic 参数名应与 manager 结构体一致');
+	assert.deepEqual(goStructJSONKeys(basicGo, 'applyBasicWebParams'), Object.keys(rpcdWeb).sort(),
+		'apply_basic.web 参数名应与 manager 结构体一致');
 
-const listRaw = execFileSync('sh', [ RPCD, 'list' ], { cwd: ROOT, encoding: 'utf8' });
-const rpcdList = JSON.parse(listRaw);
-const rpcdMethods = Object.keys(rpcdList).sort();
-assert.deepEqual(rpcdMethods, [
-	'apply_config', 'ca_cert', 'clear_flows', 'diagnose', 'get_config', 'get_flow',
-	'get_flow_content', 'list_clients', 'list_flows', 'status', 'test_upstream'
-].sort());
-ok('rpcd list 输出合法且方法完整');
-assert.deepEqual(Object.keys(rpcdList.get_flow), [ 'id' ]);
-ok('rpcd get_flow 参数 schema');
-assert.deepEqual(Object.keys(rpcdList.get_flow_content), [ 'id' ]);
-ok('rpcd get_flow_content 参数 schema');
+	const rpcGo = read('internal/manager/rpc.go');
+	assert.match(rpcGo, /case "get_basic":[\s\S]{0,240}?decodeParams\(request\.Params, &struct\{\}\{\}\)/,
+		'manager get_basic 必须解码空参数');
+	assert.match(rpcGo, /case "apply_basic":[\s\S]{0,240}?var params applyBasicParams/,
+		'manager apply_basic 必须使用 applyBasicParams');
+});
 
-const unknownRaw = execFileSync('sh', [ RPCD, 'call', 'not_a_method' ], { cwd: ROOT, encoding: 'utf8' });
-assert.equal(JSON.parse(unknownRaw).error.code, 'method_not_found');
-ok('rpcd call 白名单拒绝未知方法');
-
-const acl = JSON.parse(read(ACL))['luci-capture-proxy'];
-const aclRead = acl.read.ubus['luci-capture-proxy'].slice().sort();
-const aclWrite = acl.write.ubus['luci-capture-proxy'].slice().sort();
-assert.deepEqual(aclRead, [ 'ca_cert', 'diagnose', 'get_config', 'get_flow', 'get_flow_content', 'list_clients', 'list_flows', 'status' ].sort());
-assert.deepEqual(aclWrite, [ 'apply_config', 'clear_flows', 'test_upstream' ].sort());
-assert.deepEqual(aclRead.concat(aclWrite).sort(), rpcdMethods);
-ok('ACL read/write 分离且覆盖全部 rpc 方法');
-
-const menu = JSON.parse(read(MENU));
-const viewPaths = {};
-const expectedPages = [ 'overview', 'devices', 'flows', 'upstreams', 'plugins', 'settings', 'diagnose' ];
-Object.keys(menu).forEach(function(key) {
-	const action = menu[key].action;
-	if (action && action.type === 'view') {
-		viewPaths[action.path] = key;
-		assert.ok(menu[key].depends && menu[key].depends.acl && menu[key].depends.acl.indexOf('luci-capture-proxy') >= 0);
+await test('rpcd 调用拒绝全部旧业务方法', function() {
+	for (const method of [ ...BUSINESS_METHODS, '', 'get_basic apply_basic' ]) {
+		const output = execFileSync('sh', [ RPCD, 'call', method ], { cwd: ROOT, encoding: 'utf8' });
+		const parsed = JSON.parse(output);
+		assert.equal(parsed.error && parsed.error.code, 'method_not_found', method + ' 应被 rpcd 白名单拒绝');
 	}
+	const unknown = JSON.parse(execFileSync('sh', [ RPCD, 'call', 'not_a_method' ], { cwd: ROOT, encoding: 'utf8' }));
+	assert.equal(unknown.error.code, 'method_not_found');
 });
-expectedPages.forEach(function(page) {
-	const viewPath = 'capture-proxy/' + page;
-	assert.ok(viewPaths[viewPath], 'menu 缺少 ' + viewPath);
-	assert.ok(fs.existsSync(path.join(ROOT, VIEW_DIR, page + '.js')), '缺少视图 ' + page + '.js');
-});
-assert.ok(Object.keys(viewPaths).length >= 7);
-ok('菜单至少 7 个页面且视图文件存在');
 
-const initSource = read(INIT);
-const managerInstance = initSource.slice(
-	initSource.indexOf('procd_open_instance manager'),
-	initSource.indexOf('procd_close_instance')
-);
-const guardStart = initSource.indexOf('procd_open_instance guard');
-const guardInstance = initSource.slice(guardStart, initSource.indexOf('procd_close_instance', guardStart));
-assert.ok(initSource.indexOf('START=90') >= 0);
-assert.ok(initSource.indexOf('procd_open_instance manager') >= 0);
-assert.ok(initSource.indexOf('procd_open_instance guard') >= 0);
-assert.ok(initSource.indexOf('procd_set_param command "$PROG" run') >= 0);
-assert.ok(initSource.indexOf('procd_set_param command "$PROG" guard') >= 0);
-const stopBody = initSource.slice(initSource.indexOf('stop_service()'));
-assert.ok(stopBody.indexOf('procd_kill "$name" manager') >= 0);
-assert.ok(stopBody.indexOf('procd_kill "$name" guard') > stopBody.indexOf('procd_kill "$name" manager'));
-assert.ok(initSource.indexOf('GUARD_STATE=/var/run/capture-proxy/guard-state.json') >= 0);
-assert.ok(stopBody.indexOf('[ -e "$GUARD_STATE" ]') > stopBody.indexOf('procd_kill "$name" manager'));
-assert.ok(initSource.indexOf('MANAGER_STOP_WAIT_SECONDS=') >= 0);
-assert.ok(initSource.indexOf('GUARD_CLEANUP_WAIT_SECONDS=') >= 0);
-assert.ok(stopBody.indexOf('while [ "$i" -lt "$MANAGER_STOP_WAIT_SECONDS" ] && manager_pid_running') >= 0);
-assert.ok(stopBody.indexOf('while [ "$i" -lt "$GUARD_CLEANUP_WAIT_SECONDS" ] && [ -e "$GUARD_STATE" ]') > stopBody.indexOf('procd_kill "$name" manager'));
-assert.ok(stopBody.indexOf('procd_kill "$name" guard') > stopBody.indexOf('[ -e "$GUARD_STATE" ]'));
-assert.ok(initSource.indexOf('TERM_TIMEOUT_SECONDS=') >= 0);
-assert.ok(managerInstance.indexOf('procd_set_param term_timeout "$TERM_TIMEOUT_SECONDS"') >= 0);
-assert.ok(guardInstance.indexOf('procd_set_param term_timeout "$TERM_TIMEOUT_SECONDS"') >= 0);
-{
+await test('ACL 读写仅包含 get_basic/apply_basic', function() {
+	const acl = JSON.parse(read(ACL));
+	assert.deepEqual(Object.keys(acl), [ 'luci-capture-proxy' ]);
+	const entry = acl['luci-capture-proxy'];
+	assert.deepEqual(entry.read.ubus['luci-capture-proxy'].slice().sort(), [ 'get_basic' ]);
+	assert.deepEqual(entry.write.ubus['luci-capture-proxy'].slice().sort(), [ 'apply_basic' ]);
+	const raw = read(ACL);
+	BUSINESS_METHODS.forEach(function(method) {
+		assert.equal(raw.indexOf('"' + method + '"') < 0, true, 'ACL 不应再包含旧业务方法 ' + method);
+	});
+});
+
+await test('LuCI 菜单只有根别名和基础设置视图', function() {
+	const menu = JSON.parse(read(MENU));
+	assert.deepEqual(Object.keys(menu).sort(), [ 'admin/capture-proxy', 'admin/capture-proxy/basic' ]);
+	const root = menu['admin/capture-proxy'];
+	assert.equal(root.action.type, 'alias');
+	assert.equal(root.action.path, 'admin/capture-proxy/basic');
+	const basic = menu['admin/capture-proxy/basic'];
+	assert.equal(basic.action.type, 'view');
+	assert.equal(basic.action.path, 'capture-proxy/basic');
+	Object.values(menu).forEach(function(item) {
+		assert.ok(item.depends && item.depends.acl && item.depends.acl.indexOf('luci-capture-proxy') >= 0);
+	});
+	const viewPaths = Object.values(menu)
+		.filter(function(item) { return item.action.type === 'view'; })
+		.map(function(item) { return item.action.path; });
+	assert.deepEqual(viewPaths, [ 'capture-proxy/basic' ]);
+	OLD_LUCI_VIEWS.forEach(function(name) {
+		assert.equal(viewPaths.indexOf('capture-proxy/' + name) < 0, true, '菜单不应再包含旧页面 ' + name);
+	});
+});
+
+await test('旧 LuCI 功能视图已删除，basic.js 不依赖旧 common 或业务方法', function() {
+	const dir = path.join(ROOT, VIEW_DIR);
+	assert.deepEqual(fs.readdirSync(dir).filter(function(name) { return name.endsWith('.js'); }).sort(), [ 'basic.js' ]);
+	OLD_LUCI_VIEWS.forEach(function(name) {
+		assert.equal(fs.existsSync(path.join(dir, name + '.js')), false, name + '.js 应已移除');
+	});
+	const source = read(BASIC);
+	[ 'require view', 'require rpc', 'require ui', 'require dom' ].forEach(function(line) {
+		assert.ok(source.indexOf("'" + line + "'") >= 0, 'basic.js 缺少 ' + line);
+	});
+	assert.equal(/view\.capture-proxy\.common|capture-proxy\/common/.test(source), false,
+		'basic.js 不得依赖旧的 view.capture-proxy.common');
+	const methods = Array.from(source.matchAll(/method:\s*'([^']+)'/g)).map(function(match) { return match[1]; }).sort();
+	assert.deepEqual(methods, [ 'apply_basic', 'get_basic' ]);
+	assert.equal(/get_config|apply_config/.test(source), false, '基础设置页不得调用 get_config/apply_config');
+});
+
+await test('build-ipk.sh 断言 basic.js 安装权限且不再断言旧视图', function() {
+	const source = read('scripts/build-ipk.sh');
+	const installed = './' + path.posix.join('www', 'luci-static', 'resources', 'view', 'capture-proxy', 'basic.js');
+	assert.ok(source.indexOf('assert_mode "$DATA_LIST" ' + installed + ' -rw-r--r--') >= 0,
+		'build-ipk.sh 应断言 basic.js 权限为 0644');
+	OLD_LUCI_VIEWS.forEach(function(name) {
+		assert.equal(source.indexOf('/capture-proxy/' + name + '.js') < 0, true,
+			'build-ipk.sh 不应再引用旧视图 ' + name + '.js');
+	});
+});
+
+await test('独立 Web HTML 资源路径与加载顺序正确且无内联脚本', function() {
+	const html = read(WEB_DIR + '/index.html');
+	const scriptTags = Array.from(html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi));
+	scriptTags.forEach(function(tag) {
+		assert.equal(tag[2].trim(), '', '脚本必须外链，不得内联');
+		assert.match(tag[1], /\bsrc="[^"]+"/, '脚本缺少 src');
+	});
+	assert.equal(/\son[a-z]+\s*=/i.test(html), false, 'HTML 不应含内联事件处理器');
+	assert.equal(/javascript:/i.test(html), false, 'HTML 不应含 javascript: URL');
+
+	const scriptSrcs = scriptTags.map(function(tag) {
+		return /src="([^"]+)"/.exec(tag[1])[1];
+	});
+	const appSource = read(WEB_DIR + '/app.js');
+	const routeStart = appSource.indexOf('var routes = [');
+	const routeEnd = appSource.indexOf('];', routeStart);
+	assert.ok(routeStart >= 0 && routeEnd > routeStart, 'app.js 路由列表解析失败');
+	const routeNames = Array.from(appSource.slice(routeStart, routeEnd).matchAll(/name:\s*'([a-z0-9_-]+)'/g))
+		.map(function(match) { return match[1]; });
+	assert.equal(routeNames.length, 7);
+	const expected = [ '/assets/runtime.js', '/assets/views/common.js' ]
+		.concat(routeNames.map(function(name) { return '/assets/views/' + name + '.js'; }))
+		.concat([ '/assets/app.js' ]);
+	assert.deepEqual(scriptSrcs, expected, 'HTML 脚本顺序应为 runtime、common、全部视图、app');
+
+	const styles = Array.from(html.matchAll(/<link\b([^>]*)>/gi)).map(function(match) {
+		const href = /href="([^"]+)"/.exec(match[1]);
+		return href ? href[1] : '';
+	}).filter(Boolean);
+	assert.deepEqual(styles, [ '/assets/app.css' ]);
+
+	scriptSrcs.concat(styles).forEach(function(ref) {
+		assert.ok(ref.indexOf('/assets/') === 0, '资源必须使用同源静态路径: ' + ref);
+		assert.ok(fs.existsSync(path.join(ROOT, WEB_DIR, ref.slice('/assets/'.length))), '资源不存在: ' + ref);
+	});
+	routeNames.forEach(function(name) {
+		const viewSource = read(WEB_DIR + '/views/' + name + '.js');
+		assert.ok(viewSource.indexOf("CP.views.define('" + name + "'") >= 0, name + '.js 未注册对应视图');
+	});
+	assert.equal(html.indexOf('/luci-static') < 0, true, '独立 Web 不应引用 LuCI 静态资源');
+	assert.ok(read('internal/web/assets.go').indexOf('//go:embed assets') >= 0, '静态资源应嵌入二进制');
+});
+
+await test('CSP 仅允许同源脚本且静态资源不使用 eval/innerHTML', function() {
+	const routes = read('internal/web/routes.go');
+	const cspMatch = /contentSecurityPolicy\s*=\s*"([^"]+)"/.exec(routes);
+	assert.ok(cspMatch, '缺少 CSP 常量');
+	const csp = {};
+	cspMatch[1].split(';').map(function(part) { return part.trim(); }).filter(Boolean).forEach(function(part) {
+		const tokens = part.split(/\s+/);
+		csp[tokens[0]] = tokens.slice(1).join(' ');
+	});
+	assert.equal(csp['default-src'], "'self'");
+	assert.equal(csp['script-src'], "'self'", '脚本必须仅允许同源外链');
+	assert.equal(csp['frame-ancestors'], "'none'");
+	assert.equal(csp['object-src'], "'none'");
+	assert.equal(csp['base-uri'], "'none'");
+	assert.equal(csp['connect-src'], "'self'");
+	assert.equal(/unsafe-eval/.test(cspMatch[1]), false);
+	assert.equal(/script-src[^;]*unsafe-inline/.test(cspMatch[1]), false);
+	[ 'Content-Security-Policy', 'X-Content-Type-Options', 'X-Frame-Options', 'Referrer-Policy' ].forEach(function(header) {
+		assert.ok(routes.indexOf('w.Header().Set("' + header + '"') >= 0, '缺少安全响应头 ' + header);
+	});
+	assert.ok(routes.indexOf('"nosniff"') >= 0);
+	assert.ok(routes.indexOf('"DENY"') >= 0);
+	assert.ok(routes.indexOf('"no-referrer"') >= 0);
+
+	listAssetJs().forEach(function(file) {
+		const source = read(file);
+		assert.equal(/\beval\s*\(/.test(source), false, file + ' 不应使用 eval');
+		assert.equal(/new\s+Function\s*\(/.test(source), false, file + ' 不应使用 new Function');
+		assert.equal(/\.innerHTML\b/.test(source), false, file + ' 不应写入 innerHTML');
+	});
+});
+
+await test('独立 Web 运行时模态、通知与滚动样式类存在', function() {
+	const css = read(WEB_DIR + '/app.css');
+	[
+		'cp-modal-open', 'cp-modal-overlay', 'cp-modal-dialog', 'cp-modal-title',
+		'cp-modal-body', 'cp-modal-actions', 'cp-toasts', 'cp-toast'
+	].forEach(function(name) {
+		assert.ok(new RegExp('\\.' + name + '(?![\\w-])').test(css), 'app.css 缺少 .' + name);
+	});
+	assert.match(css, /\.cp-modal-actions\s*\{[^}]*justify-content:\s*flex-end/);
+	assert.match(css, /\.cp-pre\s*\{[^}]*white-space:\s*pre-wrap/);
+	assert.match(css, /\.cp-pre\s*\{[^}]*overflow:\s*auto/);
+	assert.match(css, /\.cp-modal-body\s*\{[^}]*overflow:\s*auto/);
+});
+
+await test('独立 Web RPC_SPEC 保留业务方法并可由 manager 分发', function() {
+	const source = read(WEB_DIR + '/views/common.js');
+	const start = source.indexOf('var RPC_SPEC = {');
+	const end = source.indexOf('\n};', start);
+	assert.ok(start >= 0 && end > start, 'RPC_SPEC 解析失败');
+	const block = source.slice(start, end);
+	const specParams = {};
+	Array.from(block.matchAll(/^\s*([a-z_]+):\s*\[([^\]]*)\]/gm)).forEach(function(match) {
+		specParams[match[1]] = Array.from(match[2].matchAll(/'([^']+)'/g)).map(function(item) { return item[1]; });
+	});
+	const methods = Object.keys(specParams).sort();
+	assert.deepEqual(methods, BUSINESS_METHODS.slice().sort());
+	assert.equal(methods.indexOf('get_basic') < 0, true, '独立 Web RPC_SPEC 不应包含 get_basic');
+	assert.equal(methods.indexOf('apply_basic') < 0, true, '独立 Web RPC_SPEC 不应包含 apply_basic');
+	const rpcGo = read('internal/manager/rpc.go');
+	const dispatch = rpcGo.slice(rpcGo.indexOf('func (m *Manager) dispatchRPC'));
+	const cases = Array.from(dispatch.matchAll(/case "([a-z_]+)":/g)).map(function(match) { return match[1]; });
+	BUSINESS_METHODS.forEach(function(method) {
+		assert.ok(cases.indexOf(method) >= 0, 'manager 分发缺少业务方法 ' + method);
+	});
+	const schemas = {
+		status: [],
+		get_config: [],
+		apply_config: goStructJSONFields(rpcGo, 'applyConfigParams'),
+		list_flows: goStructJSONFields(read('internal/flow/flow.go'), 'Query'),
+		get_flow: goStructJSONFields(rpcGo, 'getFlowParams'),
+		get_flow_content: goStructJSONFields(rpcGo, 'getFlowParams'),
+		clear_flows: [],
+		ca_cert: [],
+		diagnose: goStructJSONFields(read('internal/manager/diagnose.go'), 'DiagnoseRequest'),
+		test_upstream: goStructJSONFields(read('internal/manager/operations.go'), 'TestUpstreamRequest'),
+		list_clients: []
+	};
+	BUSINESS_METHODS.forEach(function(method) {
+		assert.deepEqual(specParams[method], schemas[method], 'RPC_SPEC 参数顺序应与 manager 结构体一致: ' + method);
+	});
+});
+
+await test('init.d 的启动顺序、停止预算与 term_timeout 保持不变', function() {
+	const initSource = read(INIT);
+	const managerInstance = initSource.slice(
+		initSource.indexOf('procd_open_instance manager'),
+		initSource.indexOf('procd_close_instance')
+	);
+	const guardStart = initSource.indexOf('procd_open_instance guard');
+	const guardInstance = initSource.slice(guardStart, initSource.indexOf('procd_close_instance', guardStart));
+	assert.ok(initSource.indexOf('START=90') >= 0);
+	assert.ok(initSource.indexOf('procd_open_instance manager') >= 0);
+	assert.ok(initSource.indexOf('procd_open_instance guard') >= 0);
+	assert.ok(initSource.indexOf('procd_set_param command "$PROG" run') >= 0);
+	assert.ok(initSource.indexOf('procd_set_param command "$PROG" guard') >= 0);
+	const stopBody = initSource.slice(initSource.indexOf('stop_service()'));
+	assert.ok(stopBody.indexOf('procd_kill "$name" manager') >= 0);
+	assert.ok(stopBody.indexOf('procd_kill "$name" guard') > stopBody.indexOf('procd_kill "$name" manager'));
+	assert.ok(initSource.indexOf('GUARD_STATE=/var/run/capture-proxy/guard-state.json') >= 0);
+	assert.ok(stopBody.indexOf('[ -e "$GUARD_STATE" ]') > stopBody.indexOf('procd_kill "$name" manager'));
+	assert.ok(initSource.indexOf('MANAGER_STOP_WAIT_SECONDS=') >= 0);
+	assert.ok(initSource.indexOf('GUARD_CLEANUP_WAIT_SECONDS=') >= 0);
+	assert.ok(stopBody.indexOf('while [ "$i" -lt "$MANAGER_STOP_WAIT_SECONDS" ] && manager_pid_running') >= 0);
+	assert.ok(stopBody.indexOf('while [ "$i" -lt "$GUARD_CLEANUP_WAIT_SECONDS" ] && [ -e "$GUARD_STATE" ]') >
+		stopBody.indexOf('procd_kill "$name" manager'));
+	assert.ok(stopBody.indexOf('procd_kill "$name" guard') > stopBody.indexOf('[ -e "$GUARD_STATE" ]'));
+	assert.ok(initSource.indexOf('TERM_TIMEOUT_SECONDS=') >= 0);
+	assert.ok(managerInstance.indexOf('procd_set_param term_timeout "$TERM_TIMEOUT_SECONDS"') >= 0);
+	assert.ok(guardInstance.indexOf('procd_set_param term_timeout "$TERM_TIMEOUT_SECONDS"') >= 0);
 	const stopBudgetMatch = /startStopTimeout\s*=\s*(\d+)\s*\*\s*time\.Second/.exec(read('internal/manager/manager.go'));
 	const termTimeoutMatch = /TERM_TIMEOUT_SECONDS=(\d+)/.exec(initSource);
 	const managerWaitMatch = /MANAGER_STOP_WAIT_SECONDS=(\d+)/.exec(initSource);
@@ -332,160 +768,626 @@ assert.ok(guardInstance.indexOf('procd_set_param term_timeout "$TERM_TIMEOUT_SEC
 	assert.ok(termTimeoutMatch && managerWaitMatch, 'init.d 缺少停止等待常量');
 	assert.ok(Number(termTimeoutMatch[1]) > Number(stopBudgetMatch[1]), 'procd term_timeout 必须大于 manager 内部停止预算');
 	assert.ok(Number(termTimeoutMatch[1]) <= Number(managerWaitMatch[1]), 'procd term_timeout 不应超过脚本停止等待');
-}
-ok('init.d 包含 START=90、manager/guard 双实例、停止顺序、guard 清理等待与 term_timeout');
+});
 
-const settingsSource = read(path.join(VIEW_DIR, 'settings.js'));
-assert.ok(settingsSource.indexOf('修改后需重启 manager 生效') >= 0);
-ok('settings 标注 flow_queue_size 需重启 manager');
-
-const viewFiles = expectedPages.map(function(page) { return path.join(VIEW_DIR, page + '.js'); });
-for (const file of [ path.join(VIEW_DIR, 'common.js') ].concat(viewFiles)) {
-	const source = read(file);
-	assert.ok(!/tls_aia|tls_emudhra/.test(source), '前端不应写死插件 ID 列表: ' + file);
-	assert.ok(!/console\.log/.test(source), '前端不应输出日志: ' + file);
-}
-ok('前端不写死插件 ID、无 console.log');
-
-// RPC_SPEC 与 rpcd list 参数名一致
-{
-	const loaded = loadCommon(function(method) { return { result: null }; });
-	Object.keys(loaded.mod.RPC_SPEC).forEach(function(method) {
-		assert.ok(rpcdList[method], 'rpcd list 缺少 ' + method);
-		assert.deepEqual(loaded.mod.RPC_SPEC[method].slice().sort(), Object.keys(rpcdList[method]).sort(),
-			'参数名不一致: ' + method);
+await test('前端不写死插件 ID、无 console.log 与 LuCI 依赖', function() {
+	listAssetJs().concat([ BASIC ]).forEach(function(file) {
+		const source = read(file);
+		assert.equal(source.indexOf('console.log') < 0, true, file + ' 不应输出 console.log');
+		assert.equal(/tls_aia|tls_emudhra/.test(source), false, file + ' 不应写死插件 ID');
 	});
-	ok('common RPC_SPEC 与 rpcd list 参数名逐项一致');
-}
-
-// ---------- common.js 行为测试 ----------
-await (async function envelopeTest() {
-	const loaded = loadCommon(function(method) {
-		if (method === 'status')
-			return { result: { revision: 3 } };
-		if (method === 'get_config')
-			return envelopeError('revision_conflict', '配置版本已变化', { current_revision: 4 });
-		return { result: null };
+	listAssetJs().forEach(function(file) {
+		const source = read(file);
+		assert.equal(/^'require\s/m.test(source), false, file + ' 不应保留 LuCI require');
+		assert.equal(/\brequire\s*\(/.test(source), false, file + ' 不应调用 LuCI require');
+		assert.equal(/\bL\.require\b|\bwindow\.L\b/.test(source), false, file + ' 不应依赖 LuCI 全局');
 	});
+	const settingsSource = read(WEB_DIR + '/views/settings.js');
+	assert.ok(settingsSource.indexOf('修改后需重启 manager 生效') >= 0, '设置页应标注 flow_queue_size 需重启');
+});
 
-	assert.deepEqual(await loaded.mod.call('status', {}), { revision: 3 });
-	await assert.rejects(loaded.mod.call('get_config', {}), function(err) {
-		return err.code === 'revision_conflict' && err.message === '配置版本已变化' && err.details.current_revision === 4;
+// ========== 独立 Web 运行时 ==========
+
+await test('运行时 CP.dom.el 安全创建属性、文本与事件', function() {
+	const env = createWebEnv();
+	const CP = env.CP;
+	const clicks = [];
+	const node = CP.dom.el('input', {
+		type: 'checkbox',
+		id: 'cp-test',
+		'class': 'a b',
+		value: 0,
+		checked: 'checked',
+		disabled: false,
+		title: '<b>危险</b>',
+		style: { display: 'none' },
+		click: function() { clicks.push('click'); }
+	}, '文本 <img onerror=1>', '<b>加粗</b>', null, false);
+	assert.equal(node.nodeType, 1);
+	assert.equal(node.localName, 'input');
+	assert.equal(node.getAttribute('type'), 'checkbox');
+	assert.equal(node.getAttribute('id'), 'cp-test');
+	assert.equal(node.className, 'a b');
+	assert.equal(node.value, '0');
+	assert.equal(node.checked, true);
+	assert.equal(node.disabled, false);
+	assert.equal(node.getAttribute('title'), '<b>危险</b>');
+	assert.equal(node.style.display, 'none');
+	assert.equal(node.childNodes.length, 2, 'null/false 子项应被跳过');
+	assert.equal(node.childNodes[0].nodeType, 3);
+	assert.equal(node.childNodes[0].textContent, '文本 <img onerror=1>');
+	assert.equal(node.childNodes[1].nodeType, 3);
+	assert.equal(node.childNodes[1].textContent, '<b>加粗</b>');
+	assert.equal(textOf(node), '文本 <img onerror=1><b>加粗</b>');
+	dispatch(node, 'click');
+	assert.deepEqual(clicks, [ 'click' ]);
+});
+
+await test('运行时 CP.dom.content 替换子节点并安全追加文本', function() {
+	const env = createWebEnv();
+	const CP = env.CP;
+	const root = CP.dom.el('div', {}, '旧内容', CP.dom.el('span', {}, '旧节点'));
+	const child = CP.dom.el('em', {}, '新节点');
+	const returned = CP.dom.content(root, [ child, '文本', null, false, [ '嵌套' ] ]);
+	assert.equal(returned, root);
+	assert.equal(root.childNodes.length, 3);
+	assert.equal(root.childNodes[0], child);
+	assert.equal(root.childNodes[1].nodeType, 3);
+	assert.equal(textOf(root), '新节点文本嵌套');
+	assert.equal(CP.dom.content(null, 'x'), null);
+	CP.dom.append(root, [ '尾' ]);
+	assert.equal(textOf(root), '新节点文本嵌套尾');
+});
+
+await test('运行时 CP.views 注册与重定义按现有实现覆盖', function() {
+	const env = createWebEnv();
+	const CP = env.CP;
+	const first = { name: 'first' };
+	const second = { name: 'second' };
+	CP.views.define('alpha', first);
+	assert.equal(CP.views.get('alpha'), first);
+	CP.views.define('alpha', second);
+	assert.equal(CP.views.get('alpha'), second, '同名视图重复注册应由后者覆盖');
+	assert.equal(CP.views.get('missing'), null);
+	assert.equal(CP.views.get('toString'), null);
+});
+
+await test('运行时 toast 类型、定时自动关闭与手动关闭', function() {
+	const env = createWebEnv();
+	const CP = env.CP;
+	const runtimeSource = read(WEB_DIR + '/runtime.js');
+	const toastTimeout = /setTimeout\(remove, type === 'error' \|\| type === 'warning' \? (\d+) : (\d+)\)/.exec(runtimeSource);
+	assert.ok(toastTimeout, '无法解析 toast 定时时长');
+	const warningTimeout = Number(toastTimeout[1]);
+	const infoTimeout = Number(toastTimeout[2]);
+	const warn = CP.runtime.notify('warn', '警告文本');
+	assert.ok(warn.className.indexOf('cp-toast-warning') >= 0);
+	assert.equal(warn.getAttribute('role'), 'alert');
+	assert.ok(textOf(warn).indexOf('警告文本') >= 0);
+	const container = env.document.getElementById('cp-toasts');
+	assert.ok(container);
+	assert.equal(container.childNodes.length, 1);
+	const pending = env.timers.pending();
+	assert.equal(pending.length, 1);
+	assert.equal(pending[0].delay, warningTimeout);
+	const close = warn.querySelector('.cp-toast-close');
+	assert.equal(close.getAttribute('aria-label'), '关闭提示');
+	dispatch(close, 'click');
+	assert.equal(warn.parentNode, null);
+	assert.equal(env.timers.pending().length, 0, '手动关闭应清除定时器');
+	const info = CP.runtime.notify('unknown', '提示文本');
+	assert.ok(info.className.indexOf('cp-toast-info') >= 0);
+	assert.equal(info.getAttribute('role'), 'status');
+	assert.equal(env.timers.pending()[0].delay, infoTimeout);
+	assert.equal(env.document.getElementById('cp-toasts'), container, 'toast 容器应复用');
+	env.timers.runAll();
+	assert.equal(info.parentNode, null, '定时器到期应自动移除');
+});
+
+await test('运行时模态焦点陷阱、Escape、遮罩与焦点恢复', async function() {
+	const env = createWebEnv();
+	const CP = env.CP;
+	const trigger = CP.dom.el('button', {}, '打开');
+	env.document.body.appendChild(trigger);
+	const app = CP.dom.el('div', { id: 'app' }, '应用');
+	env.document.body.appendChild(app);
+	trigger.focus();
+	const modalPromise = CP.runtime.modal({
+		title: '确认操作',
+		content: CP.dom.el('p', {}, '内容'),
+		actions: [
+			{ label: '取消', value: false, className: 'btn' },
+			{ label: '确认', value: true, className: 'cbi-button cbi-button-negative' }
+		]
 	});
-	ok('响应包解包 {result} / {error}');
+	const overlay = env.document.querySelector('.cp-modal-overlay');
+	const dialog = env.document.querySelector('.cp-modal-dialog');
+	assert.ok(overlay && dialog);
+	assert.equal(env.document.body.classList.contains('cp-modal-open'), true);
+	assert.equal(app.getAttribute('aria-hidden'), 'true');
+	assert.equal(dialog.getAttribute('role'), 'dialog');
+	assert.equal(dialog.getAttribute('aria-modal'), 'true');
+	const title = dialog.querySelector('.cp-modal-title');
+	assert.ok(title);
+	assert.equal(dialog.getAttribute('aria-labelledby'), title.getAttribute('id'));
+	assert.ok(textOf(dialog).indexOf('确认操作') >= 0);
+	const buttons = dialog.querySelectorAll('button');
+	assert.equal(buttons.length, 2);
+	assert.equal(env.document.activeElement, buttons[0], '初始焦点应在第一个可聚焦元素');
+	dispatchDocument(env.document, 'keydown', { key: 'Tab', shiftKey: true });
+	assert.equal(env.document.activeElement, buttons[1], '首元素 Shift+Tab 应聚焦最后元素');
+	dispatchDocument(env.document, 'keydown', { key: 'Tab', shiftKey: false });
+	assert.equal(env.document.activeElement, buttons[0], '最后元素 Tab 应回到首元素');
+	trigger.focus();
+	dispatchDocument(env.document, 'keydown', { key: 'Tab', shiftKey: false });
+	assert.equal(env.document.activeElement, buttons[0], '焦点在模态外时 Tab 应拉回模态内');
+	dispatchDocument(env.document, 'keydown', { key: 'Escape' });
+	assert.equal(await modalPromise, null);
+	assert.equal(env.document.querySelector('.cp-modal-overlay'), null);
+	assert.equal(env.document.body.classList.contains('cp-modal-open'), false);
+	assert.equal(app.getAttribute('aria-hidden'), null, '关闭后应移除 aria-hidden');
+	assert.equal(env.timers.pending().length, 1, '焦点恢复应由定时器异步执行');
+	env.timers.runAll();
+	assert.equal(env.document.activeElement, trigger, '关闭后应恢复先前焦点');
+});
 
-	const bad = loadCommon(function() { return { result: 1, unexpected: true }; });
-	assert.deepEqual(await bad.mod.call('status', {}), 1);
-	const bad2 = loadCommon(function() { return { something: 'else' }; });
-	await assert.rejects(bad2.mod.call('status', {}), function(err) { return err.code === 'invalid_response'; });
-	ok('异常响应包被拒绝');
-})();
+await test('运行时模态动作结果、遮罩关闭与替换前一个模态', async function() {
+	const env = createWebEnv();
+	const CP = env.CP;
+	const firstPromise = CP.runtime.modal({
+		title: '选择',
+		actions: [ { label: '取消', value: false }, { label: '确认', value: true } ]
+	});
+	const firstDialog = env.document.querySelector('.cp-modal-dialog');
+	const confirmButton = firstDialog.querySelectorAll('button').find(function(button) { return textOf(button) === '确认'; });
+	assert.ok(confirmButton);
+	dispatch(confirmButton, 'click');
+	assert.equal(await firstPromise, true);
 
-await (async function riskRetryTest() {
-	let applyCalls = 0;
-	const loaded = loadCommon(function(method, params) {
-		if (method === 'apply_config') {
-			applyCalls++;
-			if (applyCalls === 1)
-				return envelopeError('risk_acknowledgement_required', '关闭 eMudhra 安全基线需要显式确认风险', {
-					devices: [ { mac: '02:00:00:00:00:01', name: '手机' } ]
-				});
-			return { result: { revision: 2, config: { revision: 2 } } };
+	const overlayPromise = CP.runtime.modal({
+		title: '遮罩',
+		content: CP.dom.el('p', {}, '内容')
+	});
+	const overlay = env.document.querySelector('.cp-modal-overlay');
+	dispatch(overlay, 'click');
+	assert.equal(await overlayPromise, null);
+
+	const replaced = CP.runtime.modal({
+		title: '一',
+		actions: [ { label: '一', value: 1 } ]
+	});
+	const active = CP.runtime.modal({
+		title: '二',
+		actions: [ { label: '二', value: 2 } ]
+	});
+	assert.equal(await replaced, null, '打开新模态应关闭前一个');
+	const lastDialog = env.document.querySelector('.cp-modal-dialog');
+	const lastButton = lastDialog.querySelectorAll('button')[0];
+	dispatch(lastButton, 'click');
+	assert.equal(await active, 2);
+});
+
+await test('CP.api.fetch 构造同源请求并解析成功响应', async function() {
+	const env = createWebEnv({
+		respond: function(record) {
+			return Promise.resolve(jsonResponse(200, { url: record.url }));
 		}
-		throw new Error('unexpected ' + method);
-	}, 'confirm');
+	});
+	const CP = env.CP;
+	const result = await CP.api.fetch('/api/test', {
+		method: 'POST',
+		headers: { 'x-custom': 'v', accept: 'application/json' },
+		body: { a: 1 }
+	});
+	assert.deepEqual(result, { url: '/api/test' });
+	const call = env.fetchCalls[0];
+	assert.equal(call.url, '/api/test');
+	assert.equal(call.init.method, 'POST');
+	assert.equal(call.init.credentials, 'same-origin');
+	assert.equal(call.init.cache, 'no-store');
+	assert.equal(call.init.headers['x-custom'], 'v');
+	assert.equal(call.init.headers.accept, 'application/json');
+	assert.equal(Object.keys(call.init.headers).filter(function(key) { return key.toLowerCase() === 'accept'; }).length, 1,
+		'Accept 头不应重复');
+	assert.equal(call.init.headers['Content-Type'], 'application/json');
+	assert.equal(call.init.body, JSON.stringify({ a: 1 }));
 
-	const result = await loaded.mod.applyConfig({ revision: 1, capture_enabled: false }, 1, { successMessage: '已应用' });
+	const getResult = await CP.api.fetch('/api/other');
+	assert.deepEqual(getResult, { url: '/api/other' });
+	assert.equal(env.fetchCalls[1].init.method, 'GET');
+	assert.equal(env.fetchCalls[1].init.headers.Accept, 'application/json');
+	assert.equal(env.fetchCalls[1].init.body, undefined);
+});
+
+await test('CP.api.fetch 处理 401 回调、429 Retry-After 与网络错误', async function() {
+	const unauthorized = [];
+	const env = createWebEnv({
+		respond: function(record) {
+			if (record.url === '/api/unauth')
+				return Promise.resolve(jsonResponse(401, { error: { code: 'unauthorized', message: '未登录', details: { a: 1 } } }));
+			if (record.url === '/api/unauth-skip')
+				return Promise.resolve(jsonResponse(401, { error: { code: 'unauthorized', message: '未登录' } }));
+			if (record.url === '/api/rate')
+				return Promise.resolve(jsonResponse(429, { error: { code: 'login_rate_limited', message: '登录失败次数过多' } }, { 'Retry-After': '7' }));
+			if (record.url === '/api/badjson')
+				return Promise.resolve(rawResponse(200, 'not-json'));
+			return Promise.reject(new Error('底层失败'));
+		}
+	});
+	const CP = env.CP;
+	CP.auth.handleUnauthorized = function(err) { unauthorized.push(err); };
+
+	await assert.rejects(CP.api.fetch('/api/unauth'), function(err) {
+		return err.code === 'unauthorized' && err.message === '未登录' && err.status === 401 &&
+			err.reported === true && err.details.a === 1;
+	});
+	assert.equal(unauthorized.length, 1);
+	assert.equal(unauthorized[0].reported, true);
+
+	await assert.rejects(CP.api.fetch('/api/unauth-skip', { skipUnauthorized: true }), function(err) {
+		return err.code === 'unauthorized' && err.status === 401 && err.reported === undefined;
+	});
+	assert.equal(unauthorized.length, 1, 'skipUnauthorized 不应触发会话失效回调');
+
+	await assert.rejects(CP.api.fetch('/api/rate'), function(err) {
+		return err.code === 'login_rate_limited' && err.status === 429 && err.retryAfter === 7;
+	});
+	await assert.rejects(CP.api.fetch('/api/badjson'), function(err) {
+		return err.code === 'invalid_response' && err.status === 200;
+	});
+	await assert.rejects(CP.api.fetch('/api/network'), function(err) {
+		return err.code === 'network_error' &&
+			err.message.indexOf('无法连接管理服务') >= 0 && err.cause instanceof Error;
+	});
+
+	const syncEnv = createWebEnv({
+		respond: function() { throw new Error('同步失败'); }
+	});
+	await assert.rejects(syncEnv.CP.api.fetch('/api/sync'), function(err) {
+		return err.code === 'network_error' && err.cause && err.cause.message === '同步失败';
+	});
+});
+
+await test('CP.session 初始值保留空会话并支持已有会话', function() {
+	const env = createWebEnv();
+	assert.deepEqual(env.CP.session, { authenticated: false, username: '', csrf: '' });
+	assert.equal(typeof(env.CP.auth.handleUnauthorized), 'function');
+	const session = { authenticated: true, username: 'admin', csrf: 'tok' };
+	const seeded = createWebEnv({ seed: { session: session } });
+	assert.equal(seeded.CP.session, session, '已有 session 应保留');
+});
+
+await test('会话接口返回未认证时只显示登录页', async function() {
+	let viewLoaded = false;
+	const env = createWebEnv({
+		hash: '#/overview',
+		respond: function(record) {
+			if (record.url === '/api/session')
+				return Promise.resolve(jsonResponse(200, { authenticated: false }));
+			return Promise.reject(new Error('未预期请求 ' + record.url));
+		}
+	});
+	const app = env.document.createElement('main');
+	app.setAttribute('id', 'app');
+	env.document.body.appendChild(app);
+	env.CP.views.define('overview', {
+		load: function() {
+			viewLoaded = true;
+			return Promise.resolve({});
+		},
+		render: function() {
+			return env.CP.dom.el('div', {}, '管理内容');
+		}
+	});
+	loadApp(env);
+	await settle(2);
+	assert.equal(viewLoaded, false, '未认证不应加载业务视图');
+	assert.equal(env.CP.session.authenticated, false);
+	const text = textOf(app);
+	assert.ok(text.indexOf('登录') >= 0);
+	assert.ok(text.indexOf('管理内容') < 0);
+});
+
+await test('会话 401 后清除 CP.session 并回到登录页', async function() {
+	let rpcRequests = 0;
+	const env = createWebEnv({
+		hash: '#/overview',
+		respond: function(record) {
+			if (record.url === '/api/session')
+				return Promise.resolve(jsonResponse(200, { authenticated: true, username: 'admin', csrf_token: 'csrf-1' }));
+			if (record.url === '/api/rpc') {
+				rpcRequests++;
+				return Promise.resolve(jsonResponse(401, { error: { code: 'unauthorized', message: '未登录或会话已过期' } }));
+			}
+			return Promise.reject(new Error('未预期请求 ' + record.url));
+		}
+	});
+	const app = env.document.createElement('main');
+	app.setAttribute('id', 'app');
+	env.document.body.appendChild(app);
+	env.CP.views.define('overview', {
+		load: function() {
+			return env.CP.api.fetch('/api/rpc', {
+				method: 'POST',
+				headers: { 'X-CSRF-Token': env.CP.session.csrf },
+				body: { method: 'status' }
+			});
+		},
+		render: function() {
+			return env.CP.dom.el('div', {}, '管理内容');
+		}
+	});
+	loadApp(env);
+	await settle(3);
+	assert.equal(rpcRequests, 1);
+	assert.deepEqual(env.CP.session, { authenticated: false, username: '', csrf: '' });
+	const text = textOf(app);
+	assert.ok(text.indexOf('会话已过期，请重新登录') >= 0, '登录页应提示会话过期');
+	assert.ok(text.indexOf('管理内容') < 0, '过期后不应保留管理内容');
+	assert.equal(env.document.title, '登录 · 抓包代理');
+});
+
+for (const target of [ '/api/rpc', '/api/logout' ]) {
+	await test(target + ' 检测到其他标签页变更会话时清空旧页，不重放操作', async function() {
+		const env = createViewEnv({
+			view: 'overview',
+			respond: record => {
+				if (record.url === '/api/session')
+					return jsonResponse(200, { authenticated: true, username: 'test', csrf_token: 'test' });
+				if (record.url === target && record.body?.method !== 'status')
+					return jsonResponse(403, { error: { code: 'csrf_failed' } });
+				return jsonResponse(200, { result: { version: 'old-page' } });
+			}
+		});
+		const body = env.document.body;
+		body.appendChild(env.CP.dom.el('main', { id: 'app' }));
+		loadApp(env);
+		await settle();
+		assert.match(textOf(body), /old-page/);
+		if (target === '/api/logout')
+			click(findButtonByText(body, '退出'));
+		else
+			await assert.rejects(env.CP.common.call('clear_flows', {}), { code: 'csrf_failed' });
+		await settle();
+		assert.equal(env.fetchCalls.filter(r => r.url === target && r.body?.method !== 'status').length, 1);
+		assert.equal(env.CP.session.authenticated, false);
+		assert.doesNotMatch(textOf(body), /old-page/);
+		assert.match(textOf(body), /重新登录/);
+	});
+}
+
+await test('溢出的详情可用键盘聚焦，且有可访问名称', function() {
+	const env = createWebEnv();
+	const create = env.document.createElement.bind(env.document);
+	env.document.createElement = function(tag) {
+		return Object.assign(create(tag), { scrollHeight: 900, clientHeight: 450 });
+	};
+	env.CP.runtime.modal({ title: 'Flow 详情', content: 'detail' });
+	const region = env.document.querySelector('.cp-modal-body');
+	assert.equal(region.getAttribute('tabindex'), '0');
+	assert.equal(region.getAttribute('aria-labelledby'), env.document.querySelector('.cp-modal-title').id);
+	assert.equal(env.document.activeElement, region);
+	dispatchDocument(env.document, 'keydown', { key: 'Tab', shiftKey: true });
+	assert.equal(env.document.activeElement.localName, 'button');
+});
+
+// ========== common 行为 ==========
+
+await test('common.unwrap 与 call 解包 result/error 及异常响应', async function() {
+	const env = createViewEnv({
+		respond: rpcRespond({
+			status: function() { return { result: { revision: 3 } }; },
+			get_config: function() {
+				return { error: { code: 'revision_conflict', message: '配置版本已变化', details: { current_revision: 4 } } };
+			}
+		})
+	});
+	const common = env.CP.common;
+	assert.deepEqual(common.unwrap({ result: null }), null);
+	assert.equal(common.unwrap({ result: { a: 1 } }).a, 1);
+	assert.equal(common.unwrap({ result: 1, unexpected: true }), 1);
+	assert.throws(function() {
+		common.unwrap({ error: { code: 'x', message: '错误', details: { n: 1 } } });
+	}, function(err) {
+		return err.code === 'x' && err.message === '错误' && err.details.n === 1;
+	});
+	assert.throws(function() { common.unwrap({ something: 'else' }); }, function(err) {
+		return err.code === 'invalid_response';
+	});
+
+	const status = await common.call('status', {});
+	assert.deepEqual(status, { revision: 3 });
+	await assert.rejects(common.call('get_config', {}), function(err) {
+		return err.code === 'revision_conflict' && err.message === '配置版本已变化' &&
+			err.details.current_revision === 4 && err.status === 409;
+	});
+	await assert.rejects(common.call('not_a_method', {}), function(err) {
+		return err.code === 'bad_request';
+	});
+	assert.equal(env.fetchCalls.length, 2, '未知方法不应发起请求');
+});
+
+await test('风险确认后以 risk_acknowledged=true 重试一次', async function() {
+	let applyCalls = 0;
+	const env = createViewEnv({
+		respond: rpcRespond({
+			apply_config: function(params) {
+				applyCalls++;
+				if (applyCalls === 1) {
+					return { error: {
+						code: 'risk_acknowledgement_required',
+						message: '关闭 eMudhra 安全基线需要显式确认风险',
+						details: { devices: [ { mac: '02:00:00:00:00:01', name: '手机' } ] }
+					} };
+				}
+				return { result: { revision: 2, config: params.config } };
+			}
+		})
+	});
+	const common = env.CP.common;
+	const notifications = recordNotifications(env);
+	const modals = [];
+	env.CP.runtime.modal = function(options) {
+		modals.push(options);
+		return Promise.resolve(true);
+	};
+	const result = await common.applyConfig({ revision: 1, capture_enabled: false }, 1, { successMessage: '已应用' });
 	assert.equal(result.revision, 2);
 	assert.equal(applyCalls, 2);
-	const applyCallList = loaded.calls.filter(function(call) { return call.method === 'apply_config'; });
-	assert.equal(applyCallList[0].params.risk_acknowledged, false);
-	assert.equal(applyCallList[1].params.risk_acknowledged, true);
-	assert.equal(applyCallList[0].params.expected_revision, 1);
-	assert.equal(applyCallList[1].params.expected_revision, 1);
-	assert.equal(loaded.uiState.modals.indexOf('确认风险') >= 0, true);
-	ok('risk_acknowledgement_required：展示设备、确认后以 risk_acknowledged=true 重试一次');
-})();
+	const applyRecords = rpcCalls(env, 'apply_config');
+	assert.equal(applyRecords.length, 2);
+	assert.equal(applyRecords[0].body.params.risk_acknowledged, false);
+	assert.equal(applyRecords[1].body.params.risk_acknowledged, true);
+	assert.equal(applyRecords[0].body.params.expected_revision, 1);
+	assert.equal(applyRecords[1].body.params.expected_revision, 1);
+	assert.deepEqual(applyRecords[0].body.params.config, { revision: 1, capture_enabled: false });
+	assert.equal(modals.length, 1);
+	assert.equal(modals[0].title, '确认风险');
+	const modalText = textOf(modals[0].content);
+	assert.ok(modalText.indexOf('手机') >= 0 && modalText.indexOf('02:00:00:00:00:01') >= 0);
+	assert.ok(modalText.indexOf('risk_acknowledged=true') >= 0);
+	assert.ok(notifications.some(function(n) { return n.type === 'info' && n.message === '已应用'; }));
+});
 
-await (async function riskCancelTest() {
-	let applyCalls = 0;
-	const loaded = loadCommon(function(method) {
-		if (method === 'apply_config') {
-			applyCalls++;
-			return envelopeError('risk_acknowledgement_required', '需要确认风险', {
-				devices: [ { mac: '02:00:00:00:00:01', name: '手机' } ]
-			});
-		}
-		return { result: null };
-	}, 'cancel');
-
-	await assert.rejects(loaded.mod.applyConfig({ revision: 1 }, 1, {}), function(err) {
-		return err.cancelled === true && err.code === 'cancelled';
+await test('取消风险确认不重试且不提示错误', async function() {
+	const env = createViewEnv({
+		respond: rpcRespond({
+			apply_config: function() {
+				return { error: {
+					code: 'risk_acknowledgement_required',
+					message: '需要确认风险',
+					details: { devices: [] }
+				} };
+			}
+		})
 	});
-	assert.equal(applyCalls, 1);
-	assert.equal(loaded.uiState.notifications.filter(function(n) { return n.type === 'error'; }).length, 0);
-	ok('取消风险确认不会重试且不产生错误提示');
-})();
+	const common = env.CP.common;
+	const notifications = recordNotifications(env);
+	env.CP.runtime.modal = function() { return Promise.resolve(false); };
+	await assert.rejects(common.applyConfig({ revision: 1 }, 1, {}), function(err) {
+		return err.cancelled === true && err.code === 'cancelled' && err.reported === true;
+	});
+	assert.equal(rpcCalls(env, 'apply_config').length, 1);
+	assert.equal(notifications.filter(function(n) { return n.type === 'error'; }).length, 0);
+});
 
-await (async function conflictTest() {
-	let applyCalls = 0;
-	let conflictCalls = 0;
+await test('revision_conflict 重新 get_config 后更新 store 并提示', async function() {
 	const fresh = { revision: 5, config: { revision: 5, capture_enabled: true } };
-	const loaded = loadCommon(function(method) {
-		if (method === 'apply_config') {
-			applyCalls++;
-			return envelopeError('revision_conflict', '配置版本已变化', { current_revision: 5 });
-		}
-		if (method === 'get_config')
-			return { result: fresh };
-		throw new Error('unexpected ' + method);
+	let conflictCallbacks = 0;
+	const env = createViewEnv({
+		respond: rpcRespond({
+			apply_config: function() {
+				return { error: { code: 'revision_conflict', message: '配置版本已变化', details: { current_revision: 5 } } };
+			},
+			get_config: function() { return { result: fresh }; }
+		})
 	});
-
+	const common = env.CP.common;
+	const notifications = recordNotifications(env);
 	const store = { revision: 1, config: { revision: 1, capture_enabled: false } };
-	await assert.rejects(loaded.mod.saveConfig(store, { revision: 1, capture_enabled: true }, {
-		onConflictReload: function(next) { conflictCalls++; assert.deepEqual(next, fresh); }
+	await assert.rejects(common.saveConfig(store, { revision: 1, capture_enabled: true }, {
+		onConflictReload: function(next) {
+			conflictCallbacks++;
+			assert.deepEqual(next, fresh);
+		}
 	}), function(err) {
-		return err.code === 'revision_conflict';
+		return err.code === 'revision_conflict' && err.reported === true;
 	});
-	assert.equal(applyCalls, 1);
-	assert.equal(conflictCalls, 1);
+	assert.equal(conflictCallbacks, 1);
+	assert.equal(rpcCalls(env, 'apply_config').length, 1);
+	assert.equal(rpcCalls(env, 'get_config').length, 1);
 	assert.equal(store.revision, 5);
 	assert.deepEqual(store.config, fresh.config);
-	assert.ok(loaded.uiState.notifications.some(function(n) {
-		return n.type === 'warning' && n.text.indexOf('已重新加载配置') >= 0;
+	assert.ok(notifications.some(function(n) {
+		return n.type === 'warning' && n.message.indexOf('已重新加载配置') >= 0;
 	}));
-	ok('revision_conflict：重新 get_config、更新 store 并提示');
-})();
+});
 
-await (async function passwordTest() {
-	const loaded = loadCommon(function() { return { result: null }; });
-	const common = loaded.mod;
+await test('revision_conflict 重载完成前不更新 store', async function() {
+	let resolveGate;
+	const gate = new Promise(function(resolve) { resolveGate = resolve; });
+	const fresh = { revision: 5, config: { revision: 5 } };
+	const env = createViewEnv({
+		respond: rpcRespond({
+			apply_config: function() {
+				return { error: { code: 'revision_conflict', message: '配置版本已变化' } };
+			},
+			get_config: function() { return { result: fresh }; }
+		})
+	});
+	const common = env.CP.common;
+	const notifications = recordNotifications(env);
+	const store = { revision: 1, config: { revision: 1 } };
+	let callbackCalled = false;
+	let settled = false;
+	const saving = common.saveConfig(store, { revision: 1 }, {
+		onConflictReload: function(next) {
+			callbackCalled = true;
+			assert.equal(next.revision, 5);
+			return gate;
+		}
+	});
+	saving.then(function() { settled = true; }, function() { settled = true; });
+	await settle(2);
+	assert.equal(callbackCalled, true);
+	assert.equal(settled, false, '重载完成前不应结束');
+	assert.equal(store.revision, 1, '重载完成前 store 应保持旧值');
+	assert.equal(notifications.filter(function(n) { return n.type === 'warning'; }).length, 0);
+	resolveGate();
+	await assert.rejects(saving, function(err) {
+		return err.code === 'revision_conflict' && err.reported === true;
+	});
+	assert.equal(store.revision, 5);
+	assert.deepEqual(store.config, fresh.config);
+	assert.ok(notifications.some(function(n) {
+		return n.type === 'warning' && n.message.indexOf('已重新加载配置') >= 0;
+	}));
+});
 
-	const existing = { id: 'p1', password_set: true, tls: {}, name: 'x' };
-	common.applyUpstreamPassword(existing, '', false);
-	assert.equal(existing.password, '');
-	assert.equal(existing.password_set, true);
-	assert.equal(JSON.stringify(existing).indexOf('secret') < 0, true);
+await test('revision_conflict 重载失败保持旧 store 且只提示一次', async function() {
+	let rejectRefresh;
+	const failingGate = new Promise(function(resolve, reject) { rejectRefresh = reject; });
+	const refreshError = new Error('刷新失败');
+	const fresh = { revision: 6, config: { revision: 6 } };
+	const env = createViewEnv({
+		respond: rpcRespond({
+			apply_config: function() {
+				return { error: { code: 'revision_conflict', message: '配置版本已变化' } };
+			},
+			get_config: function() { return { result: fresh }; }
+		})
+	});
+	const common = env.CP.common;
+	const notifications = recordNotifications(env);
+	const store = { revision: 1, config: { revision: 1 } };
+	let reportedRefreshError = null;
+	const saving = common.saveConfig(store, { revision: 1 }, {
+		onConflictReload: function() {
+			reportedRefreshError = common.notifyError(refreshError);
+			return failingGate;
+		}
+	});
+	const checked = assert.rejects(saving, function(err) {
+		return err.code === 'revision_conflict' && err.reported === true;
+	});
+	await settle(2);
+	assert.equal(store.revision, 1);
+	assert.ok(reportedRefreshError);
+	rejectRefresh(reportedRefreshError);
+	await checked;
+	assert.equal(store.revision, 1, '重载失败后 store 应保持旧值');
+	assert.equal(notifications.filter(function(n) {
+		return n.type === 'error' && n.message.indexOf('刷新失败') >= 0;
+	}).length, 1, '页面已提示的刷新错误不应重复提示');
+	assert.equal(notifications.some(function(n) { return n.message.indexOf('已重新加载配置') >= 0; }), false);
+	assert.ok(notifications.some(function(n) {
+		return n.type === 'warning' && n.message.indexOf('手动刷新') >= 0;
+	}));
+});
 
-	common.applyUpstreamPassword(existing, 'new-secret', false);
-	assert.equal(existing.password, 'new-secret');
-	assert.equal(existing.password_set, false);
-
-	const fresh = { id: 'p2' };
-	common.applyUpstreamPassword(fresh, '', false);
-	assert.equal('password' in fresh, false);
-	assert.equal('password_set' in fresh, false);
-
-	common.applyUpstreamPassword(existing, 'ignored-secret', true);
-	assert.equal(existing.password, '');
-	assert.equal(existing.password_set, false);
-	ok('密码保留：空密码保持 password_set=true / 新密码替换 / 清除已保存密码 / 新上游无密码');
-})();
-
-await (async function helpersTest() {
-	const loaded = loadCommon(function() { return { result: null }; });
-	const common = loaded.mod;
-
+await test('通用助手：MAC 规范化、插件 JSON 校验、正文安全解码与文本行解析', function() {
+	const env = createViewEnv();
+	const common = env.CP.common;
 	assert.equal(common.validateMAC('02:00:00:00:00:01'), '02:00:00:00:00:01');
 	assert.equal(common.validateMAC('AA-BB-CC-DD-EE-FF'), 'aa:bb:cc:dd:ee:ff');
 	assert.equal(common.validateMAC('0200.0000.0001'), '02:00:00:00:00:01');
@@ -495,124 +1397,285 @@ await (async function helpersTest() {
 
 	assert.deepEqual(common.parseJSONParams(' {"a": {"b": 1}} ', 'x'), { a: { b: 1 } });
 	assert.equal(common.parseJSONParams('   ', 'x'), undefined);
-	assert.throws(function() { common.parseJSONParams('{bad', '插件参数'); }, /不是合法 JSON/);
+	assert.throws(function() { common.parseJSONParams('{bad', '插件参数'); }, /插件参数 不是合法 JSON/);
 	assert.deepEqual(common.parseLines(' a.com\n\n *.b.com \r\n'), [ 'a.com', '*.b.com' ]);
 
-	const text = common.decodeBodySample(Buffer.from('hello, 世界').toString('base64'));
-	assert.equal(text.kind, 'text');
-	assert.equal(text.text, 'hello, 世界');
-	assert.equal(text.bytes, Buffer.byteLength('hello, 世界'));
+	const textSample = common.decodeBodySample(Buffer.from('hello, 世界').toString('base64'));
+	assert.equal(textSample.kind, 'text');
+	assert.equal(textSample.text, 'hello, 世界');
+	assert.equal(textSample.bytes, Buffer.byteLength('hello, 世界'));
 
-	const binary = common.decodeBodySample(Buffer.from([ 0, 1, 2, 0xff ]).toString('base64'));
+	const binaryBase64 = Buffer.from([ 0, 1, 2, 0xff ]).toString('base64');
+	const binary = common.decodeBodySample(binaryBase64);
 	assert.equal(binary.kind, 'base64');
-	assert.ok(binary.text.length > 0);
+	assert.equal(binary.text, binaryBase64);
+	assert.equal(binary.bytes, 4);
+
+	const controlBase64 = Buffer.from([ 0x61, 0x00, 0x62 ]).toString('base64');
+	const control = common.decodeBodySample(controlBase64);
+	assert.equal(control.kind, 'base64');
+	assert.equal(control.text, controlBase64);
+
 	const broken = common.decodeBodySample('not-base64-@@@');
 	assert.equal(broken.kind, 'base64');
-	assert.equal(common.decodeBodySample(null).kind, 'empty');
-	ok('MAC/插件 JSON/正文 base64 安全解码/文本行解析');
-})();
+	assert.equal(broken.text, 'not-base64-@@@');
+	assert.equal(broken.bytes, 0);
+	assert.deepEqual(common.decodeBodySample(null), { kind: 'empty', text: '', bytes: 0 });
+	assert.deepEqual(common.decodeBodySample(''), { kind: 'empty', text: '', bytes: 0 });
+});
 
-await (async function notificationSignatureTest() {
-	for (const signature of [ 'legacy', 'modern' ]) {
-		const loaded = loadCommon(function() { return { result: null }; }, 'none', signature);
-		assert.equal(loaded.ui.addNotification.length, signature === 'legacy' ? 3 : 2, '通知 mock 签名长度错误');
-		for (const type of [ 'error', 'warning', 'info' ]) {
-			loaded.mod.notify(type, '提示-' + type);
-			const notification = loaded.uiState.notifications[loaded.uiState.notifications.length - 1];
-			assert.equal(notification.title, null);
-			assert.equal(notification.text, '提示-' + type);
-			assert.ok(notification.classes.indexOf(type) >= 0, signature + ' 未通过 class 传递 ' + type);
-			if (signature === 'legacy')
-				assert.equal(notification.timeout, null);
-		}
-	}
-	ok('通知 API 兼容：按 addNotification.length 传参，error/warning/info 以 class 传递且保留文本');
-})();
+await test('插件编辑器：三态覆盖、JSON 参数校验与未知条目保留', function() {
+	const env = createViewEnv();
+	const common = env.CP.common;
+	const catalog = [
+		{ id: 'plugin-a', name: '插件甲', available: true, default_enabled: true },
+		{ id: 'plugin-b', name: '插件乙', available: false, default_enabled: false }
+	];
+	const existing = [
+		{ id: 'plugin-a', enabled: false, params: { keep: 1 }, extra: 'x' },
+		{ id: 'legacy-plugin', enabled: true }
+	];
+	const editor = common.pluginsEditor(catalog, existing);
+	const selects = editor.node.querySelectorAll('select');
+	const textareas = editor.node.querySelectorAll('textarea');
+	assert.equal(selects.length, 2);
+	assert.equal(textareas.length, 2);
+	let result = editor.read();
+	const first = result.find(function(item) { return item.id === 'plugin-a'; });
+	assert.equal(first.enabled, false);
+	assert.deepEqual(first.params, { keep: 1 });
+	assert.equal(first.extra, 'x');
+	assert.equal(result.some(function(item) { return item.id === 'plugin-b'; }), false, '继承且无参数不写条目');
+	assert.deepEqual(result.find(function(item) { return item.id === 'legacy-plugin'; }), { id: 'legacy-plugin', enabled: true });
 
-await (async function dialogScopeTest() {
-	const loaded = loadCommon(function() { return { result: null }; });
-	loaded.mod.dialog('Flow 详情', [
-		E('div', { 'class': 'cp-scroll' }, [
-			E('pre', { 'class': 'cp-pre' }, [ 'base64'.repeat(100) ])
-		])
-	], [ { label: '取消', value: null } ]);
-	assert.equal(loaded.uiState.dialogs.length, 1);
-	const modalChildren = loaded.uiState.dialogs[0].children;
-	const seen = { 'cp-dialog': false, 'cp-scroll': false, 'cp-pre': false, 'cp-actions': false };
-	walkWithAncestors(modalChildren, [], function(node, ancestors) {
-		classList(node).forEach(function(name) {
-			if (!Object.prototype.hasOwnProperty.call(seen, name))
-				return;
-			seen[name] = true;
-			assert.ok(ancestors.some(function(ancestor) { return hasClass(ancestor, 'capture-proxy-page'); }),
-				name + ' 缺少 capture-proxy-page 祖先容器');
-		});
-	});
-	Object.keys(seen).forEach(function(name) {
-		assert.ok(seen[name], '弹窗缺少 ' + name + ' 节点');
-	});
-	let footerScoped = false;
-	walkWithAncestors(modalChildren, [], function(node, ancestors) {
-		if (!hasClass(node, 'cp-actions'))
-			return;
-		footerScoped = ancestors.some(function(ancestor) {
-			return hasClass(ancestor, 'capture-proxy-page') && hasClass(ancestor, 'cp-modal');
-		});
-	});
-	assert.ok(footerScoped, '弹窗 footer 应位于 cp-modal 容器下以便右对齐');
+	selects[0].value = 'on';
+	textareas[0].value = '{"a":1}';
+	result = editor.read();
+	const changed = result.find(function(item) { return item.id === 'plugin-a'; });
+	assert.equal(changed.enabled, true);
+	assert.deepEqual(changed.params, { a: 1 });
+	assert.equal(changed.extra, 'x');
 
-	const previousDocument = globalThis.document;
-	const styleNodes = [];
-	try {
-		globalThis.document = {
-			getElementById() { return null; },
-			createElement(tag) {
-				return { tag: tag, children: [], appendChild(child) { this.children.push(child); } };
+	textareas[0].value = '{bad';
+	assert.throws(function() { editor.read(); }, /插件 plugin-a 参数 不是合法 JSON/);
+
+	const onOption = selects[1].querySelectorAll('option').find(function(option) { return option.value === 'on'; });
+	assert.equal(onOption.getAttribute('disabled'), '', '不可用插件的启用选项应禁用');
+});
+
+// ========== 独立 Web 页面行为 ==========
+
+function makeUpstreamConfig() {
+	return {
+		revision: 1,
+		devices: [],
+		routes: [ { id: 'r-p1', pattern: 'example.com', upstream_id: 'p1', enabled: true } ],
+		route_defaults: { fallback_direct: false, priority: 0 },
+		limits: { dial_timeout: '10s' },
+		upstreams: [
+			{
+				id: 'p1', name: '有密码', scheme: 'https', host: 'proxy.example.com', port: 8443,
+				username: 'user', password_set: true, dial_timeout: '10s',
+				tls: { ca: 'OLD-CA', server_name: 'old.example.com' }
 			},
-			createTextNode(text) { return { text: text }; },
-			head: { appendChild(node) { styleNodes.push(node); } }
-		};
-		loaded.mod.ensureStyle();
-	} finally {
-		if (previousDocument === undefined)
-			delete globalThis.document;
-		else
-			globalThis.document = previousDocument;
-	}
-	assert.equal(styleNodes.length, 1);
-	const css = styleNodes[0].children.map(function(child) { return child.text; }).join('\n');
-	assert.ok(css.indexOf('.capture-proxy-page .cp-dialog { max-width: 62em; }') >= 0);
-	assert.ok(css.indexOf('.capture-proxy-page .cp-actions { display: flex; flex-wrap: wrap; gap: .4em; align-items: center; }') >= 0);
-	assert.ok(css.indexOf('.capture-proxy-page.cp-modal > .cp-actions { justify-content: flex-end; }') >= 0);
-	assert.ok(/\.capture-proxy-page \.cp-pre \{[^}]*white-space: pre-wrap[^}]*word-break: break-all[^}]*max-height: 320px[^}]*overflow: auto/.test(css));
-	assert.ok(/\.capture-proxy-page \.cp-scroll \{[^}]*max-height: 70vh[^}]*overflow: auto/.test(css));
-	assert.ok(!/(^|\n)\s*\.modal\b/.test(css), '不应添加全局 .modal 规则');
-	ok('弹窗节点位于 capture-proxy-page 容器内，cp-* 样式可匹配且 footer 右对齐不改变普通 cp-actions');
-})();
+			{ id: 'p2', name: '无密码', scheme: 'http', host: 'proxy2.example.com', port: 8080, dial_timeout: '10s', tls: {} }
+		]
+	};
+}
 
-await (async function diagnoseMacTest() {
-	const diagnoseCalls = [];
-	const loaded = loadView('diagnose', function(method, params) {
-		if (method === 'diagnose') {
-			diagnoseCalls.push(params);
-			return { result: { path: 'not_captured' } };
-		}
-		return { result: null };
+function createUpstreamEnv() {
+	let current = makeUpstreamConfig();
+	const env = createViewEnv({
+		view: 'upstreams',
+		respond: rpcRespond({
+			status: function() { return { result: { revision: current.revision } }; },
+			get_config: function() { return { result: { revision: current.revision, config: current } }; },
+			apply_config: function(params) {
+				current = Object.assign({}, params.config, { revision: params.expected_revision + 1 });
+				return { result: { revision: current.revision, config: current } };
+			}
+		})
 	});
-	const view = loaded.view;
-	view.draw = function() {};
+	return { env: env, current: function() { return current; } };
+}
 
-	function setForm(mac) {
-		view.deviceInput = { value: mac };
-		view.destinationInput = { value: '93.184.216.34' };
-		view.portInput = { value: '443' };
-		view.sniInput = { value: 'example.com' };
-		view.hostInput = { value: '' };
-		view.methodInput = { value: '' };
-		view.alpnInput = { value: 'h2,http/1.1' };
-		view.echInput = { checked: false };
+function upstreamEditorValues(overrides) {
+	return Object.assign({
+		id: 'p1',
+		idInput: { value: 'p1' },
+		nameInput: { value: '有密码' },
+		schemeSelect: { value: 'https' },
+		hostInput: { value: 'proxy.example.com' },
+		portInput: { value: '8443' },
+		usernameInput: { value: 'user' },
+		passwordInput: { value: '' },
+		clearPasswordInput: { checked: false },
+		caInput: { value: 'OLD-CA' },
+		serverNameInput: { value: 'old.example.com' },
+		timeoutInput: { value: '10s' }
+	}, overrides || {});
+}
+
+async function saveUpstreamCase(overrides) {
+	const created = createUpstreamEnv();
+	const view = makeView(created.env, 'upstreams');
+	view.store = { revision: 1, config: makeUpstreamConfig() };
+	view.root = created.env.CP.dom.el('div');
+	view.upstreamEditor = upstreamEditorValues(overrides);
+	await view.saveUpstream();
+	const records = rpcCalls(created.env, 'apply_config');
+	assert.equal(records.length, 1, '应提交一次 apply_config');
+	return records[0].body.params;
+}
+
+await test('上游密码：保留、替换、清除与新上游无密码', async function() {
+	const keptParams = await saveUpstreamCase();
+	const kept = keptParams.config.upstreams.find(function(item) { return item.id === 'p1'; });
+	assert.equal(kept.password, '');
+	assert.equal(kept.password_set, true);
+
+	const replacedParams = await saveUpstreamCase({ passwordInput: { value: 'new-secret' } });
+	const replaced = replacedParams.config.upstreams.find(function(item) { return item.id === 'p1'; });
+	assert.equal(replaced.password, 'new-secret');
+	assert.equal(replaced.password_set, false);
+
+	const clearedParams = await saveUpstreamCase({
+		passwordInput: { value: 'ignored-secret' },
+		clearPasswordInput: { checked: true }
+	});
+	const cleared = clearedParams.config.upstreams.find(function(item) { return item.id === 'p1'; });
+	assert.equal(cleared.password, '');
+	assert.equal(cleared.password_set, false);
+
+	const created = createUpstreamEnv();
+	const view = makeView(created.env, 'upstreams');
+	view.store = { revision: 1, config: makeUpstreamConfig() };
+	view.root = created.env.CP.dom.el('div');
+	view.upstreamEditor = {
+		id: null,
+		idInput: { value: 'p3' },
+		nameInput: { value: '新上游' },
+		schemeSelect: { value: 'http' },
+		hostInput: { value: 'proxy3.example.com' },
+		portInput: { value: '3128' },
+		usernameInput: { value: '' },
+		passwordInput: { value: '' },
+		clearPasswordInput: null,
+		caInput: { value: '' },
+		serverNameInput: { value: '' },
+		timeoutInput: { value: '10s' }
+	};
+	await view.saveUpstream();
+	const record = rpcCalls(created.env, 'apply_config')[0];
+	const added = record.body.params.config.upstreams.find(function(item) { return item.id === 'p3'; });
+	assert.ok(added);
+	assert.equal('password' in added, false);
+	assert.equal('password_set' in added, false);
+});
+
+await test('上游切换非 https 时清理 TLS 字段', async function() {
+	for (const scheme of [ 'http', 'socks5' ]) {
+		const params = await saveUpstreamCase({
+			schemeSelect: { value: scheme },
+			caInput: { value: 'NEW-CA' },
+			serverNameInput: { value: 'new.example.com' }
+		});
+		const upstream = params.config.upstreams.find(function(item) { return item.id === 'p1'; });
+		assert.equal('ca' in upstream.tls, false, scheme + ' 应清理 tls.ca');
+		assert.equal('server_name' in upstream.tls, false, scheme + ' 应清理 tls.server_name');
 	}
+	const https = await saveUpstreamCase({
+		schemeSelect: { value: 'https' },
+		caInput: { value: 'NEW-CA' },
+		serverNameInput: { value: 'new.example.com' }
+	});
+	const kept = https.config.upstreams.find(function(item) { return item.id === 'p1'; });
+	assert.equal(kept.tls.ca, 'NEW-CA');
+	assert.equal(kept.tls.server_name, 'new.example.com');
+});
 
+await test('上游编辑器密码不回显且仅已保存密码时显示清除选项', function() {
+	const created = createUpstreamEnv();
+	const view = makeView(created.env, 'upstreams');
+	view.store = { revision: 1, config: makeUpstreamConfig() };
+	view.upstreamEditor = { id: 'p1' };
+	let nodes = view.buildUpstreamEditor();
+	assert.ok(view.upstreamEditor.clearPasswordInput, '已保存密码应显示清除选项');
+	assert.equal(view.upstreamEditor.passwordInput.value, '', '密码输入不得回显');
+	assert.equal(view.upstreamEditor.passwordInput.getAttribute('type'), 'password');
+	assert.equal(view.upstreamEditor.passwordInput.getAttribute('autocomplete'), 'new-password');
+	assert.ok(textOf(nodes).indexOf('清除已保存密码') >= 0);
+	view.upstreamEditor = { id: 'p2' };
+	nodes = view.buildUpstreamEditor();
+	assert.equal(view.upstreamEditor.clearPasswordInput, null);
+	assert.equal(textOf(nodes).indexOf('清除已保存密码'), -1);
+});
+
+await test('删除上游确认：取消不提交，确认后级联删除引用路由', async function() {
+	const created = createUpstreamEnv();
+	const view = makeView(created.env, 'upstreams');
+	view.store = { revision: 1, config: makeUpstreamConfig() };
+	view.root = created.env.CP.dom.el('div');
+	const modals = stubModal(created.env, false);
+	await view.deleteUpstream('p1');
+	assert.equal(rpcCalls(created.env, 'apply_config').length, 0, '取消删除不应提交');
+	assert.equal(modals.length, 1);
+	assert.equal(modals[0].title, '删除上游代理');
+	const modalText = textOf(modals[0].content);
+	assert.ok(modalText.indexOf('有密码') >= 0 && modalText.indexOf('p1') >= 0);
+	assert.ok(modalText.indexOf('1 条路由') >= 0);
+	const confirmAction = modals[0].actions.find(function(action) { return action.value === true; });
+	assert.ok(confirmAction && confirmAction.className.indexOf('cbi-button-negative') >= 0);
+
+	const confirmed = createUpstreamEnv();
+	const confirmView = makeView(confirmed.env, 'upstreams');
+	confirmView.store = { revision: 1, config: makeUpstreamConfig() };
+	confirmView.root = confirmed.env.CP.dom.el('div');
+	stubModal(confirmed.env, true);
+	await confirmView.deleteUpstream('p1');
+	const record = rpcCalls(confirmed.env, 'apply_config')[0];
+	assert.ok(record, '确认删除应提交 apply_config');
+	const candidate = record.body.params.config;
+	assert.equal(candidate.upstreams.some(function(item) { return item.id === 'p1'; }), false);
+	assert.equal(candidate.routes.some(function(route) { return route.upstream_id === 'p1'; }), false,
+		'引用该上游的路由应一并删除');
+	assert.equal(candidate.upstreams.some(function(item) { return item.id === 'p2'; }), true);
+});
+
+function setDiagnoseInputs(view, values) {
+	view.deviceInput = { value: values.device_mac === undefined ? '' : values.device_mac };
+	view.destinationInput = { value: values.destination_ip === undefined ? '93.184.216.34' : values.destination_ip };
+	view.portInput = { value: values.port === undefined ? '443' : values.port };
+	view.sniInput = { value: values.sni === undefined ? '' : values.sni };
+	view.hostInput = { value: values.host === undefined ? '' : values.host };
+	view.methodInput = { value: values.method === undefined ? '' : values.method };
+	view.alpnInput = { value: values.alpn === undefined ? '' : values.alpn };
+	view.echInput = { checked: !!values.ech };
+}
+
+await test('诊断表单：MAC 规范化、字段校验与请求规范化', async function() {
+	const env = createViewEnv({
+		view: 'diagnose',
+		respond: rpcRespond({
+			diagnose: function() { return { result: { path: 'not_captured' } }; }
+		})
+	});
+	const view = makeView(env, 'diagnose');
+	view.store = { status: {}, config: { devices: [] }, revision: 1 };
+	view.draw = function() {};
+	function read(overrides) {
+		setDiagnoseInputs(view, Object.assign({
+			device_mac: '02:00:00:00:00:01',
+			destination_ip: '93.184.216.34',
+			port: '443',
+			sni: ' example.com ',
+			host: ' host.example ',
+			method: '',
+			alpn: 'h2, http/1.1',
+			ech: true
+		}, overrides || {}));
+		return view.readForm();
+	}
 	[
 		[ '02:00:00:00:00:01', '02:00:00:00:00:01' ],
 		[ '02-00-00-00-00-01', '02:00:00:00:00:01' ],
@@ -621,111 +1684,235 @@ await (async function diagnoseMacTest() {
 		[ 'AA-BB-CC-DD-EE-FF', 'aa:bb:cc:dd:ee:ff' ],
 		[ 'aabb.ccdd.eeff', 'aa:bb:cc:dd:ee:ff' ]
 	].forEach(function(pair) {
-		setForm(pair[0]);
-		assert.equal(view.readForm().device_mac, pair[1], 'MAC 规范化失败: ' + pair[0]);
+		assert.equal(read({ device_mac: pair[0] }).device_mac, pair[1], 'MAC 规范化失败: ' + pair[0]);
 	});
-
-	setForm('   ');
-	assert.equal(view.readForm().device_mac, '', '空 MAC 应保持未配置语义');
+	assert.equal(read({ device_mac: '   ' }).device_mac, '');
 	[ 'not-a-mac', '00:00:00:00:00:00', '01:00:00:00:00:01' ].forEach(function(mac) {
-		setForm(mac);
-		assert.throws(function() { view.readForm(); }, /MAC/);
+		assert.throws(function() { read({ device_mac: mac }); }, /MAC/);
+	});
+	assert.throws(function() { read({ destination_ip: '   ' }); }, /目的 IPv4 不能为空/);
+	[ '0', '65536', 'abc', '443.5' ].forEach(function(port) {
+		assert.throws(function() { read({ port: port }); }, /目的端口必须是 1–65535 的整数/);
+	});
+	assert.deepEqual(read({}), {
+		device_mac: '02:00:00:00:00:01',
+		destination_ip: '93.184.216.34',
+		port: 443,
+		sni: 'example.com',
+		host: 'host.example',
+		method: 'GET',
+		alpn: [ 'h2', 'http/1.1' ],
+		ech: true
 	});
 
-	setForm('AA-BB-CC-DD-EE-FF');
+	setDiagnoseInputs(view, {
+		device_mac: 'AA-BB-CC-DD-EE-FF',
+		destination_ip: '93.184.216.34',
+		port: '443',
+		sni: 'example.com',
+		host: '',
+		method: '',
+		alpn: 'h2',
+		ech: false
+	});
 	await view.diagnose();
-	assert.equal(diagnoseCalls.length, 1);
-	assert.equal(diagnoseCalls[0].device_mac, 'aa:bb:cc:dd:ee:ff');
-	ok('诊断 readForm：MAC 规范化、空值未配置、非法输入报错并发送规范化 MAC');
-})();
+	const diagnoseRecords = rpcCalls(env, 'diagnose');
+	assert.equal(diagnoseRecords.length, 1);
+	assert.deepEqual(diagnoseRecords[0].body.params, {
+		device_mac: 'aa:bb:cc:dd:ee:ff',
+		destination_ip: '93.184.216.34',
+		port: 443,
+		sni: 'example.com',
+		host: '',
+		method: 'GET',
+		alpn: [ 'h2' ],
+		ech: false
+	});
+});
 
-await (async function upstreamFormTest() {
-	function makeConfig() {
-		return {
-			revision: 1,
-			devices: [],
-			routes: [],
-			route_defaults: {},
-			limits: { dial_timeout: '10s' },
-			upstreams: [
-				{
-					id: 'p1', name: '有密码', scheme: 'https', host: 'proxy.example.com', port: 8443,
-					username: 'user', password_set: true, dial_timeout: '10s',
-					tls: { ca: 'OLD-CA', server_name: 'old.example.com' }
-				},
-				{ id: 'p2', name: '无密码', scheme: 'http', host: 'proxy2.example.com', port: 8080, dial_timeout: '10s', tls: {} }
-			]
-		};
-	}
+function makeSettingsConfig(overrides) {
+	const base = {
+		network: { lan_interface: 'br-lan', exclude_cidrs: [] },
+		dns: { fake_prefix: '198.18.0.0/16', fake_ttl: '30s', negative_ttl: '0s', port_base: 1536 },
+		proxy: {
+			port_base: 15360,
+			sni_read_timeout: '5s',
+			sni_read_limit: 32768,
+			capture_ports: [ { port: 80, protocol: 'http' } ]
+		},
+		limits: {
+			websocket_idle_timeout: '10m',
+			max_devices: 8,
+			max_connections_per_device: 64,
+			max_connections_total: 256,
+			max_h2_streams_per_connection: 16,
+			max_dns_queries_per_second: 100,
+			flow_queue_size: 1024,
+			dial_timeout: '10s'
+		},
+		flows: { retention: '24h', body_sample_max: 65536 },
+		plugins: { default_enabled: false, emudhra_guard: { default_enabled: false } },
+		mcp: { enabled: false, listen: '127.0.0.1:8787', token_set: false },
+		devices: [],
+		upstreams: []
+	};
+	return Object.assign(base, overrides || {});
+}
 
-	const captured = [];
-	function makeHarness() {
-		const loaded = loadView('upstreams', function(method, params) {
-			if (method === 'apply_config') {
-				captured.push(params);
-				return { result: { revision: 2, config: params.config } };
-			}
-			if (method === 'status')
-				return { result: {} };
-			if (method === 'get_config')
-				return { result: { revision: 2, config: makeConfig() } };
-			return { result: null };
-		});
-		loaded.view.refresh = function() { return Promise.resolve(); };
-		loaded.view.store = { revision: 1, config: makeConfig() };
-		return loaded;
-	}
+function createSettingsEnv(overrides) {
+	const env = createViewEnv({
+		view: 'settings',
+		respond: rpcRespond({
+			status: function() { return { result: {} }; },
+			get_config: function() { return { result: { revision: 1, config: makeSettingsConfig(overrides) } }; }
+		})
+	});
+	const view = makeView(env, 'settings');
+	view.root = env.CP.dom.el('div');
+	return { env: env, view: view };
+}
 
-	const structure = makeHarness();
-	structure.view.upstreamEditor = { id: 'p1' };
-	const savedNodes = structure.view.buildUpstreamEditor();
-	assert.ok(structure.view.upstreamEditor.clearPasswordInput, '已保存密码上游应显示清除选项');
-	assert.equal(structure.view.upstreamEditor.clearPasswordInput.attrs.type, 'checkbox');
-	assert.ok(textOf(savedNodes).indexOf('清除已保存密码') >= 0);
-	assert.equal(structure.view.upstreamEditor.passwordInput.attrs.value, '', '密码输入不应回显');
-	structure.view.upstreamEditor = { id: 'p2' };
-	const unsetNodes = structure.view.buildUpstreamEditor();
-	assert.equal(structure.view.upstreamEditor.clearPasswordInput, null);
-	assert.ok(textOf(unsetNodes).indexOf('清除已保存密码') < 0, '未设置密码时不应显示清除选项');
+function fillSettingsInputs(view, mcp) {
+	view.lanInput.value = 'br-lan';
+	view.excludeInput.value = '';
+	view.fakePrefixInput.value = '198.18.0.0/16';
+	view.fakeTtlInput.value = '30s';
+	view.negativeTtlInput.value = '0s';
+	view.dnsPortBaseInput.value = '1536';
+	view.proxyPortBaseInput.value = '15360';
+	view.sniTimeoutInput.value = '5s';
+	view.sniLimitInput.value = '32768';
+	view.wsIdleInput.value = '10m';
+	view.maxDevicesInput.value = '8';
+	view.maxConnsPerDeviceInput.value = '64';
+	view.maxConnsTotalInput.value = '256';
+	view.maxH2StreamsInput.value = '16';
+	view.maxDnsQpsInput.value = '100';
+	view.flowQueueInput.value = '1024';
+	view.dialTimeoutInput.value = '10s';
+	view.flowRetentionInput.value = '24h';
+	view.bodySampleMaxInput.value = '65536';
+	view.pluginsDefaultInput.checked = false;
+	view.emudhraDefaultInput.checked = false;
+	view.mcpEnabledInput.checked = !!mcp.enabled;
+	view.mcpListenInput.value = mcp.listen || '';
+	view.mcpTokenInput.value = '';
+}
 
-	function editorValues(overrides) {
-		return Object.assign({
-			id: 'p1', idInput: { value: 'p1' }, nameInput: { value: '有密码' }, schemeSelect: { value: 'https' },
-			hostInput: { value: 'proxy.example.com' }, portInput: { value: '8443' }, usernameInput: { value: 'user' },
-			passwordInput: { value: '' }, clearPasswordInput: { checked: false },
-			caInput: { value: 'OLD-CA' }, serverNameInput: { value: 'old.example.com' }, timeoutInput: { value: '10s' }
-		}, overrides || {});
-	}
+await test('设置页 SNI/正文上限包含 max 属性与准确提示', function() {
+	const created = createSettingsEnv();
+	created.view.store = { status: {}, config: makeSettingsConfig(), revision: 1 };
+	const nodes = created.view.build();
+	const sniMax = 32 * 1024;
+	const bodyMax = 128 * 1024;
+	assert.equal(created.view.sniLimitInput.getAttribute('max'), String(sniMax));
+	assert.equal(created.view.bodySampleMaxInput.getAttribute('max'), String(bodyMax));
+	const text = textOf(nodes);
+	assert.ok(text.indexOf('ClientHello') >= 0 && text.indexOf('MITM HTTP 请求头') >= 0 &&
+		text.indexOf('上游响应头') >= 0, 'SNI 上限提示应反映读取用途');
+	assert.ok(text.indexOf('上限 ' + sniMax + ' 字节') >= 0);
+	assert.ok(text.indexOf('请求与响应各自最多采样') >= 0);
+	assert.ok(text.indexOf('上限 ' + bodyMax + ' 字节') >= 0);
+	assert.ok(text.indexOf('捕获总开关、Web 监听地址、管理员用户名与密码不在本页修改') >= 0);
+});
 
-	async function save(overrides) {
-		const loaded = makeHarness();
-		loaded.view.upstreamEditor = editorValues(overrides);
-		await loaded.view.saveUpstream();
-		const params = captured[captured.length - 1];
-		return params.config.upstreams.filter(function(upstream) { return upstream.id === 'p1'; })[0];
-	}
+await test('设置页 MCP：令牌只写不回显、生成/清空、无令牌拒绝与重启提示', async function() {
+	const settingsSource = read(WEB_DIR + '/views/settings.js');
+	const tokenBytesMatch = /MCP_TOKEN_RANDOM_BYTES\s*=\s*(\d+)/.exec(settingsSource);
+	assert.ok(tokenBytesMatch, '无法解析 MCP 令牌随机字节数');
+	const tokenBytes = Number(tokenBytesMatch[1]);
+	const generated = 'ab'.repeat(tokenBytes);
+	const mcpConfig = { enabled: true, listen: '192.168.1.1:8787', token_set: true };
+	const created = createSettingsEnv({ mcp: mcpConfig });
+	const view = created.view;
+	view.store = {
+		status: { mcp: { running: true, listen: '192.168.1.1:8787', restart_required: false } },
+		config: makeSettingsConfig({ mcp: mcpConfig }),
+		revision: 1
+	};
+	let nodes = view.build();
+	fillSettingsInputs(view, mcpConfig);
+	let text = textOf(nodes);
+	assert.ok(text.indexOf('MCP 只读分析') >= 0);
+	assert.ok(text.indexOf('监听中：192.168.1.1:8787') >= 0);
+	assert.equal(view.mcpTokenInput.value, '', '令牌输入不得回显');
+	assert.equal(view.mcpTokenInput.getAttribute('autocomplete'), 'off');
+	assert.ok(String(view.mcpTokenInput.getAttribute('placeholder')).indexOf('已设置令牌') >= 0);
 
-	const kept = await save();
-	assert.equal(kept.password, '');
-	assert.equal(kept.password_set, true);
-	const replaced = await save({ passwordInput: { value: 'new-secret' } });
-	assert.equal(replaced.password, 'new-secret');
-	assert.equal(replaced.password_set, false);
-	const cleared = await save({ passwordInput: { value: 'ignored-secret' }, clearPasswordInput: { checked: true } });
-	assert.equal(cleared.password, '');
-	assert.equal(cleared.password_set, false);
+	let config = view.collect();
+	assert.equal(config.mcp.token, '', '留空提交不应带回旧令牌');
+	assert.equal(config.mcp.token_set, true, '留空提交必须保留已设置标记');
 
-	for (const scheme of [ 'http', 'socks5' ]) {
-		const changed = await save({ schemeSelect: { value: scheme } });
-		assert.equal('ca' in changed.tls, false, scheme + ' 应清理 tls.ca');
-		assert.equal('server_name' in changed.tls, false, scheme + ' 应清理 tls.server_name');
-	}
-	ok('上游表单：密码保留/替换/清除且不回显，切换非 https 清理 TLS 字段');
-})();
+	view.store.status.mcp = { running: false, restart_required: true, last_error: 'listen tcp4: bind failed' };
+	nodes = view.build();
+	fillSettingsInputs(view, mcpConfig);
+	text = textOf(nodes);
+	assert.ok(text.indexOf('当前未监听') >= 0 && text.indexOf('需重启') >= 0);
+	assert.ok(text.indexOf('listen tcp4: bind failed') >= 0);
 
-await (async function pluginsCaptureStateTest() {
-	const loaded = loadView('plugins', function() { return { result: null }; });
-	loaded.view.store = {
+	const generateButton = findButtonByText(nodes, '生成令牌');
+	assert.ok(generateButton, '缺少生成令牌按钮');
+	click(generateButton);
+	await settle(2);
+	const token = view.mcpTokenInput.value;
+	assert.match(token, new RegExp('^[0-9a-f]{' + tokenBytes * 2 + '}$'),
+		'生成的令牌应为 ' + tokenBytes * 8 + ' 位随机数的十六进制表示');
+	assert.equal(token, generated, '生成令牌应使用安全随机字节');
+	config = view.collect();
+	assert.equal(config.mcp.token, token);
+	assert.equal(config.mcp.token_set, false);
+
+	const unmet = createSettingsEnv();
+	unmet.view.store = {
+		status: {},
+		config: makeSettingsConfig({ mcp: { enabled: false, listen: '127.0.0.1:8787', token_set: false } })
+	};
+	unmet.view.build();
+	fillSettingsInputs(unmet.view, { enabled: false, listen: '127.0.0.1:8787' });
+	unmet.view.mcpEnabledInput.checked = true;
+	assert.throws(function() { unmet.view.collect(); }, /访问令牌/);
+
+	const clearable = createSettingsEnv();
+	clearable.view.store = {
+		status: {},
+		config: makeSettingsConfig({ mcp: { enabled: false, listen: '127.0.0.1:8787', token_set: true } })
+	};
+	clearable.view.build();
+	fillSettingsInputs(clearable.view, { enabled: false, listen: '127.0.0.1:8787' });
+	assert.ok(clearable.view.mcpClearTokenInput, '已保存令牌应提供清除选项');
+	clearable.view.mcpClearTokenInput.checked = true;
+	const cleared = clearable.view.collect();
+	assert.equal(cleared.mcp.token, '');
+	assert.equal(cleared.mcp.token_set, false);
+	clearable.view.mcpEnabledInput.checked = true;
+	assert.throws(function() { clearable.view.collect(); }, /访问令牌/, '清除令牌后启用 MCP 应阻止保存');
+
+	const saveOptions = [];
+	clearable.env.CP.common.saveConfig = function(store, candidate, options) {
+		saveOptions.push({ store: store, candidate: candidate, options: options });
+		return Promise.resolve();
+	};
+	clearable.view.mcpClearTokenInput.checked = false;
+	clearable.view.mcpTokenInput.value = token;
+	clearable.view.mcpEnabledInput.checked = false;
+	await clearable.view.save();
+	assert.equal(saveOptions[0].options.successMessage, '设置已保存并应用');
+	clearable.view.mcpEnabledInput.checked = true;
+	await clearable.view.save();
+	assert.match(saveOptions[1].options.successMessage, /MCP 启用或监听地址变更需重启/);
+	clearable.view.store.config.mcp.enabled = true;
+	clearable.view.mcpListenInput.value = '127.0.0.1:8788';
+	await clearable.view.save();
+	assert.match(saveOptions[2].options.successMessage, /MCP 启用或监听地址变更需重启/);
+	clearable.view.mcpEnabledInput.checked = false;
+	await clearable.view.save();
+	assert.match(saveOptions[3].options.successMessage, /MCP 启用或监听地址变更需重启/);
+});
+
+await test('插件页：捕获状态以 capture_active 为主并保留配置启用说明', function() {
+	const env = createViewEnv({ view: 'plugins' });
+	const view = makeView(env, 'plugins');
+	view.store = {
 		status: {
 			build_tags: [],
 			plugins: [ { id: 'plugin-a', name: '插件甲', available: true } ],
@@ -737,28 +1924,26 @@ await (async function pluginsCaptureStateTest() {
 		},
 		config: { devices: [] }
 	};
-	const nodes = loaded.view.build();
+	const nodes = view.build();
 	assert.ok(textOf(nodes).indexOf('捕获状态') >= 0);
-
 	function assertState(name, label, enabledText) {
 		const row = findRowByText(nodes, name);
 		assert.ok(row, '缺少设备行 ' + name);
-		const cells = row.children.filter(function(child) { return child.tag === 'td'; });
+		const cells = row.childNodes.filter(function(node) { return node.nodeType === 1 && node.localName === 'td'; });
 		assert.equal(cells.length, 4);
 		const cellText = textOf(cells[1]);
 		assert.ok(cellText.indexOf(label) >= 0, name + ' 捕获状态应为 ' + label + '，实际 ' + cellText);
 		assert.ok(cellText.indexOf('配置启用：' + enabledText) >= 0, name + ' 配置启用说明错误: ' + cellText);
 	}
-
 	assertState('设备甲', '捕获中', '是');
 	assertState('设备乙', '未捕获', '是');
 	assertState('设备丙', '停用', '否');
-	ok('插件页捕获列以 capture_active 为主并保留配置启用状态');
-})();
+});
 
-await (async function pluginsProtocolSectionTest() {
-	const loaded = loadView('plugins', function() { return { result: null }; });
-	loaded.view.store = {
+await test('插件页：协议内容插件目录与可用性', function() {
+	const env = createViewEnv({ view: 'plugins' });
+	const view = makeView(env, 'plugins');
+	view.store = {
 		status: {
 			build_tags: [ 'plugin_protocol_sse' ],
 			plugins: [],
@@ -778,8 +1963,7 @@ await (async function pluginsProtocolSectionTest() {
 		},
 		config: { devices: [] }
 	};
-	const nodes = loaded.view.build();
-	const text = textOf(nodes);
+	const text = textOf(view.build());
 	assert.ok(text.indexOf('协议内容插件') >= 0);
 	assert.ok(text.indexOf('状态接口未返回 TLS 修复插件信息') >= 0);
 	assert.ok(text.indexOf('SSE 事件解析') >= 0);
@@ -787,328 +1971,92 @@ await (async function pluginsProtocolSectionTest() {
 	assert.ok(text.indexOf('已编译') >= 0);
 	assert.ok(text.indexOf('plugin_protocol_sse') >= 0);
 	assert.ok(text.indexOf('当前二进制未编译该插件') >= 0);
-	assert.ok(text.indexOf('没有设备级开关') >= 0 || text.indexOf('运行时没有启停') >= 0);
-	ok('插件页展示协议内容插件目录与可用性');
-})();
+	assert.ok(text.indexOf('运行时没有启停') >= 0);
+});
 
-await (async function settingsLimitsTest() {
-	const loaded = loadView('settings', function() { return { result: null }; });
-	loaded.view.store = {
-		status: {},
-		config: {
-			network: {},
-			dns: {},
-			proxy: { capture_ports: [] },
-			limits: {},
-			flows: {},
-			plugins: {}
-		}
-	};
-	const nodes = loaded.view.build();
-	const expectedSniMax = 32 * 1024;
-	const expectedBodyMax = 128 * 1024;
-	assert.equal(loaded.view.sniLimitInput.attrs.max, expectedSniMax);
-	assert.equal(loaded.view.bodySampleMaxInput.attrs.max, expectedBodyMax);
-	const text = textOf(nodes);
-	assert.ok(text.indexOf('ClientHello') >= 0 && text.indexOf('MITM HTTP 请求头') >= 0 && text.indexOf('上游响应头') >= 0,
-		'SNI 上限提示需反映实际读取用途');
-	assert.ok(text.indexOf('上限 ' + expectedSniMax + ' 字节') >= 0, 'SNI 上限提示需写明最大值');
-	assert.ok(text.indexOf('请求与响应各自最多采样') >= 0, '正文采样提示需写明请求/响应各自上限');
-	assert.ok(text.indexOf('上限 ' + expectedBodyMax + ' 字节') >= 0, '正文采样提示需写明最大值');
-	ok('设置页 SNI/正文上限包含 max 属性与准确提示文本');
-})();
-
-await (async function settingsMCPTest() {
-	function fillInputs(view, mcp) {
-		view.captureInput.checked = false;
-		view.lanInput.value = '';
-		view.excludeInput.value = '';
-		view.fakePrefixInput.value = '198.18.0.0/16';
-		view.fakeTtlInput.value = '30s';
-		view.negativeTtlInput.value = '0s';
-		view.dnsPortBaseInput.value = '1536';
-		view.proxyPortBaseInput.value = '15360';
-		view.sniTimeoutInput.value = '5s';
-		view.sniLimitInput.value = '32768';
-		view.wsIdleInput.value = '10m';
-		view.maxDevicesInput.value = '8';
-		view.maxConnsPerDeviceInput.value = '64';
-		view.maxConnsTotalInput.value = '256';
-		view.maxH2StreamsInput.value = '16';
-		view.maxDnsQpsInput.value = '100';
-		view.flowQueueInput.value = '1024';
-		view.dialTimeoutInput.value = '10s';
-		view.flowRetentionInput.value = '24h';
-		view.bodySampleMaxInput.value = '65536';
-		view.pluginsDefaultInput.checked = false;
-		view.emudhraDefaultInput.checked = false;
-		view.mcpEnabledInput.checked = !!mcp.enabled;
-		view.mcpListenInput.value = mcp.listen || '';
-		view.mcpTokenInput.value = '';
-	}
-
-	const loaded = loadView('settings', function() { return { result: null }; });
-	const mcpConfig = {
-		enabled: true,
-		listen: '192.168.1.1:8787',
-		token_set: true
-	};
-	loaded.view.store = {
-		status: {
-			mcp: {
-				running: true,
-				listen: '192.168.1.1:8787',
-				restart_required: false
-			}
-		},
-		config: {
-			network: {},
-			dns: {},
-			proxy: { capture_ports: [] },
-			limits: {},
-			flows: {},
-			plugins: {},
-			mcp: mcpConfig
-		}
-	};
-	let nodes = loaded.view.build();
-	fillInputs(loaded.view, mcpConfig);
-	let text = textOf(nodes);
-	assert.ok(text.indexOf('MCP 只读分析') >= 0, '设置页缺少 MCP 分区');
-	assert.ok(text.indexOf('监听中：192.168.1.1:8787') >= 0, '运行状态需显示实际监听');
-	assert.equal(loaded.view.mcpTokenInput.attrs.value, '', '令牌输入不得回显');
-	assert.ok(String(loaded.view.mcpTokenInput.attrs.placeholder).indexOf('已设置令牌') >= 0,
-		'已设置令牌时应提示留空保持不变');
-
-	let config = loaded.view.collect();
-	assert.equal(config.mcp.token, '', '留空提交不应带回旧令牌');
-	assert.equal(config.mcp.token_set, true, '留空提交必须保留已设置标记');
-
-	loaded.view.store.status.mcp = {
-		running: false,
-		restart_required: true,
-		last_error: 'listen tcp4: bind failed'
-	};
-	nodes = loaded.view.build();
-	fillInputs(loaded.view, mcpConfig);
-	text = textOf(nodes);
-	assert.ok(text.indexOf('当前未监听') >= 0 && text.indexOf('需重启') >= 0, '需重启状态应明确提示');
-	assert.ok(text.indexOf('listen tcp4: bind failed') >= 0, '运行状态应透出最近错误');
-
-	let generateButton = null;
-	walk(nodes, function(node) {
-		if (!generateButton && node.tag === 'button' && textOf(node) === '生成令牌')
-			generateButton = node;
+await test('概览区分代理与 Web 实际监听，提示重启且不读取业务配置', async function() {
+	const env = createViewEnv({
+		view: 'overview',
+		respond: rpcRespond({
+			status: () => ({ result: {
+				listen_address: '127.0.0.1',
+				web: { running: true, listen: ':0', bound_listen: '[::]:31234', restart_required: true }
+			} }),
+			get_config: () => ({ result: { config: {} } })
+		})
 	});
-	assert.ok(generateButton, '设置页缺少生成令牌按钮');
-	generateButton.attrs.click({ currentTarget: generateButton });
-	await flushTasks();
-	const generatedToken = loaded.view.mcpTokenInput.value;
-	assert.match(generatedToken, /^[0-9a-f]{64}$/, '生成的令牌应为足够长度的随机十六进制文本');
-	config = loaded.view.collect();
-	assert.equal(config.mcp.token, generatedToken, '新生成令牌应进入提交配置');
-	assert.equal(config.mcp.token_set, false, '显式新令牌应清除沿用标记');
-	ok('设置页 MCP 令牌只写不回显、可生成且状态区分重启');
+	const view = makeView(env, 'overview');
+	const root = view.render(await view.load());
+	assert.match(textOf(findRowByText(root, '代理与 DNS')), /127\.0\.0\.1/);
+	assert.match(textOf(findRowByText(root, 'Web')), /\[::\]:31234/);
+	assert.match(textOf(root), /重启/);
+	assert.equal(rpcCalls(env, 'get_config').length, 0);
+});
 
-	const unmet = loadView('settings', function() { return { result: null }; });
-	unmet.view.store = {
-		status: {},
-		config: {
-			network: {},
-			dns: {},
-			proxy: { capture_ports: [] },
-			limits: {},
-			flows: {},
-			plugins: {},
-			mcp: { enabled: false, listen: '127.0.0.1:8787', token_set: false }
-		}
-	};
-	unmet.view.build();
-	fillInputs(unmet.view, { enabled: false, listen: '127.0.0.1:8787' });
-	unmet.view.mcpEnabledInput.checked = true;
-	assert.throws(function() { unmet.view.collect(); }, /访问令牌/, '启用 MCP 但没有令牌时应阻止保存');
-	ok('设置页启用 MCP 但无令牌时拒绝提交');
-
-	const clearable = loadView('settings', function() { return { result: null }; });
-	clearable.view.store = {
-		status: {},
-		config: {
-			network: {},
-			dns: {},
-			proxy: { capture_ports: [] },
-			limits: {},
-			flows: {},
-			plugins: {},
-			mcp: { enabled: false, listen: '127.0.0.1:8787', token_set: true }
-		}
-	};
-	clearable.view.build();
-	fillInputs(clearable.view, { enabled: false, listen: '127.0.0.1:8787' });
-	assert.ok(clearable.view.mcpClearTokenInput, '已保存令牌时应提供清除选项');
-	clearable.view.mcpClearTokenInput.checked = true;
-	const clearedMCP = clearable.view.collect();
-	assert.equal(clearedMCP.mcp.token, '', '清除令牌不应提交旧令牌');
-	assert.equal(clearedMCP.mcp.token_set, false, '清除令牌必须清除已设置标记');
-	clearable.view.mcpEnabledInput.checked = true;
-	assert.throws(function() { clearable.view.collect(); }, /访问令牌/, '清除令牌后启用 MCP 应阻止保存');
-	ok('设置页可清除已保存的 MCP 令牌');
-
-	const saveOptions = [];
-	clearable.common.saveConfig = function(store, candidate, options) {
-		saveOptions.push({ store: store, candidate: candidate, options: options });
-		return Promise.resolve();
-	};
-	clearable.view.mcpClearTokenInput.checked = false;
-	clearable.view.mcpTokenInput.value = generatedToken;
-	clearable.view.mcpEnabledInput.checked = false;
-	await clearable.view.save();
-	assert.equal(saveOptions[0].options.successMessage, '设置已保存并应用');
-	clearable.view.mcpEnabledInput.checked = true;
-	await clearable.view.save();
-	assert.match(saveOptions[1].options.successMessage, /MCP 启用或监听地址变更需重启/);
-	clearable.view.store.config.mcp.enabled = true;
-	clearable.view.mcpListenInput.value = '127.0.0.1:8788';
-	await clearable.view.save();
-	assert.match(saveOptions[2].options.successMessage, /MCP 启用或监听地址变更需重启/);
-	ok('设置页 MCP 启停或监听变更保存时提示重启');
-})();
-
-await (async function conflictWaitTest() {
-	let resolveRefresh;
-	const gate = new Promise(function(resolve) { resolveRefresh = resolve; });
-	let callbackCalled = false;
-	const loaded = loadCommon(function(method) {
-		if (method === 'apply_config')
-			return envelopeError('revision_conflict', '配置版本已变化', { current_revision: 5 });
-		if (method === 'get_config')
-			return { result: { revision: 5, config: { revision: 5 } } };
-		throw new Error('unexpected ' + method);
-	});
-	const store = { revision: 1, config: { revision: 1 } };
-	let settled = false;
-	const saving = loaded.mod.saveConfig(store, { revision: 1 }, {
-		onConflictReload: function(next) {
-			callbackCalled = true;
-			assert.equal(next.revision, 5);
-			return gate;
-		}
-	});
-	saving.then(function() { settled = true; }, function() { settled = true; });
-	await flushTasks();
-	assert.equal(callbackCalled, true);
-	assert.equal(settled, false, 'refresh 未完成前不应结束错误处理');
-	assert.equal(loaded.uiState.notifications.filter(function(n) { return n.type === 'warning'; }).length, 0);
-	assert.equal(store.revision, 1, 'refresh 完成前 store.revision 应保持旧值');
-	resolveRefresh();
-	await assert.rejects(saving, function(err) {
-		return err.code === 'revision_conflict' && err.reported === true;
-	});
-	assert.equal(store.revision, 5, 'refresh 成功后 store.revision 才更新');
-	assert.deepEqual(store.config, { revision: 5 });
-	assert.ok(loaded.uiState.notifications.some(function(n) {
-		return n.type === 'warning' && n.text.indexOf('已重新加载配置') >= 0;
-	}));
-
-	let rejectRefresh;
-	const failingGate = new Promise(function(resolve, reject) { rejectRefresh = reject; });
-	const refreshError = new Error('刷新失败');
-	let reportedRefreshError = null;
-	const failed = loadCommon(function(method) {
-		if (method === 'apply_config')
-			return envelopeError('revision_conflict', '配置版本已变化', { current_revision: 6 });
-		if (method === 'get_config')
-			return { result: { revision: 6, config: { revision: 6 } } };
-		throw new Error('unexpected ' + method);
-	});
-	const failedStore = { revision: 1, config: { revision: 1 } };
-	const failedSaving = failed.mod.saveConfig(failedStore, { revision: 1 }, {
-		onConflictReload: function() {
-			reportedRefreshError = failed.mod.notifyError(refreshError);
-			return failingGate;
-		}
-	});
-	const failedCheck = assert.rejects(failedSaving, function(err) {
-		return err.code === 'revision_conflict' && err.reported === true;
-	});
-	await flushTasks();
-	assert.equal(failedStore.revision, 1);
-	assert.ok(reportedRefreshError);
-	rejectRefresh(reportedRefreshError);
-	await failedCheck;
-	assert.equal(failedStore.revision, 1, 'refresh 失败后 store.revision 应保持旧值');
-	assert.equal(failed.uiState.notifications.filter(function(n) {
-		return n.type === 'error' && n.text.indexOf('刷新失败') >= 0;
-	}).length, 1, '页面已提示的刷新错误不应重复提示');
-	assert.ok(!failed.uiState.notifications.some(function(n) {
-		return n.text.indexOf('已重新加载配置') >= 0;
-	}), '刷新失败不得出现已重新加载配置提示');
-	assert.ok(failed.uiState.notifications.some(function(n) {
-		return n.type === 'warning' && n.text.indexOf('手动刷新') >= 0;
-	}), '刷新失败应提示手动刷新');
-	ok('revision_conflict：等待 refresh 成功后才更新 store 并提示，失败保持旧值且提示手动刷新');
-})();
-
-await (async function pageRefreshFailureTest() {
+await test('各页面刷新失败保留旧 store 且只提示一次', async function() {
 	const pages = [ 'overview', 'devices', 'upstreams', 'settings', 'plugins', 'flows', 'diagnose' ];
 	for (const page of pages) {
-		const loaded = loadView(page, function(method) {
-			if (method === 'status' || method === 'get_config' || method === 'list_clients')
-				return Promise.reject(new Error('刷新失败-' + page));
-			return { result: null };
+		const env = createViewEnv({
+			view: page,
+			respond: function() {
+				return Promise.resolve(jsonResponse(500, {
+					error: { code: 'internal_error', message: '刷新失败-' + page }
+				}));
+			}
 		});
+		const view = makeView(env, page);
+		const notifications = recordNotifications(env);
 		const originalStore = { marker: page };
-		loaded.view.store = originalStore;
+		view.store = originalStore;
 		if (page === 'flows') {
-			loaded.view.state = {
+			view.state = {
 				filters: { device_mac: '', host: '', upstream: '', since: '', until: '', limit: 20 },
 				offset: 0,
 				flows: [],
 				lastCount: 0
 			};
 		}
-		let rejection = null;
-		try {
-			await loaded.view.refresh();
-		} catch (err) {
-			rejection = err;
-		}
-		assert.ok(rejection, page + ' refresh 失败应 reject');
-		assert.equal(rejection.message, '刷新失败-' + page);
-		assert.equal(rejection.reported, true);
-		assert.equal(loaded.view.store, originalStore, page + ' refresh 失败不应替换 store');
-		assert.equal(loaded.uiState.notifications.filter(function(n) {
-			return n.type === 'error' && n.text.indexOf('刷新失败-' + page) >= 0;
-		}).length, 1, page + ' refresh 失败应只提示一次');
+		await assert.rejects(view.refresh(), function(err) {
+			return err.message === '刷新失败-' + page && err.reported === true;
+		});
+		assert.equal(view.store, originalStore, page + ' 刷新失败不应替换 store');
+		const errors = notifications.filter(function(n) {
+			return n.type === 'error' && n.message.indexOf('刷新失败-' + page) >= 0;
+		});
+		assert.equal(errors.length, 1, page + ' 刷新失败应只提示一次');
 	}
+});
 
-	const partial = loadView('flows', function(method) {
-		if (method === 'status')
-			return { result: {} };
-		if (method === 'get_config')
-			return { result: { revision: 9, config: { revision: 9 } } };
-		if (method === 'list_flows')
-			return Promise.reject(new Error('列表加载失败'));
-		return { result: null };
+await test('Flows 刷新仅列表失败时保留旧 revision/config', async function() {
+	const env = createViewEnv({
+		view: 'flows',
+		respond: rpcRespond({
+			status: function() { return { result: {} }; },
+			get_config: function() { return { result: { revision: 9, config: { revision: 9 } } }; },
+			list_flows: function() {
+				return { error: { code: 'internal_error', message: '列表加载失败' } };
+			}
+		})
 	});
+	const view = makeView(env, 'flows');
+	const notifications = recordNotifications(env);
 	const originalStore = { revision: 1, config: { revision: 1 }, status: {} };
-	partial.view.store = originalStore;
-	partial.view.state = {
-		filters: { device_mac: '', host: '', upstream: '', since: '', until: '', limit: 20 },
-		offset: 0,
-		flows: [],
-		lastCount: 0
-	};
-	await assert.rejects(partial.view.refresh(), function(err) {
+	view.store = originalStore;
+	view.state = { filters: filterState(), offset: 0, flows: [], lastCount: 0 };
+	await assert.rejects(view.refresh(), function(err) {
 		return err.message === '列表加载失败' && err.reported === true;
 	});
-	assert.equal(originalStore.revision, 1, 'flows refresh 列表失败时不得更新 revision');
-	assert.equal(originalStore.config.revision, 1, 'flows refresh 列表失败时不得替换 config');
-	ok('全部页面 refresh 失败时 reject、保留旧 store 且只提示一次');
-})();
+	assert.equal(view.store, originalStore, '列表失败不应替换 store');
+	assert.equal(originalStore.revision, 1);
+	assert.equal(originalStore.config.revision, 1);
+	assert.equal(notifications.filter(function(n) {
+		return n.type === 'error' && n.message.indexOf('列表加载失败') >= 0;
+	}).length, 1, '列表失败应只提示一次');
+});
 
-await (async function flowsLightListAndDetailTest() {
-	const lightFlow = {
-		id: 'flow-light-1',
+function makeLightFlow(id) {
+	return {
+		id: id,
 		device_mac: '02:00:00:00:00:01',
 		protocol: 'http1',
 		host_source: 'host',
@@ -1124,196 +2072,783 @@ await (async function flowsLightListAndDetailTest() {
 		completed_at: '2026-01-02T03:04:06Z',
 		error: ''
 	};
-	const fullFlow = Object.assign({}, lightFlow, {
+}
+
+function filterState() {
+	return { device_mac: '', host: '', upstream: '', since: '', until: '', limit: FLOW_DEFAULT_LIMIT };
+}
+
+await test('Flows 列表按轻量数据加载且不预取详情', async function() {
+	const light = makeLightFlow('flow-light-1');
+	const env = createViewEnv({
+		view: 'flows',
+		respond: rpcRespond({
+			status: function() { return { result: { revision: 1 } }; },
+			get_config: function() {
+				return { result: { revision: 1, config: { devices: [], upstreams: [] } } };
+			},
+			list_flows: function() { return { result: { flows: [ light ] } }; }
+		})
+	});
+	const view = makeView(env, 'flows');
+	const data = await view.load();
+	view.render(data);
+	const rendered = textOf(view.root);
+	assert.ok(rendered.indexOf('example.com') >= 0);
+	assert.ok(rendered.indexOf('/light') >= 0);
+	assert.equal(rpcCalls(env, 'get_flow').length, 0, '列表加载不应读取详情');
+	assert.equal(rpcCalls(env, 'get_flow_content').length, 0);
+	const listRecord = rpcCalls(env, 'list_flows')[0];
+	assert.equal(listRecord.body.params.offset, 0);
+	assert.equal(listRecord.body.params.limit, FLOW_DEFAULT_LIMIT);
+});
+
+function flowPage(flows, list = () => ({ result: { flows } })) {
+	const env = createViewEnv({ view: 'flows', respond: rpcRespond({ list_flows: list }) });
+	const view = makeView(env, 'flows');
+	const root = view.render({ status: {}, config: {}, flows });
+	return { env, view, root };
+}
+
+await test('FLOW-01 组合查询与翻页使用同一组条件，重置清除所有筛选', async function() {
+	const { env, root } = flowPage(Array.from({ length: 10 }, (_, index) => makeLightFlow(String(index))));
+	for (const [ name, value ] of Object.entries({ keyword: '  /catalog ', method: ' POST ', protocol: 'h2', status: '5xx', limit: '10', host: 'shop.example' })) {
+		const field = root.querySelector('[name="' + name + '"]');
+		assert.ok(field, '过滤字段 ' + name);
+		field.value = value;
+	}
+	const expected = { keyword: '/catalog', method: 'POST', protocol: 'h2', status: '5xx', host: 'shop.example', limit: 10, offset: 0 };
+	click(findButtonByText(root, '查询'));
+	await settle();
+	assert.deepEqual(rpcCalls(env, 'list_flows').at(-1).body.params, expected);
+	click(findButtonByText(root, '下一页'));
+	await settle();
+	assert.deepEqual(rpcCalls(env, 'list_flows').at(-1).body.params, { ...expected, offset: 10 });
+	click(findButtonByText(root, '重置筛选'));
+	await settle();
+	assert.deepEqual(rpcCalls(env, 'list_flows').at(-1).body.params, { offset: 0, limit: 20 });
+	assert.equal(root.querySelector('[name="keyword"]').value, '');
+});
+
+await test('FLOW-01 旧查询迟到不覆盖新的筛选结果', async function() {
+	let resolveOld;
+	const gate = new Promise(resolve => { resolveOld = resolve; });
+	const { view, root } = flowPage([], query => query.host === 'old.example' ? gate : { result: { flows: [ makeLightFlow('new') ] } });
+	const first = view.queryNow({ ...filterState(), host: 'old.example' }, 0);
+	await view.queryNow(filterState(), 0);
+	resolveOld({ result: { flows: [] } });
+	await first;
+	assert.match(textOf(root), /example\.com/);
+});
+
+await test('FLOW-02 本页排序不发请求，不丢草稿，不改变原始顺序', function() {
+	const sample = [
+		{ ...makeLightFlow('a'), path: '/a', duration_ms: 1, response_bytes: 500 },
+		{ ...makeLightFlow('b'), path: '/b', duration_ms: 60, status: 503 },
+		{ ...makeLightFlow('c'), path: '/c', duration_ms: 3, status: 504 }
+	];
+	const { env, root } = flowPage(sample);
+	root.querySelector('input').value = 'draft';
+	for (const [ key, first ] of [ [ 'duration_ms', '/b' ], [ 'response_bytes', '/a' ], [ 'status', '/c' ], [ '', '/a' ] ]) {
+		const select = root.querySelector('[name="page_sort"]');
+		assert.ok(select, '可选本页排序');
+		select.value = key;
+		dispatch(select, 'change');
+		assert.match(textOf(root.querySelectorAll('tr')[1]), new RegExp(first));
+		assert.equal(root.querySelector('input').value, 'draft');
+	}
+	assert.deepEqual(sample.map(item => item.id), [ 'a', 'b', 'c' ]);
+	assert.equal(env.fetchCalls.length, 0);
+});
+
+await test('FLOW-02/04 本页统计区分失败与无状态，导出的汇总不含请求内容', function() {
+	const flows = Array.from({ length: 20 }, (_, index) => ({ ...makeLightFlow(String(index)), duration_ms: index + 1 }));
+	Object.assign(flows[0], { status: 503, error: 'example failure' });
+	Object.assign(flows[1], { status: 0, error: 'timeout' });
+	flows[2].status = 404;
+	const { env, root } = flowPage(flows);
+	assert.match(textOf(root), /P95[^0-9]*19 ms/);
+	assert.match(textOf(root), /失败[^0-9]*3/);
+	let report;
+	env.CP.common.downloadText = (name, data) => { assert.match(name, /\.json$/); report = JSON.parse(data); };
+	click(findButtonByText(root, '导出本页统计'));
+	assert.deepEqual(report, { count: 20, failed: 3, request_bytes: 200, response_bytes: 400,
+		mean_ms: 10.5, p95_ms: 19, statuses: { '2xx': 17, '4xx': 1, '5xx': 1, none: 1 } });
+	assert.equal(env.fetchCalls.length, 0);
+	assert.equal(findButtonByText(flowPage([]).root, '导出本页统计'), null);
+});
+
+await test('FLOW-02 非标准状态码单列，不误计为无状态码或失败', function() {
+	const { env, root } = flowPage([
+		{ ...makeLightFlow('missing'), status: 0 },
+		{ ...makeLightFlow('other'), status: 600 }
+	]);
+	let report;
+	env.CP.common.downloadText = (_, data) => { report = JSON.parse(data); };
+	click(findButtonByText(root, '导出本页统计'));
+	assert.deepEqual(report.statuses, { none: 1, other: 1 });
+	assert.equal(report.failed, 0);
+	assert.match(textOf(root), /其他状态码 · 1/);
+	assert.equal(findRowByText(root, '600').querySelector('.cp-badge-error'), null);
+});
+
+await test('FLOW-03 JSON 样本可切换原文且不丢精度、重复键、字符串转义或文本安全性', function() {
+	const raw = String.raw` {"id":9007199254740993,"id":1.00,"v":["<em>hi</em>","a,\"b"]} `;
+	const { env, view } = flowPage([]);
+	view.showDetail({ ...makeLightFlow('example'), response_body_sample: Buffer.from(raw).toString('base64') }, {});
+	const body = env.document.body;
+	const button = findButtonByText(body, '格式化 JSON');
+	assert.ok(button);
+	click(button);
+	const formatted = body.querySelectorAll('pre').at(-1).textContent;
+	assert.match(formatted, /\n  "id": 9007199254740993,\n  "id": 1\.00/);
+	assert.ok(formatted.includes(String.raw`"a,\"b"`));
+	assert.equal(body.querySelector('em'), null);
+	click(findButtonByText(body, '查看原文'));
+	assert.equal(body.querySelectorAll('pre').at(-1).textContent, raw);
+});
+
+await test('FLOW-03 残缺或嵌套过深的 JSON 不提供格式化，不影响原文查看', function() {
+	const { env, view } = flowPage([]);
+	for (const raw of [ '{"value":', '['.repeat(100) + ']'.repeat(100) ]) {
+		view.showDetail({ ...makeLightFlow('example'), request_body_sample: Buffer.from(raw).toString('base64') }, {});
+		assert.equal(findButtonByText(env.document.body, '格式化 JSON'), null);
+		assert.ok(textOf(env.document.body).includes(raw));
+	}
+});
+
+await test('FLOW-05 本页瀑布图按共同时间轴展示并发区间，跳过异常时间', function() {
+	const sample = (path, start, end) => ({ ...makeLightFlow(path), path, started_at: start, completed_at: end });
+	const start = '2026-01-01T00:00:00.000Z';
+	const middle = '2026-01-01T00:00:00.100Z';
+	const end = '2026-01-01T00:00:00.400Z';
+	const { root } = flowPage([ sample('/later', middle, end), sample('/first', start, end), sample('/invalid', end, start) ]);
+	const chart = root.querySelector('.cp-waterfall');
+	assert.ok(chart);
+	assert.doesNotMatch(textOf(chart), /invalid/);
+	assert.match(textOf(chart), /first.*later.*\+100 ms.*300 ms/);
+	const bars = chart.querySelectorAll('.cp-interval');
+	assert.equal(bars.length, 2);
+	assert.equal(bars[1].style.left, '25%');
+	assert.equal(bars[1].style.width, '75%');
+	const instant = flowPage([ sample('/instant', start, start) ]).root.querySelector('.cp-interval');
+	assert.equal(instant.style.left, '0%');
+	assert.equal(instant.style.width, '0%');
+});
+
+await test('FLOW-05 在同毫秒内按真实起点排序并保留跨毫秒的短区间', function() {
+	const sample = (path, start, end) => ({ ...makeLightFlow(path), path, started_at: start, completed_at: end });
+	const early = '2026-01-01T00:00:00.000100000Z';
+	const late = '2026-01-01T08:00:00.0009+08:00';
+	const end = '2026-01-01T00:00:00.001001Z';
+	const { root } = flowPage([ sample('/late', late, end), sample('/early', early, end), sample('/invalid', late, early) ]);
+	const chart = root.querySelector('.cp-waterfall');
+	assert.doesNotMatch(textOf(chart), /invalid/);
+	assert.match(textOf(chart), /early.*late.*\+0\.8 ms.*0\.101 ms/);
+});
+
+// WEB-06、WEB-13：详情请求与页面、会话变更交错。
+for (const scenario of [ '切换页面', '退出登录', '协议内容返回 401' ]) {
+	await test(scenario + '后不再弹出上一页的 Flow 详情', async function() {
+		const flow = makeLightFlow('flow-late');
+		let finish;
+		const delayed = new Promise(resolve => { finish = resolve; });
+		const rpc = rpcRespond({
+			status: () => ({ result: {} }),
+			get_config: () => ({ result: { config: {} } }),
+			list_flows: () => ({ result: { flows: [ flow ] } }),
+			get_flow: () => ({ result: { flow } }),
+			get_flow_content: () => delayed
+		});
+		const env = createViewEnv({
+			view: 'flows', hash: '#/flows',
+			respond: record => {
+				if (record.url === '/api/session')
+					return jsonResponse(200, { authenticated: true, username: 'test', csrf_token: 'test' });
+				if (record.url === '/api/logout')
+					return jsonResponse(200, {});
+				return rpc(record);
+			}
+		});
+		loadView(env, 'overview');
+		const body = env.document.body;
+		body.appendChild(env.CP.dom.el('main', { id: 'app' }));
+		loadApp(env);
+		await settle();
+		click(findDetailButtons(body)[0]);
+		await settle();
+		assert.equal(rpcCalls(env, 'get_flow_content').length, 1);
+		env.CP.runtime.notify('info', '旧页通知');
+		if (scenario === '切换页面') {
+			env.window.location.hash = '#/overview';
+			dispatch(env.window, 'hashchange');
+		} else if (scenario === '退出登录') {
+			click(findButtonByText(body, '退出'));
+			assert.equal(env.fetchCalls.at(-1).init.headers['X-CSRF-Token'], 'test');
+		}
+		await settle();
+		finish(scenario === '协议内容返回 401' ? jsonResponse(401, { error: { code: 'unauthorized' } }) : { result: {} });
+		await settle();
+		assert.equal(env.document.title, (scenario === '切换页面' ? '概览' : '登录') + ' · 抓包代理');
+		assert.doesNotMatch(textOf(body), /Flow 详情|flow-late|旧页通知/);
+		assert.equal(body.querySelector('[role="dialog"]'), null);
+	});
+}
+
+await test('Flow 详情请求在途去重并在 get_flow 成功后展示正文', async function() {
+	const light = makeLightFlow('flow-light-1');
+	const full = Object.assign({}, light, {
 		route_id: 'route-1',
 		request_headers: { 'X-Test': [ 'abc' ] },
 		response_headers: { 'Content-Type': [ 'text/plain' ] },
 		request_body_sample: Buffer.from('hello detail').toString('base64'),
 		response_body_sample: Buffer.from('response body').toString('base64')
 	});
-	const getFlowCalls = [];
-	let resolveDetail = null;
-	const loaded = loadFlowsView(function(method, params) {
-		if (method === 'get_flow') {
-			getFlowCalls.push(params);
-			return new Promise(function(resolve) { resolveDetail = resolve; });
-		}
-		return { result: null };
+	let resolveDetail;
+	const detailGate = new Promise(function(resolve) { resolveDetail = resolve; });
+	let detailCalls = 0;
+	let contentCalls = 0;
+	const env = createViewEnv({
+		view: 'flows',
+		respond: rpcRespond({
+			get_flow_content: function() {
+				contentCalls++;
+				return { result: { protocol_content: [], protocol_content_truncated: false } };
+			},
+			get_flow: function() {
+				detailCalls++;
+				return detailGate;
+			}
+		})
 	});
-	loaded.view.state.flows = [ lightFlow ];
-	loaded.view.state.lastCount = 1;
-
-	const listNodes = loaded.view.build();
-	const listText = textOf(listNodes);
-	assert.ok(listText.indexOf('example.com') >= 0);
-	assert.ok(listText.indexOf('/light') >= 0);
-	assert.equal(getFlowCalls.length, 0);
-	assert.equal(loaded.uiState.dialogs.length, 0);
-	ok('flows 列表用轻量数据渲染且不提前读取详情');
-
-	const detailButton = findDetailButtons(listNodes)[0];
-	assert.ok(detailButton, '缺少详情按钮');
-	detailButton.attrs.click({ currentTarget: detailButton });
-	await flushTasks();
-	assert.equal(getFlowCalls.length, 1);
-	assert.deepEqual(getFlowCalls[0], { id: 'flow-light-1' });
-	assert.equal(loaded.uiState.dialogs.length, 0);
-
-	detailButton.attrs.click({ currentTarget: detailButton });
-	const anotherButton = findDetailButtons(loaded.view.build())[0];
-	anotherButton.attrs.click({ currentTarget: anotherButton });
-	await flushTasks();
-	assert.equal(getFlowCalls.length, 1);
-	assert.equal(loaded.uiState.dialogs.length, 0);
-	ok('详情请求在途时重复点击不会重复调用或弹窗');
-
-	resolveDetail({ result: { flow: fullFlow } });
-	await flushTasks();
-	assert.equal(loaded.uiState.dialogs.length, 1);
-	assert.equal(loaded.uiState.modals[0], 'Flow 详情');
-	const dialogText = textOf(loaded.uiState.dialogs[0].children);
+	const view = makeView(env, 'flows');
+	const modals = stubModal(env, null);
+	view.store = { status: {}, config: { devices: [], upstreams: [] }, revision: 1 };
+	view.state = { filters: filterState(), offset: 0, flows: [ light ], lastCount: 1 };
+	const first = view.loadDetail('flow-light-1');
+	const second = view.loadDetail('flow-light-1');
+	await settle(2);
+	assert.equal(detailCalls, 1, '在途详情请求应去重');
+	assert.equal(contentCalls, 1, '协议内容也应只请求一次');
+	await second;
+	assert.equal(modals.length, 0, '详情未返回前不应弹窗');
+	resolveDetail({ result: { flow: full } });
+	await first;
+	assert.equal(detailCalls, 1);
+	assert.equal(modals.length, 1);
+	assert.equal(modals[0].title, 'Flow 详情');
+	const dialogText = textOf(modals[0].content);
 	assert.ok(dialogText.indexOf('X-Test: abc') >= 0);
 	assert.ok(dialogText.indexOf('hello detail') >= 0);
 	assert.ok(dialogText.indexOf('response body') >= 0);
-	ok('get_flow 成功后打开完整详情弹窗');
+	assert.ok(dialogText.indexOf('flow-light-1') >= 0);
+});
 
-	const failedCalls = [];
-	const failed = loadFlowsView(function(method, params) {
-		if (method === 'get_flow') {
-			failedCalls.push(params);
-			return envelopeError('not_found', 'flow 不存在');
-		}
-		return { result: null };
+await test('Flow 详情 get_flow 失败提示错误且不打开弹窗，可再次点击', async function() {
+	const light = makeLightFlow('flow-light-1');
+	const env = createViewEnv({
+		view: 'flows',
+		respond: rpcRespond({
+			get_flow_content: function() {
+				return { result: { protocol_content: [], protocol_content_truncated: false } };
+			},
+			get_flow: function() {
+				return { error: { code: 'not_found', message: 'flow 不存在' } };
+			}
+		})
 	});
-	failed.view.state.flows = [ lightFlow ];
-	failed.view.state.lastCount = 1;
-	const failedButton = findDetailButtons(failed.view.build())[0];
-	failedButton.attrs.click({ currentTarget: failedButton });
-	await flushTasks();
-	assert.equal(failedCalls.length, 1);
-	assert.equal(failed.uiState.dialogs.length, 0);
-	assert.ok(failed.uiState.notifications.some(function(n) {
-		return n.type === 'error' && n.text.indexOf('flow 不存在') >= 0;
+	const view = makeView(env, 'flows');
+	const notifications = recordNotifications(env);
+	const modals = stubModal(env, null);
+	view.store = { status: {}, config: { devices: [], upstreams: [] }, revision: 1 };
+	view.state = { filters: filterState(), offset: 0, flows: [ light ], lastCount: 1 };
+	view.root = env.CP.dom.el('div');
+	view.draw();
+	const button = findDetailButtons(view.root)[0];
+	assert.ok(button);
+	click(button);
+	await settle(3);
+	assert.equal(rpcCalls(env, 'get_flow').length, 1);
+	assert.equal(modals.length, 0);
+	assert.ok(notifications.some(function(n) {
+		return n.type === 'error' && n.message.indexOf('flow 不存在') >= 0;
 	}));
-	failedButton.attrs.click({ currentTarget: failedButton });
-	await flushTasks();
-	assert.equal(failedCalls.length, 2);
-	ok('get_flow 失败提示错误且不打开弹窗、按钮可再次点击');
-})();
+	assert.equal(button.disabled, false, '失败后按钮应恢复可用');
+	click(button);
+	await settle(3);
+	assert.equal(rpcCalls(env, 'get_flow').length, 2, '失败后应可重新请求');
+});
 
-await (async function flowsProtocolContentDetailTest() {
-	const lightFlow = {
-		id: 'flow-content-1',
-		device_mac: '02:00:00:00:00:01',
-		protocol: 'http1',
-		host_source: 'host',
-		host: 'example.com',
-		method: 'GET',
-		path: '/events',
-		status: 200,
-		duration_ms: 12,
-		request_bytes: 10,
-		response_bytes: 20,
-		upstream: 'direct',
-		started_at: '2026-01-02T03:04:05Z',
-		completed_at: '2026-01-02T03:04:06Z',
-		error: ''
-	};
-	const detailFlow = Object.assign({}, lightFlow, {
+await test('Flow 详情通过 get_flow_content 展示协议内容、方向与截断', async function() {
+	const light = makeLightFlow('flow-content-1');
+	const detailFlow = Object.assign({}, light, {
 		request_headers: {},
 		response_headers: { 'Content-Type': [ 'text/event-stream' ] },
 		request_body_sample: '',
 		response_body_sample: ''
 	});
-	const calls = [];
-	const loaded = loadFlowsView(function(method, params) {
-		calls.push({ method: method, params: params });
-		if (method === 'get_flow')
-			return { result: { flow: detailFlow } };
-		if (method === 'get_flow_content') {
-			return { result: {
-				protocol_content: [
-					{
-						plugin: 'protocol_sse', direction: 'server_to_client', kind: 'event', text: true,
-						attributes: { event: 'message', id: '7' },
-						data: Buffer.from('hello').toString('base64'), data_bytes: 5, truncated: false
-					},
-					{
-						plugin: 'protocol_ws', direction: 'client_to_server', kind: 'binary', text: false,
-						data: Buffer.from('binary').toString('base64'), data_bytes: 6, truncated: false
-					},
-					{
-						plugin: 'protocol_ws', direction: 'client_to_server', kind: 'text', text: true,
-						data: '', data_bytes: 10, truncated: true
-					}
-				],
-				protocol_content_truncated: true
-			} };
-		}
-		return { result: null };
+	const env = createViewEnv({
+		view: 'flows',
+		respond: rpcRespond({
+			get_flow: function() { return { result: { flow: detailFlow } }; },
+			get_flow_content: function() {
+				return { result: {
+					protocol_content: [
+						{
+							plugin: 'protocol_sse', direction: 'server_to_client', kind: 'event', text: true,
+							attributes: { event: 'message', id: '7' },
+							data: Buffer.from('hello').toString('base64'), data_bytes: 5, truncated: false
+						},
+						{
+							plugin: 'protocol_ws', direction: 'client_to_server', kind: 'binary', text: false,
+							data: Buffer.from('binary').toString('base64'), data_bytes: 6, truncated: false
+						},
+						{
+							plugin: 'protocol_ws', direction: 'client_to_server', kind: 'text', text: true,
+							data: '', data_bytes: 10, truncated: true
+						}
+					],
+					protocol_content_truncated: true
+				} };
+			}
+		})
 	});
-	loaded.view.store.status = {
-		protocol_plugins: [
-			{ id: 'protocol_sse', name: 'SSE 事件解析' },
-			{ id: 'protocol_ws', name: 'WebSocket 内容解析' }
-		]
+	const view = makeView(env, 'flows');
+	const modals = stubModal(env, null);
+	view.store = {
+		status: {
+			protocol_plugins: [
+				{ id: 'protocol_sse', name: 'SSE 事件解析' },
+				{ id: 'protocol_ws', name: 'WebSocket 内容解析' }
+			]
+		},
+		config: { devices: [], upstreams: [] },
+		revision: 1
 	};
-	loaded.view.state.flows = [ lightFlow ];
-	loaded.view.state.lastCount = 1;
-	const detailButton = findDetailButtons(loaded.view.build())[0];
-	detailButton.attrs.click({ currentTarget: detailButton });
-	await flushTasks();
-	assert.equal(loaded.uiState.dialogs.length, 1);
-	const dialogText = textOf(loaded.uiState.dialogs[0].children);
-	assert.ok(dialogText.indexOf('SSE 事件解析') >= 0);
-	assert.ok(dialogText.indexOf('源站→客户端') >= 0);
-	assert.ok(dialogText.indexOf('客户端→源站') >= 0);
-	assert.ok(dialogText.indexOf('event=message') >= 0);
-	assert.ok(dialogText.indexOf('hello') >= 0);
-	assert.ok(dialogText.indexOf('非文本内容，显示 base64') >= 0);
-	assert.ok(dialogText.indexOf(Buffer.from('binary').toString('base64')) >= 0);
-	assert.ok(dialogText.indexOf('协议内容不完整：可能因采样预算、记录上限或插件异常被省略') >= 0);
-	assert.ok(dialogText.indexOf('原始数据 10 B（已截断）') >= 0);
-	assert.ok(calls.some(function(call) {
-		return call.method === 'get_flow_content' && call.params.id === 'flow-content-1';
+	view.state = { filters: filterState(), offset: 0, flows: [ light ], lastCount: 1 };
+	view.root = env.CP.dom.el('div');
+	view.draw();
+	click(findDetailButtons(view.root)[0]);
+	await settle(3);
+	assert.equal(modals.length, 1);
+	const text = textOf(modals[0].content);
+	assert.ok(text.indexOf('SSE 事件解析') >= 0);
+	assert.ok(text.indexOf('源站→客户端') >= 0);
+	assert.ok(text.indexOf('客户端→源站') >= 0);
+	assert.ok(text.indexOf('event=message') >= 0);
+	assert.ok(text.indexOf('hello') >= 0);
+	assert.ok(text.indexOf('非文本内容，显示 base64') >= 0);
+	assert.ok(text.indexOf(Buffer.from('binary').toString('base64')) >= 0);
+	assert.ok(text.indexOf('协议内容不完整：可能因采样预算、记录上限或插件异常被省略') >= 0);
+	assert.ok(text.indexOf('原始数据 10 B（已截断）') >= 0);
+	const contentRecord = rpcCalls(env, 'get_flow_content')[0];
+	assert.equal(contentRecord.body.params.id, 'flow-content-1');
+});
+
+await test('协议内容读取失败仍展示 Flow 详情并提示原因', async function() {
+	const light = makeLightFlow('flow-content-1');
+	const detailFlow = Object.assign({}, light, {
+		request_headers: {},
+		response_headers: {},
+		request_body_sample: '',
+		response_body_sample: ''
+	});
+	const env = createViewEnv({
+		view: 'flows',
+		respond: rpcRespond({
+			get_flow: function() { return { result: { flow: detailFlow } }; },
+			get_flow_content: function() {
+				return { error: { code: 'internal_error', message: '协议内容暂不可用' } };
+			}
+		})
+	});
+	const view = makeView(env, 'flows');
+	const modals = stubModal(env, null);
+	view.store = { status: {}, config: { devices: [], upstreams: [] }, revision: 1 };
+	view.state = { filters: filterState(), offset: 0, flows: [ light ], lastCount: 1 };
+	view.root = env.CP.dom.el('div');
+	view.draw();
+	click(findDetailButtons(view.root)[0]);
+	await settle(3);
+	assert.equal(modals.length, 1);
+	const text = textOf(modals[0].content);
+	assert.ok(text.indexOf('读取协议内容失败：协议内容暂不可用') >= 0);
+	assert.ok(text.indexOf('example.com') >= 0);
+});
+
+await test('协议内容为空但已截断仍提示内容不完整', async function() {
+	const light = makeLightFlow('flow-content-1');
+	const detailFlow = Object.assign({}, light, {
+		request_headers: {},
+		response_headers: {},
+		request_body_sample: '',
+		response_body_sample: ''
+	});
+	const env = createViewEnv({
+		view: 'flows',
+		respond: rpcRespond({
+			get_flow: function() { return { result: { flow: detailFlow } }; },
+			get_flow_content: function() {
+				return { result: { protocol_content: [], protocol_content_truncated: true } };
+			}
+		})
+	});
+	const view = makeView(env, 'flows');
+	const modals = stubModal(env, null);
+	view.store = { status: {}, config: { devices: [], upstreams: [] }, revision: 1 };
+	view.state = { filters: filterState(), offset: 0, flows: [ light ], lastCount: 1 };
+	view.root = env.CP.dom.el('div');
+	view.draw();
+	click(findDetailButtons(view.root)[0]);
+	await settle(3);
+	assert.equal(modals.length, 1);
+	const text = textOf(modals[0].content);
+	assert.ok(text.indexOf('协议内容不完整：可能因采样预算、记录上限或插件异常被省略') >= 0);
+});
+
+// ========== LuCI 基础设置页 ==========
+
+await test('LuCI 基础设置加载并渲染开关、凭据状态、运行状态与入口', async function() {
+	const basic = basicFixture();
+	const env = createBasicEnv({ respond: { get_basic: function() { return { result: basic }; } } });
+	const rendered = await renderBasic(env);
+	const instance = rendered.instance;
+	assert.ok(rendered.loaded.basic);
+	for (const action of [ 'handleSave', 'handleSaveApply', 'handleReset' ])
+		assert.equal(instance[action], null, '必须关闭 LuCI 默认操作：' + action);
+	assert.equal(instance.captureInput.checked, true);
+	assert.equal(instance.listenInput.value, ':9876');
+	assert.equal(instance.usernameInput.value, 'admin');
+	assert.equal(instance.passwordInput.value, '', '已存密码不得回显');
+	const text = luciTextOf(instance.root);
+	assert.ok(text.indexOf('当前状态：已设置') >= 0);
+	assert.ok(text.indexOf('运行中') >= 0);
+	assert.ok(text.indexOf('0.0.0.0:9876') >= 0, '应显示实际监听地址');
+	assert.ok(text.indexOf('打开独立 Web') >= 0);
+	const link = luciFindAll(instance.root, function(node) {
+		return node.tag === 'a' && luciTextOf(node).indexOf('打开独立 Web') >= 0;
+	})[0];
+	assert.ok(link);
+	assert.equal(link.attrs.href, 'http://192.168.1.1:9876/');
+	assert.equal(link.attrs.target, '_blank');
+	assert.equal(link.attrs.rel, 'noopener noreferrer');
+	assert.deepEqual(env.calls.map(function(call) { return call.method; }), [ 'get_basic' ]);
+
+	const unsetEnv = createBasicEnv({
+		respond: {
+			get_basic: function() {
+				const value = basicFixture();
+				value.web.password_set = false;
+				return { result: value };
+			}
+		}
+	});
+	const unset = await renderBasic(unsetEnv);
+	assert.ok(luciTextOf(unset.instance.root).indexOf('当前状态：未设置') >= 0);
+});
+
+await test('LuCI 基础设置 get_basic 失败进入错误态', async function() {
+	const env = createBasicEnv({
+		respond: {
+			get_basic: function() {
+				return { error: { code: 'internal_error', message: '配置读取失败' } };
+			}
+		}
+	});
+	const instance = Object.create(env.View);
+	const loaded = await instance.load();
+	assert.ok(loaded.error);
+	assert.equal(loaded.error.code, 'internal_error');
+	const root = instance.render(loaded);
+	const text = luciTextOf(root);
+	assert.ok(text.indexOf('读取基础设置失败：配置读取失败') >= 0);
+	const retry = luciFindAll(root, function(node) {
+		return node.tag === 'button' && luciTextOf(node) === '重新加载';
+	})[0];
+	assert.ok(retry, '错误态应提供重新加载按钮');
+	retry.attrs.click();
+	assert.equal(env.reloads.length, 1);
+	assert.ok(env.notifications.some(function(n) {
+		return n.type === 'error' && n.text.indexOf('操作失败：配置读取失败') >= 0;
 	}));
-	ok('Flow 详情通过 get_flow_content 展示协议内容、方向与截断');
+});
 
-	const contentFailed = loadFlowsView(function(method) {
-		if (method === 'get_flow')
-			return { result: { flow: detailFlow } };
-		if (method === 'get_flow_content')
-			return envelopeError('internal_error', '协议内容暂不可用');
-		return { result: null };
+await test('LuCI 基础设置保存载荷正确且空密码不回显不修改', async function() {
+	const old = basicFixture();
+	const env = createBasicEnv({
+		respond: {
+			get_basic: function() { return { result: old }; },
+			apply_basic: function(expected, capture, web) {
+				return { result: {
+					revision: expected + 1,
+					capture_enabled: capture,
+					web: { listen: web.listen, username: web.username, password_set: old.web.password_set },
+					web_status: Object.assign({}, old.web_status)
+				} };
+			}
+		}
 	});
-	contentFailed.view.store.status = {};
-	contentFailed.view.state.flows = [ lightFlow ];
-	contentFailed.view.state.lastCount = 1;
-	const failedButton = findDetailButtons(contentFailed.view.build())[0];
-	failedButton.attrs.click({ currentTarget: failedButton });
-	await flushTasks();
-	assert.equal(contentFailed.uiState.dialogs.length, 1);
-	const failedText = textOf(contentFailed.uiState.dialogs[0].children);
-	assert.ok(failedText.indexOf('读取协议内容失败：协议内容暂不可用') >= 0);
-	assert.ok(failedText.indexOf('example.com') >= 0);
-	ok('协议内容读取失败时仍展示 flow 详情并提示原因');
+	const rendered = await renderBasic(env);
+	const instance = rendered.instance;
+	assert.equal(instance.passwordInput.value, '');
+	instance.captureInput.checked = false;
+	instance.listenInput.value = ' :9876 ';
+	instance.usernameInput.value = ' admin ';
+	await instance.save();
+	const applyCalls = env.calls.filter(function(call) { return call.method === 'apply_basic'; });
+	assert.equal(applyCalls.length, 1);
+	assert.deepEqual(applyCalls[0].args, [ 1, false, { listen: ':9876', username: 'admin', password: '' } ]);
+	const note = env.notifications[env.notifications.length - 1];
+	assert.equal(note.type, 'info');
+	assert.ok(note.text.indexOf('基础设置已保存') >= 0);
+	assert.equal(note.text.indexOf('独立 Web 会话已失效'), -1, '未改凭据不应提示会话失效');
+	assert.equal(note.text.indexOf('需重启'), -1, '未改监听不应提示重启');
+	assert.equal(instance.passwordInput.value, '', '保存重绘后密码仍不回显');
+});
 
-	const emptyTruncated = loadFlowsView(function(method) {
-		if (method === 'get_flow')
-			return { result: { flow: detailFlow } };
-		if (method === 'get_flow_content')
-			return { result: { protocol_content: [], protocol_content_truncated: true } };
-		return { result: null };
+await test('LuCI 基础设置提交新密码与监听变更并提示重启和会话失效', async function() {
+	const old = basicFixture();
+	const applyCalls = [];
+	const env = createBasicEnv({
+		respond: {
+			get_basic: function() { return { result: old }; },
+			apply_basic: function(expected, capture, web) {
+				applyCalls.push([ expected, capture, web ]);
+				return { result: {
+					revision: expected + 1,
+					capture_enabled: capture,
+					web: { listen: web.listen, username: web.username, password_set: true },
+					web_status: {
+						running: true,
+						listen: web.listen,
+						bound_listen: '0.0.0.0:9876',
+						last_error: '',
+						restart_required: web.listen !== old.web.listen
+					}
+				} };
+			}
+		}
 	});
-	emptyTruncated.view.store.status = {};
-	emptyTruncated.view.state.flows = [ lightFlow ];
-	emptyTruncated.view.state.lastCount = 1;
-	const emptyButton = findDetailButtons(emptyTruncated.view.build())[0];
-	emptyButton.attrs.click({ currentTarget: emptyButton });
-	await flushTasks();
-	const emptyText = textOf(emptyTruncated.uiState.dialogs[0].children);
-	assert.ok(emptyText.indexOf('协议内容不完整：可能因采样预算、记录上限或插件异常被省略') >= 0);
-	ok('协议内容为空但已截断时仍提示内容不完整');
-})();
+	const rendered = await renderBasic(env);
+	const instance = rendered.instance;
+	instance.listenInput.value = '0.0.0.0:9999';
+	instance.passwordInput.value = 'new-password-123';
+	await instance.save();
+	assert.deepEqual(applyCalls[0], [ 1, true, {
+		listen: '0.0.0.0:9999',
+		username: 'admin',
+		password: 'new-password-123'
+	} ]);
+	const note = env.notifications[env.notifications.length - 1];
+	assert.equal(note.type, 'info');
+	assert.ok(note.text.indexOf('独立 Web 会话已失效') >= 0);
+	assert.ok(note.text.indexOf('需重启 manager') >= 0);
+	assert.equal(instance.passwordInput.value, '');
+});
 
-console.log('\n全部通过：' + passed + ' 组检查');
+await test('LuCI 监听恢复为正在生效的地址时撤销重启提示', async function() {
+	const initial = basicFixture();
+	initial.web.listen = ':12345';
+	initial.web_status.restart_required = true;
+	const env = createBasicEnv({ respond: {
+		get_basic: () => ({ result: initial }),
+		apply_basic: () => ({ result: basicFixture({ revision: 2 }) })
+	} });
+	const { instance } = await renderBasic(env);
+	assert.match(luciTextOf(instance.root), /需重启/);
+	instance.listenInput.value = ':9876';
+	await instance.save();
+	assert.doesNotMatch(env.notifications.at(-1).text, /需重启/);
+	assert.doesNotMatch(luciTextOf(instance.root), /已修改，需重启/);
+});
+
+await test('LuCI 只读权限下无法提交基础设置', async function() {
+	const env = createBasicEnv({ readOnly: true, respond: { get_basic: () => ({ result: basicFixture() }) } });
+	const { instance } = await renderBasic(env);
+	assert.ok(instance.saveButton.disabled);
+	await instance.save();
+	assert.equal(env.calls.length, 1);
+});
+
+await test('LuCI 基础设置提交新用户名并提示会话失效', async function() {
+	const old = basicFixture();
+	const applyCalls = [];
+	const env = createBasicEnv({
+		respond: {
+			get_basic: function() { return { result: old }; },
+			apply_basic: function(expected, capture, web) {
+				applyCalls.push(web);
+				return { result: {
+					revision: expected + 1,
+					capture_enabled: capture,
+					web: { listen: web.listen, username: web.username, password_set: old.web.password_set },
+					web_status: Object.assign({}, old.web_status)
+				} };
+			}
+		}
+	});
+	const rendered = await renderBasic(env);
+	const instance = rendered.instance;
+	instance.usernameInput.value = 'new-admin';
+	await instance.save();
+	assert.deepEqual(applyCalls[0], { listen: ':9876', username: 'new-admin', password: '' });
+	const note = env.notifications[env.notifications.length - 1];
+	assert.ok(note.text.indexOf('独立 Web 会话已失效') >= 0);
+	assert.equal(note.text.indexOf('需重启 manager'), -1, '仅用户名变更不应提示重启');
+});
+
+await test('LuCI 基础设置 revision_conflict 重新加载并提示且不自动重试', async function() {
+	const initial = basicFixture();
+	const fresh = {
+		revision: 5,
+		capture_enabled: false,
+		web: { listen: ':10000', username: 'fresh', password_set: false },
+		web_status: {
+			running: false,
+			listen: ':10000',
+			bound_listen: '',
+			last_error: 'bind failed',
+			restart_required: true
+		}
+	};
+	let getCalls = 0;
+	let applyCalls = 0;
+	const env = createBasicEnv({
+		respond: {
+			get_basic: function() {
+				getCalls++;
+				return { result: getCalls === 1 ? initial : fresh };
+			},
+			apply_basic: function() {
+				applyCalls++;
+				return { error: { code: 'revision_conflict', message: '配置版本已变化' } };
+			}
+		}
+	});
+	const rendered = await renderBasic(env);
+	const instance = rendered.instance;
+	instance.captureInput.checked = false;
+	await instance.save();
+	assert.equal(applyCalls, 1, '冲突后不应自动重试 apply_basic');
+	assert.equal(getCalls, 2, '冲突后应重新 get_basic');
+	assert.deepEqual(env.calls.map(function(call) { return call.method; }), [ 'get_basic', 'apply_basic', 'get_basic' ]);
+	assert.equal(instance.store.revision, 5);
+	assert.equal(instance.listenInput.value, ':10000');
+	assert.equal(instance.usernameInput.value, 'fresh');
+	const warnings = env.notifications.filter(function(n) { return n.type === 'warning'; });
+	assert.equal(warnings.length, 1);
+	assert.ok(warnings[0].text.indexOf('配置版本已变化，已重新加载基础设置') >= 0);
+	assert.equal(env.notifications.some(function(n) { return n.type === 'error'; }), false);
+	assert.equal(env.calls.some(function(call) {
+		return call.method === 'get_config' || call.method === 'apply_config';
+	}), false, '基础设置页不得调用旧业务方法');
+	assert.equal(instance.busy, false);
+});
+
+await test('LuCI 基础设置入口链接按实际监听与当前 LuCI 主机推导', function() {
+	const scenarios = [
+		{ hostname: '192.168.1.1', bound: '0.0.0.0:9876', href: 'http://192.168.1.1:9876/' },
+		{ hostname: '192.168.1.1', bound: ':9876', href: 'http://192.168.1.1:9876/' },
+		{ hostname: '192.168.1.1', bound: '10.0.0.5:9877', href: 'http://10.0.0.5:9877/' },
+		{ hostname: '192.168.1.1', bound: '[2001:db8::1]:9878', href: 'http://[2001:db8::1]:9878/' },
+		{ hostname: '127.0.0.1', bound: '127.0.0.1:9876', href: 'http://127.0.0.1:9876/' }
+	];
+	scenarios.forEach(function(scenario) {
+		const built = buildBasicLink({
+			hostname: scenario.hostname,
+			status: {
+				running: true,
+				listen: scenario.bound,
+				bound_listen: scenario.bound,
+				last_error: '',
+				restart_required: false
+			}
+		});
+		assert.equal(built.anchors.length, 1, scenario.bound + ' 应生成入口链接');
+		assert.equal(built.anchors[0].attrs.href, scenario.href);
+	});
+});
+
+await test('LuCI 基础设置无有效入口时展示原因且不渲染链接', function() {
+	const scenarios = [
+		{
+			name: '未运行',
+			hostname: '192.168.1.1',
+			status: { running: false, listen: ':9876', bound_listen: '', last_error: '', restart_required: false },
+			reason: 'Web 控制台未运行。'
+		},
+		{
+			name: '启动失败',
+			hostname: '192.168.1.1',
+			status: {
+				running: false, listen: ':9876', bound_listen: '',
+				last_error: 'listen tcp: address already in use', restart_required: false
+			},
+			reason: 'Web 控制台启动失败：listen tcp: address already in use'
+		},
+		{
+			name: '无实际监听',
+			hostname: '192.168.1.1',
+			status: { running: true, listen: ':9876', bound_listen: '', last_error: '', restart_required: false },
+			reason: 'Web 控制台当前监听地址无效，无法生成入口。'
+		},
+		{
+			name: '监听端口非法',
+			hostname: '192.168.1.1',
+			status: {
+				running: true, listen: ':9876', bound_listen: '192.168.1.1:0',
+				last_error: '', restart_required: false
+			},
+			reason: 'Web 控制台当前监听地址无效，无法生成入口。'
+		},
+		{
+			name: '回环监听但当前主机非回环',
+			hostname: '192.168.1.1',
+			status: {
+				running: true, listen: '127.0.0.1:9876', bound_listen: '127.0.0.1:9876',
+				last_error: '', restart_required: false
+			},
+			reason: 'Web 控制台仅监听回环地址，当前 LuCI 主机无法直接访问'
+		},
+		{
+			name: '无法获取当前主机',
+			hostname: '',
+			status: {
+				running: true, listen: ':9876', bound_listen: '0.0.0.0:9876',
+				last_error: '', restart_required: false
+			},
+			reason: '无法获取当前 LuCI 主机名，无法生成入口。'
+		}
+	];
+	scenarios.forEach(function(scenario) {
+		const built = buildBasicLink({ hostname: scenario.hostname, status: scenario.status });
+		assert.equal(built.anchors.length, 0, scenario.name + ' 不应生成链接');
+		assert.ok(built.text.indexOf(scenario.reason) >= 0,
+			scenario.name + ' 应展示原因，实际: ' + built.text);
+	});
+});
+
+await test('LuCI 基础设置通知兼容新旧 addNotification 签名', async function() {
+	for (const signature of [ 'modern', 'legacy' ]) {
+		const env = createBasicEnv({
+			notifySignature: signature,
+			respond: {
+				get_basic: function() {
+					return { error: { code: 'internal_error', message: '读取失败' } };
+				}
+			}
+		});
+		const instance = Object.create(env.View);
+		await instance.load();
+		assert.equal(env.notifications.length, 1, signature + ' 通知');
+		assert.equal(env.notifications[0].type, 'error', signature + ' 通知类型');
+		assert.ok(env.notifications[0].text.indexOf('读取失败') >= 0);
+	}
+});
+
+if (failed) {
+	console.error('失败：' + failed + ' 组，通过：' + passed + ' 组');
+	process.exitCode = 1;
+} else {
+	console.log('\n全部通过：' + passed + ' 组检查');
+}

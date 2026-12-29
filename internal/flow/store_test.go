@@ -212,6 +212,30 @@ func TestStore_ListSummaries_TruncatesLongDisplayText(t *testing.T) {
 	}
 }
 
+func TestStore_ListSummaries_MatchesBeforeTruncation(t *testing.T) {
+	store := newTestStore(t, "", newFixedClock(testBaseTime))
+	input := testFlow("long", testBaseTime)
+	input.Host = strings.Repeat("h", summaryMaxHostBytes) + ".test"
+	input.Upstream = strings.Repeat("u", summaryMaxUpstreamBytes) + "-a"
+	input.Method = strings.Repeat("M", summaryMaxMethodBytes) + "X"
+	input.Path = strings.Repeat("路", summaryMaxPathBytes) + "/Tail"
+	recordFlows(t, store, input)
+	waitForCount(t, store, 1)
+
+	query := Query{Host: input.Host, Upstream: input.Upstream, Method: input.Method, Keyword: "tail"}
+	got, err := store.ListSummaries(query)
+	if err != nil || len(got) != 1 || got[0].ID != input.ID {
+		t.Fatalf("完整字段匹配: got=%v err=%v", got, err)
+	}
+	if strings.Contains(got[0].Path, "Tail") || got[0].Method == input.Method {
+		t.Fatal("命中完整字段后仍须截断摘要")
+	}
+	query.Host = got[0].Host
+	if prefix, err := store.ListSummaries(query); err != nil || len(prefix) != 0 {
+		t.Fatalf("不能按截断后的主机名匹配: got=%v err=%v", prefix, err)
+	}
+}
+
 func TestStore_Record_AssignsMissingIdentityAndCopiesInput(t *testing.T) {
 	// Given 一条待补全 ID 与时间、含可变切片和头部的 flow
 	path := filepath.Join(t.TempDir(), "flows.db")
@@ -399,6 +423,67 @@ func filterFlow(id string, minuteOffset int, mac, host, upstream string) Flow {
 	f.Host = host
 	f.Upstream = upstream
 	return f
+}
+
+func TestStore_List_FiltersBothViewsBeforePaging(t *testing.T) {
+	// Given 同一页混有正常、无响应、响应后出错和非标准状态码的记录。
+	store := newTestStore(t, "", newFixedClock(testBaseTime))
+	flows := []Flow{
+		{ID: "other", Method: "GETTING", Protocol: ProtocolH2, Status: 600, Path: "/orders"},
+		{ID: "client", Method: "get", Protocol: ProtocolH2, Status: 400, Host: "Orders.example.com"},
+		{ID: "redirect", Method: "POST", Protocol: ProtocolHTTP1, Status: 399, Path: "/orders"},
+		{ID: "server", Method: "GET", Protocol: ProtocolH2, Status: 599, Path: "/api/OrDers?x=[v]"},
+		{ID: "partial", Method: "GET", Protocol: ProtocolH2, Status: 206, Path: "/orders", Error: "reset"},
+		{ID: "transport", Method: "POST", Protocol: ProtocolHTTP1, Error: "timeout"},
+		{ID: "info", Method: "GET", Protocol: ProtocolWebSocket, Status: 100,
+			RequestHeaders: http.Header{"X-Test": {"orders"}}, ResponseBodySample: []byte("orders")},
+	}
+	for i := range flows {
+		flows[i].StartedAt = testBaseTime.Add(-time.Duration(i) * time.Minute)
+	}
+	recordFlows(t, store, flows...)
+	waitForCount(t, store, len(flows))
+
+	cases := []struct {
+		name  string
+		query Query
+		want  []string
+	}{
+		{"方法精确匹配", Query{Method: " GeT "}, []string{"client", "server", "partial", "info"}},
+		{"协议", Query{Protocol: " WeBsOcKeT "}, []string{"info"}},
+		{"状态码下界", Query{Status: "100"}, []string{"info"}},
+		{"状态码上界", Query{Status: " 599 "}, []string{"server"}},
+		{"同类不同状态码不命中", Query{Status: "200"}, []string{}},
+		{"状态类别", Query{Status: " 2xX "}, []string{"partial"}},
+		{"仅记录错误", Query{Status: " ERROR "}, []string{"partial", "transport"}},
+		{"错误或失败状态", Query{Status: "Failed"}, []string{"client", "server", "partial", "transport"}},
+		{"仅主机与路径", Query{Keyword: " ORDerS "}, []string{"other", "client", "redirect", "server", "partial"}},
+		{"字面子串", Query{Keyword: "?x=[V]"}, []string{"server"}},
+		{"不搜索错误文本", Query{Keyword: "timeout"}, []string{}},
+		{"组合后分页", Query{Method: "get", Protocol: " H2 ", Status: "failed", Keyword: "orders", Offset: 1, Limit: 1}, []string{"server"}},
+		{"空白不限制", Query{Method: " ", Protocol: " ", Status: " ", Keyword: " ", Limit: 1}, []string{"other"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// When 两种视图使用相同查询。
+			full, err := store.List(tc.query)
+			if err != nil {
+				t.Fatal(err)
+			}
+			summaries, err := store.ListSummaries(tc.query)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Then 都只返回符合条件的同一页，且保持时间倒序。
+			ids := make([]string, len(summaries))
+			for i, summary := range summaries {
+				ids[i] = summary.ID
+			}
+			if got := flowIDs(full); !reflect.DeepEqual(got, tc.want) || !reflect.DeepEqual(ids, tc.want) {
+				t.Errorf("List=%v ListSummaries=%v want=%v", got, ids, tc.want)
+			}
+		})
+	}
 }
 
 func TestStore_Prune_RemovesOnlyOutsideRetention(t *testing.T) {

@@ -1,8 +1,12 @@
 # 管理接口
 
-管理 RPC 通过本机 Unix 套接字；MCP 是独立的可选只读 HTTP 端点，配置、运行时状态与事务语义见代码：
+管理 RPC 有三种入口：本机 Unix 套接字（完整方法集）、manager 托管的独立 Web 控制台经已认证的 `POST /api/rpc`（会话 Cookie + `X-CSRF-Token`，完整方法集），以及 rpcd/LuCI 基础设置（仅 `get_basic` 与 `apply_basic`）。MCP 是独立的可选只读 HTTP 端点。配置、运行时状态与事务语义见代码：
 
-- `internal/manager/rpc.go`：协议、方法与 HTTP 状态映射。
+- `internal/manager/rpc.go`：协议、方法分发与 HTTP 状态映射。
+- `internal/manager/basic.go`：基础设置 `get_basic` / `apply_basic`。
+- `internal/manager/web.go`：独立 Web 监听生命周期、凭据同步与运行状态。
+- `internal/web/`：独立 Web 路由、认证会话、登录限流、CSRF 与安全响应头；`assets/` 为内嵌静态资源。
+- `internal/config/web.go`、`internal/config/secrets.go`：Web 凭据校验、密码哈希与脱敏。
 - `internal/manager/status.go`：`status` 响应结构。
 - `internal/manager/apply.go`：配置应用事务与错误码。
 - `internal/manager/diagnose.go`：诊断输入与输出。
@@ -12,8 +16,10 @@
 
 ## 1. 传输与包装
 
-- 套接字默认 `/var/run/capture-proxy/manager.sock`，目录权限 `0700`，套接字权限 `0600`。
-- 请求为 `POST /rpc`，`Content-Type: application/json`，请求体上限 `8 MiB`。
+- 本机 Unix 套接字默认 `/var/run/capture-proxy/manager.sock`，目录权限 `0700`，套接字权限 `0600`。仅此入口使用 `POST /rpc`，请求按 `Content-Type: application/json` 发送。
+- 独立 Web 控制台使用 manager 内置 HTTP 服务；其认证后的 `POST /api/rpc` 复用同一 `{method, params}` 包装与完整方法集，要求会话 Cookie 与 `X-CSRF-Token`，请求同样为 `application/json`，详见第 3 节。
+- rpcd 包装与 LuCI ACL 只接受 `get_basic`、`apply_basic`；其它方法在 rpcd 包装脚本层即以 `method_not_found` 拒绝，不会到达 manager。完整方法集仍通过 Unix socket 与已认证的 `/api/rpc` 提供。
+- Unix socket 与独立 Web 的 RPC 请求体上限均为 `8 MiB`。
 - 外层请求：
 
 ```json
@@ -46,6 +52,8 @@ HTTP 状态码用于粗粒度区分，调用方应以 `error.code` 为准。映�
 | `upstream_test_failed` | 502 |
 | `apply_failed`、`internal_error` | 500 |
 
+独立 Web 的认证、CSRF 与登录限流错误由 Web 层返回独立错误包与状态码，不经过上表；进入 `/api/rpc` 的业务方法后仍使用上表映射，详见第 3 节。
+
 配置写入会校验已知字段，未知字段被拒绝。`get_config` 返回完整配置；`apply_config` 必须提交完整配置，不支持局部补丁。
 
 ## 2. 方法
@@ -63,6 +71,9 @@ HTTP 状态码用于粗粒度区分，调用方应以 `error.code` 为准。映�
 - 风险列表：`emudhra_disabled`、`unsafe_compat`。
 - 计数器快照、连接数、上次配置应用结果。
 - MCP 运行状态 `mcp`：`running`、实际监听 `listen`、最近一次启动/服务错误 `last_error`、配置与运行是否需要重启 `restart_required`。`last_error` 在配置修改后仍保留，成功启动后清空。令牌轮换不触发重启提示；配置启用状态或监听地址变化可能触发。
+- Web 运行状态 `web`：`running`、实例启动时的配置地址 `listen`、实际套接字地址 `bound_listen`、最近错误 `last_error`、监听变更标志 `restart_required`。不含 `password_set`。
+  - 仅当 Web 实例存在且已保存的 `web.listen` 与实例的 `listen` 不同时，`restart_required` 才为 `true`。不与 `bound_listen` 比较，例如系统分配了实际端口不构成配置变更。
+  - 绑定失败时没有实例，`running=false`、`last_error` 非空，不返回 `listen` 和 `bound_listen`。即使 `restart_required=false`，排除绑定错误后仍需重启 manager。运行中的服务异常结束也会报告 `running=false` 和 `last_error`，判断可用性应同时查看这两项。
 
 ### `get_config`
 
@@ -72,7 +83,7 @@ HTTP 状态码用于粗粒度区分，调用方应以 `error.code` 为准。映�
 {"revision": 1, "config": {}}
 ```
 
-`config` 是脱敏副本。上游 `password` 字段不返回（`omitempty`，按空处理）；`password_set=true` 表示服务端仍保存着旧密码。MCP 的 `token` 同样不返回；`token_set=true` 表示服务端仍保存着旧令牌。eMudhra 的 leaf SPKI `pin_sha256` 是公开校验值，不脱敏并随配置返回。插件数据是只读文件，不在此处返回。
+`config` 是脱敏副本。上游 `password` 字段不返回（`omitempty`，按空处理）；`password_set=true` 表示服务端仍保存着旧密码。MCP 的 `token` 同样不返回；`token_set=true` 表示服务端仍保存着旧令牌。Web 管理员密码保存在 `web` 配置的 bcrypt 哈希字段中；`web.password_hash` 不返回，`web.password_set=true` 表示已设置管理员密码，`web.listen` 与 `web.username` 正常返回。eMudhra 的 leaf SPKI `pin_sha256` 是公开校验值，不脱敏并随配置返回。插件数据是只读文件，不在此处返回。
 
 ### `apply_config`
 
@@ -92,7 +103,7 @@ HTTP 状态码用于粗粒度区分，调用方应以 `error.code` 为准。映�
 2. 归一化、回填密码、分配新增设备槽位并编译配置。
 3. 若本次关闭了设备的 eMudhra 默认安全基线，且未确认风险，返回 `risk_acknowledgement_required`，`details.devices` 列出涉及设备。
 4. 绑定新增监听器、扩展 LAN sysctl、保存候选配置、开启 fake 映射事务、生成并应用 nft。
-5. 任一步失败则回滚映射、配置文件、sysctl 与新增监听器，并保留旧运行时；回滚错误会包装在错误响应的 `message` 中，`details` 仅用于 `revision_conflict` 与 `risk_acknowledgement_required`。
+5. 发布新配置前若应用失败，按已执行的步骤回滚映射、配置文件、sysctl 与监听器，保留旧运行时。回滚错误仅合并到 `error.message`，不写入 `error.details`；本方法只有 `revision_conflict` 与 `risk_acknowledgement_required` 返回 `details`。
 
 成功返回：
 
@@ -100,7 +111,7 @@ HTTP 状态码用于粗粒度区分，调用方应以 `error.code` 为准。映�
 {"revision": 2, "config": {}}
 ```
 
-错误 `details` 可能包含包装后的回滚错误。密码提交规则：
+上游密码提交规则：
 
 - 保留旧密码：保持 `password` 为空且 `password_set=true`。
 - 设置新密码：提交非空 `password`。
@@ -115,6 +126,43 @@ MCP 令牌提交规则：
 - 令牌轮换和关闭 MCP 在应用成功后立即影响鉴权；启用状态或监听地址变化需要重启 manager 才改变监听。运行中的旧监听会在重启前拒绝访问，`status.mcp.restart_required` 表示是否仍有差异。
 - 一旦关闭或修改监听地址，即使重启前把配置改回原值，旧监听也继续拒绝访问，避免配置与运行状态不一致。
 
+Web 凭据规则：
+
+- `apply_config` 提交非空且与当前不同的 `web.password_hash` 会被拒绝（`invalid_config`），当前哈希保持不变；提交 `web.password_set=true` 但当前没有密码哈希同样被拒绝。Web 密码只能通过 `apply_basic` 的新密码字段设置或重置。
+- `apply_config` 可更新 `web.listen` 与 `web.username`。只改用户名时密码不变，所有 Web 会话立即失效。监听地址变化在重启 manager 后才生效；`status.web.restart_required` 仅在已有实例且其监听配置与保存值不同时为 `true`。绑定失败时应结合 `running` 与 `last_error` 排查，修复后仍需重启。
+
+### `get_basic`
+
+无参数。返回基础设置与 Web 运行状态：
+
+- `revision`、`capture_enabled`。
+- `web`：`listen`、`username`、`password_set`；不返回 `password_hash` 或明文密码。
+- `web_status`：`running`、`listen`、`bound_listen`、`last_error`、`restart_required`，语义与 `status.web` 相同。
+
+### `apply_basic`
+
+这是**整组基础设置替换，不是局部补丁**。先读 `get_basic`，用 `revision` 填写 `expected_revision`，再提交 `capture_enabled`、`web.listen`、`web.username` 和可选的 `web.password`。即使只重置密码，也要带上当前开关、已保存的监听地址和用户名；漏传 `capture_enabled` 会被当作 `false`，漏传监听地址或用户名会校验失败。不要原样回传 `get_basic` 结果：`revision`、`web_status` 和 `web.password_set` 是只读字段，传入会返回 `bad_request`。
+
+参数示例（用实际版本和期望值替换）：
+
+```json
+{
+  "expected_revision": 1,
+  "capture_enabled": false,
+  "web": {"listen": "<host:port>", "username": "<管理员用户名>", "password": ""}
+}
+```
+
+行为：
+
+1. `web.password` 省略或为空字符串时保留原密码；非空时先校验并生成新哈希，不符合密码策略时返回 `invalid_config`，配置保持原版本。未知字段被拒绝。
+2. 以当前完整配置为底稿，只替换基础设置，其他配置保持不变。`expected_revision` 必须等于当前版本，否则返回 `revision_conflict`（`details.current_revision`）。
+3. 沿用 `apply_config` 的归一化、校验、持久化、设备监听与 nft 事务及回滚；不提供 `risk_acknowledged`，也不修改设备、插件、上游、路由、网络、限制或 MCP，因此不会触发 eMudhra 风险确认。
+4. 成功返回与 `get_basic` 相同的结构：递增后的 `revision`、`capture_enabled`、已保存的 `web`（`listen`、`username`、`password_set`）以及当前运行状态 `web_status`。不返回密码明文或哈希。
+5. 用户名或密码哈希变化会使所有 Web 会话立即失效。不会热切换监听；仅当实例存在且其监听配置与保存值不同时，`web_status.restart_required` 才为 `true`。绑定失败时检查 `web_status.running` 和 `web_status.last_error`，排除错误后仍需重启 manager。
+
+`get_basic` 与 `apply_basic` 是 rpcd 包装和 LuCI ACL 唯一暴露的方法；完整方法集仍由 Unix socket 与已认证的 `/api/rpc` 提供。
+
 ### `list_flows`
 
 参数对应 `flow.Query`，所有字段可省略：
@@ -124,6 +172,10 @@ MCP 令牌提交规则：
   "device_mac": "aa:bb:cc:dd:ee:01",
   "host": "example.com",
   "upstream": "direct",
+  "method": "GET",
+  "protocol": "h2",
+  "status": "4xx",
+  "keyword": "/items",
   "since": "2026-01-01T00:00:00Z",
   "until": "2026-01-02T00:00:00Z",
   "offset": 0,
@@ -131,9 +183,22 @@ MCP 令牌提交规则：
 }
 ```
 
-- `since` 包含，`until` 不包含，时间格式为 RFC 3339。
-- `limit` 省略或非正时使用默认值 100，上限 100。
-- `device_mac` 与 `host` 精确匹配并忽略大小写；`upstream` 精确匹配。
+所有启用的过滤条件按 **AND** 组合，先匹配存储记录，再分页并截断摘要文本。因此，即使匹配的关键词位于列表未显示的路径后缀，也能命中该记录。
+
+- 时间过滤和排序以请求开始时间 `started_at` 为准，最新的记录在前。`since` 包含，`until` 不包含，时间格式为 RFC 3339。
+- `offset` 为跳过的匹配记录数，默认 0；`limit` 省略或非正时使用默认值 100，上限 100。负 `offset` 或超出上限的 `limit` 返回 `bad_request`。
+- `device_mac` 与 `host` 归一化后精确匹配并忽略大小写；`upstream` 精确匹配。
+
+`method`、`protocol`、`status`、`keyword` 均为可省略的字符串。先去除首尾空白（trim），空字符串不参与过滤，匹配不区分大小写。
+
+| 字段 | 匹配规则 |
+|---|---|
+| `method` | 精确匹配请求方法，例如 `GET`。 |
+| `protocol` | 仅接受 `http1`、`h2`、`websocket`，精确匹配相应协议。 |
+| `status` | 三位状态码字符串 `"100"` 至 `"599"` 精确匹配；`1xx` 至 `5xx` 匹配对应类别。`error` 表示 `error` 字段非空；`failed` 表示 `error` 非空或状态码属于 `4xx`/`5xx`。 |
+| `keyword` | 在 `host` 或 `path` 中匹配字面子串，不解析正则表达式或通配符。 |
+
+非法的 `protocol` 或 `status` 返回 `bad_request`（HTTP 400）。查询参数 `status` 是字符串，响应摘要的 `status` 仍是数字。
 
 返回：
 
@@ -165,8 +230,8 @@ MCP 令牌提交规则：
 - Flow 不存在时返回 `not_found`（HTTP 404）；不对 ID 格式做额外限制。
 - `flow` 包含列表视图字段，以及 `route_id`、`request_headers`、`response_headers`、`request_body_sample`、`response_body_sample` 与可选的 `protocol_content_truncated`。`request_body_sample`、`response_body_sample` 是字节数组的 JSON base64 编码。为控制单条响应体积，`get_flow` 不返回 `protocol_content` 数组。
 - `error` 在写入 flow 存储时按错误摘要上限截断；其他字段保持完整值。
-- 完整详情包含头部与样本，其规模受 `proxy.sni_read_limit` 与 `flows.body_sample_max` 的配置校验上限约束；`proxy.sni_read_limit` 同时限制 MITM 上游响应头。上限值见 [设计文档的配置表](capture-plugin-design.md)，默认及最大允许配置下完整详情保持在 ubus 单条消息上限内。
-- 列表分页或过期清理删除记录后，同一 ID 也可能返回 `not_found`。
+- 头部与样本的规模受 `proxy.sni_read_limit` 与 `flows.body_sample_max` 约束；前者同时限制 MITM 上游响应头。上限见 [旧版数据面配置表](capture-plugin-design.md)。这些限制沿用历史 ubus 单条消息体积预算，当前 rpcd/ubus 不提供 flow 查询。
+- 从列表取得 ID 后，若记录已过期清理或被清空，读取详情也会返回 `not_found`。
 
 ### `get_flow_content`
 
@@ -206,7 +271,7 @@ MCP 令牌提交规则：
 - `text`、`attributes`、`data` 与 `truncated` 在零值或空值时可能省略；读取方按 `false`、空属性、空数据与未截断处理。
 - `protocol_content_truncated` 表示该 flow 的协议内容整体因数据预算、方向额度、元数据上限、记录上限或插件执行失败而未完整记录。
 - 协议内容的每条记录与 `protocol_content_truncated` 都算入 flow 的隐私与体积边界；管理面读取不改变捕获数据。
-- 协议内容使用 `flows.body_sample_max` 作为每个 flow 的总数据预算；WebSocket 双向大致平分数据与记录额度。`get_flow_content` 与 `get_flow` 分开返回，避免最大允许配置下的单个详情响应越过 ubus 单条消息上限。
+- 协议内容使用 `flows.body_sample_max` 作为每个 flow 的总数据预算；WebSocket 双向大致平分数据与记录额度。`get_flow_content` 与 `get_flow` 分开返回，沿用历史 ubus 单条消息体积预算；这两个管理方法只通过 Unix socket 或已认证的独立 Web `/api/rpc` 提供。
 
 ### `clear_flows`
 
@@ -220,7 +285,7 @@ MCP 令牌提交规则：
 {"pem": "-----BEGIN CERTIFICATE-----...", "fingerprint_sha256": "..."}
 ```
 
-只返回根证书公钥材料；私钥永不通过 RPC 返回。
+只返回根证书 PEM 与 SHA-256 指纹；私钥永不通过 RPC 返回。本机 root 可通过 Unix socket 调用 `ca_cert`；独立 Web 的概览或设置页通过已认证的 `/api/rpc` 调用同一方法下载证书。`ca_cert` 不在 rpcd/ACL 白名单中，不提供匿名下载端点。
 
 ### `diagnose`
 
@@ -271,7 +336,28 @@ MCP 令牌提交规则：
 
 `sources` 的取值为 `lease`（DHCP 租约）与 `arp`（ARP 邻居），同时命中时为排序后的两项。任一来源不存在视为空；其他读取错误返回 `internal_error`。
 
-## 3. MCP 只读端点
+## 3. 独立 Web HTTP API
+
+manager 启动时在抓包核心与 Unix socket RPC 之后启动内嵌 Web 服务。`web.listen` 为监听配置，修改后需重启 manager；绑定失败会记录日志并在 `status.web.last_error` 体现，抓包核心与 Unix socket 继续运行。控制台使用 HTTP 明文，默认监听所有接口，不得暴露到不可信网络。
+
+| 方法与路径 | 认证 | 说明 |
+|---|---|---|
+| `GET /`、`GET /assets/*` | 无 | 返回应用壳与内嵌静态资源；只服务明确文件，无目录列表。`HEAD` 可用于这些路径。 |
+| `GET /api/session` | 无 | 未登录返回 `{"authenticated":false}`；已登录返回 `authenticated=true`、`username` 与 `csrf_token`。 |
+| `POST /api/login` | 无 | 提交含 `username`、`password` 的 JSON 对象；成功返回 `username`、`csrf_token` 并签发会话 Cookie。用户名或密码错误返回 401 `invalid_credentials`，不签发 Cookie。 |
+| `POST /api/logout` | 会话 + CSRF | 删除当前会话、清除 Cookie，返回 `{"logged_out":true}`。 |
+| `POST /api/rpc` | 会话 + CSRF | 接受 `application/json` 的 `{method, params}`，调用完整管理 RPC 并返回第 1 节的 `{result}`/`{error}` 包装。 |
+
+- 静态入口无需登录只返回应用壳；页面数据均通过已认证接口读取。未知 `/api/*` 返回 404。
+- 登录失败按连接远端地址计数；时间窗内达到上限后，即使凭据正确也返回 429 `login_rate_limited` 并带 `Retry-After`，锁定期间不签发 Cookie；成功登录清除该地址的失败计数。用户名错误与密码错误返回相同错误码与消息，密码校验始终执行以保持耗时相近。
+- 会话 Cookie 为 `HttpOnly`、`SameSite=Strict`、`Path=/`，因 HTTP 明文不设置 `Secure`。Cookie 由浏览器按 `Expires` 和 `Max-Age` 自然过期；会话过期后的 401 不额外清除 Cookie，成功退出则显式清除。会话标识与 CSRF 令牌随机生成，服务端仅存于 manager 内存，固定有效期后过期；manager 重启或修改 Web 用户名、密码哈希会使所有会话立即失效。登录响应与已认证的 `/api/session` 返回 CSRF 令牌，`/api/rpc` 与 `/api/logout` 必须通过 `X-CSRF-Token` 请求头提交。
+- 认证层错误示例：`{"error":{"code":"unauthorized","message":"未登录或会话已过期"}}`。未登录返回 401 `unauthorized`，CSRF 校验失败 403 `csrf_failed`，登录失败 401 `invalid_credentials`，登录限流 429 `login_rate_limited`，非允许方法 405 `method_not_allowed`（带 `Allow`），非 JSON 请求 415 `unsupported_media_type`，登录请求体过大 413 `payload_too_large`，解析失败 400 `bad_request`，未知路径 404 `not_found`。进入 `/api/rpc` 后的业务错误沿用第 1 节的状态码映射。
+- 当前页面的 RPC 或退出请求收到 401 `unauthorized` 或 403 `csrf_failed` 时，独立 Web 会清空当前管理视图并回到登录页，不自动重放写入。切页后忽略旧页面在途 RPC 的响应，退出后忽略旧会话的迟到响应；这不撤销服务端已执行的操作。
+- 登录与 RPC 请求必须为 `application/json`；登录请求体有大小上限。Web 服务使用读头、读写与空闲超时；退出时在超时内关闭服务。
+- 所有响应带 CSP（脚本仅同源、禁止内联脚本与 eval、禁止被框架嵌入）、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer` 与 `Cache-Control: no-store`。登录、退出与 RPC 不返回 `Access-Control-Allow-*`，依赖同源页面、`SameSite=Strict` 会话 Cookie 与 CSRF 令牌。
+- Web 管理员用户名与密码哈希保存在配置 `web` 中；配置和基础设置响应以 `password_set` 表示密码设置状态，不返回哈希或明文。首次启动无哈希时生成随机密码、保存哈希，并在本次启动日志打印一次明文；已有哈希时不再生成或打印。密码策略、哈希与启动流程见 [standalone-web-design.md](standalone-web-design.md) 与 `internal/config/web.go`。普通 `apply_config` 不能修改或清除密码哈希；Web 密码只能经 `apply_basic` 的新密码字段设置或重置。
+
+## 4. MCP 只读端点
 
 MCP 不改变上面的 RPC 方法，也不通过 Unix socket；它是可选的、独立的只读 HTTP 端点。配置位于顶层 `mcp`：
 
@@ -284,7 +370,7 @@ MCP 不改变上面的 RPC 方法，也不通过 Unix socket；它是可选的�
 
 监听地址和启用状态在 manager 启动时应用；绑定失败只记录日志，不影响抓包核心，`status.mcp` 报告错误。即使配置已关闭、改为其他地址或在重启前改回原值，旧监听在重启前仍可能保持已绑定状态；一旦配置关闭 MCP 或修改监听地址，端点会锁存重启需求并拒绝所有请求。
 
-### 3.1 传输与认证
+### 4.1 传输与认证
 
 - 仅 `POST /mcp`；Streamable HTTP，无状态，JSON 响应，不提供 GET SSE。其他方法返回 `405` 并带 `Allow: POST`；其他路径返回 `404`；已鉴权后非 JSON 媒体类型返回 `415`。
 - 客户端 POST 必须带 `Accept: application/json, text/event-stream`（`*/*` 也可）；官方 SDK 自动设置。缺少该头由 Streamable HTTP 处理返回 `400`；不支持的 `MCP-Protocol-Version` 或无法解析的 JSON-RPC 报文也返回 `400`。
@@ -292,7 +378,7 @@ MCP 不改变上面的 RPC 方法，也不通过 Unix socket；它是可选的�
 - 请求体上限与 HTTP 超时由 `internal/mcp` 固定常量和 HTTP server 约束；端点不提供 CORS，不主动修改防火墙。
 - 服务端只暴露一个只读工具 `flows`，不提供 resources、prompts 或写工具。工具注解为只读、幂等。
 
-### 3.2 `flows` 工具
+### 4.2 `flows` 工具
 
 输入 schema：
 
@@ -352,11 +438,11 @@ MCP 不改变上面的 RPC 方法，也不通过 Unix socket；它是可选的�
 - 协议内容的全部记录共享 `body_bytes` 的文本预算，按记录顺序分配；请求、响应与协议内容三部分互不占用对方预算。二进制或空内容不消耗文本预算。
 - `protocol_content` 为空时返回 `[]`，不省略该字段。
 
-### 3.3 安全边界
+### 4.3 安全边界
 
 一个 MCP 令牌即可读取当前保留期内所有已捕获 flow 的头部与正文样本，包括可能的 Cookie、Authorization 与业务数据；没有按设备、域名或调用者的细粒度授权。端点不提供 TLS，Bearer 令牌与返回内容均为明文 HTTP。默认回环监听不暴露到 LAN；改为 LAN 地址或通配地址后，必须用防火墙只允许可信内网来源。令牌只写不回显，轮换、清除与关闭立即生效；若需要完整释放旧监听，按 `restart_required` 重启 manager。令牌与上游密码一样以明文保存在权限受控的配置文件中。
 
-## 4. 命令行与 rpcd
+## 5. 命令行与 rpcd
 
 CLI：
 
@@ -375,15 +461,17 @@ capture-proxy rpc get_flow_content '{"id":"f-..."}'
 
 rpcd 包装脚本 `/usr/libexec/rpcd/luci-capture-proxy`：
 
-- `list` 输出方法及参数名。
-- `call <method>` 原样转发标准输入和标准输出，不做 JSON 解析。
-- rpcd 对象名为 `luci-capture-proxy`，ACL 位于 `/usr/share/rpcd/acl.d/luci-capture-proxy.json`。
+- `list` 只输出 `get_basic` 与 `apply_basic` 及参数名。
+- `call <method>` 仅接受这两个方法，执行 `capture-proxy rpc --rpcd <method>`。此专用模式从标准输入读取 JSON 参数，只移除顶层 `ubus_rpc_session`，再经 Unix socket 调用 manager。其余字段仍按方法严格校验，未知字段（包括嵌套在 `web` 中的 `ubus_rpc_session`）返回 `bad_request`。普通 `rpc --stdin` 行为不变，不剥离任何字段。
+- 其它方法（包括旧的业务方法）在包装层返回 `method_not_found`，不会调用 manager。完整方法集仍通过 Unix socket 与已认证的独立 Web `/api/rpc` 可达。
+- rpcd 对象名为 `luci-capture-proxy`，ACL 位于 `/usr/share/rpcd/acl.d/luci-capture-proxy.json`，读方法为 `get_basic`、写方法为 `apply_basic`；LuCI 菜单只保留“抓包代理 → 基础设置”页面。
 
-## 5. 安全边界
+## 6. 安全边界
 
-- 管理 RPC 仅 root 通过本机 Unix 套接字访问；LuCI 侧由 rpcd ACL 控制读写方法；MCP 是单独启用的只读 HTTP 端点，认证为 `mcp.token`。
+- Unix socket 仅本机 root 可访问；独立 Web `/api/rpc` 需要已认证会话与 CSRF 令牌；rpcd/LuCI 只暴露 `get_basic`/`apply_basic`，完整业务方法不经过 LuCI ACL。MCP 是单独启用的只读 HTTP 端点，认证为 `mcp.token`。
+- Web 管理员密码只保存 bcrypt 哈希，管理接口不返回哈希或明文。启动时若没有哈希才生成随机密码并仅在本次启动日志打印一次；修改用户名或密码会使所有 Web 会话失效。Web 控制台为 HTTP 明文且默认监听所有接口，不得暴露到不可信网络；会话仅存内存，重启后需重新登录。
 - 不记录上游密码；配置日志和错误尽量不包含敏感值。
 - MCP 令牌不记录、不回显；错误日志不包含 Authorization 或令牌。MCP 不把请求内容写入日志，但持有令牌即可读取已捕获的头部与样本正文。
 - MCP 令牌与上游密码均以明文保存于 `/etc/capture-proxy/config.json`（仅 root 可读）；备份和导出时按敏感文件处理。
 - 正文采样与协议内容只存在于本机 FLOW 存储，大小受配置限制。
-- CA 私钥文件权限 `0600`，目录 `0700`，不进入 RPC 响应。
+- CA 根证书只在已认证的独立 Web 控制台或本机 Unix socket 取得，不提供匿名下载端点；CA 私钥文件权限 `0600`，目录 `0700`，不进入 RPC 响应。

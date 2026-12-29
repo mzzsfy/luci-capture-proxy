@@ -129,7 +129,7 @@ assert_mode() {
 assert_mode "$DATA_LIST" ./usr/bin/capture-proxy -rwxr-xr-x
 assert_mode "$DATA_LIST" ./usr/libexec/rpcd/luci-capture-proxy -rwxr-xr-x
 assert_mode "$DATA_LIST" ./etc/init.d/capture-proxy -rwxr-xr-x
-assert_mode "$DATA_LIST" ./www/luci-static/resources/view/capture-proxy/common.js -rw-r--r--
+assert_mode "$DATA_LIST" ./www/luci-static/resources/view/capture-proxy/basic.js -rw-r--r--
 assert_mode "$CONTROL_LIST" ./control -rw-r--r--
 assert_mode "$CONTROL_LIST" ./postinst -rwxr-xr-x
 assert_mode "$CONTROL_LIST" ./prerm -rwxr-xr-x

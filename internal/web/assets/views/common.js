@@ -1,17 +1,14 @@
 'use strict';
-'require baseclass';
-'require rpc';
-'require ui';
-'require dom';
+(function(CP) {
 
-var OBJECT = 'luci-capture-proxy';
+var E = CP.dom.el;
 
-// 与 rpcd 转发脚本 list 输出保持同一套参数名。
+// 独立 Web 的业务方法及参数名；与 manager RPC 保持一致。
 var RPC_SPEC = {
 	status: [],
 	get_config: [],
 	apply_config: [ 'expected_revision', 'config', 'risk_acknowledged' ],
-	list_flows: [ 'device_mac', 'host', 'upstream', 'since', 'until', 'offset', 'limit' ],
+	list_flows: [ 'device_mac', 'host', 'upstream', 'method', 'protocol', 'status', 'keyword', 'since', 'until', 'offset', 'limit' ],
 	get_flow: [ 'id' ],
 	get_flow_content: [ 'id' ],
 	clear_flows: [],
@@ -20,17 +17,6 @@ var RPC_SPEC = {
 	test_upstream: [ 'upstream_id', 'target_host', 'target_port' ],
 	list_clients: []
 };
-
-var api = {};
-
-Object.keys(RPC_SPEC).forEach(function(method) {
-	api[method] = rpc.declare({
-		object: OBJECT,
-		method: method,
-		params: RPC_SPEC[method],
-		reject: true
-	});
-});
 
 function makeError(code, message, details) {
 	var err = new Error(message || code || '未知错误');
@@ -81,13 +67,21 @@ function call(method, params) {
 	if (!names)
 		return Promise.reject(makeError('bad_request', '未知管理方法: ' + method));
 
-	var args = names.map(function(name) {
-		return (params || {})[name];
+	var source = params && typeof(params) === 'object' ? params : {};
+	var selected = {};
+	names.forEach(function(name) {
+		if (Object.prototype.hasOwnProperty.call(source, name))
+			selected[name] = source[name];
 	});
+	var request = { method: method };
+	if (names.length || Object.keys(selected).length)
+		request.params = selected;
 
-	return Promise.resolve().then(function() {
-		return api[method].apply(null, args);
-	}).then(unwrap, function(err) {
+	return CP.api.fetch('/api/rpc', {
+		method: 'POST',
+		headers: { 'X-CSRF-Token': CP.session.csrf || '' },
+		body: request
+	}).then(unwrap).catch(function(err) {
 		throw normalizeError(err);
 	});
 }
@@ -105,15 +99,7 @@ function clone(value) {
 }
 
 function notify(type, message) {
-	if (typeof(ui.addNotification) !== 'function')
-		return;
-
-	var node = E('p', {}, [ message ]);
-	// 兼容 OpenWrt 24.10 (title, children, timeout, ...classes) 与较新 (title, children, ...classes)。
-	if (ui.addNotification.length >= 3)
-		ui.addNotification(null, node, null, type);
-	else
-		ui.addNotification(null, node, type);
+	CP.runtime.notify(type, message);
 }
 
 function notifyError(err) {
@@ -128,25 +114,14 @@ function notifyError(err) {
 }
 
 function dialog(title, contents, buttons) {
-	return new Promise(function(resolve) {
-		var footer = E('div', { 'class': 'right cp-actions' }, (buttons || [ { label: '关闭', value: null } ]).map(function(button) {
-			return E('button', {
-				'class': button['class'] || 'btn',
-				'click': function() {
-					ui.hideModal();
-					resolve(button.value);
-				}
-			}, button.label);
-		}));
-
-		// modal 挂在 body 下，需自带页面作用域容器，弹窗规则才能匹配且不污染全局。
-		ui.showModal(title, [
-			E('div', { 'class': 'capture-proxy-page cp-modal' }, [
-				E('div', { 'class': 'cp-dialog' }, contents),
-				footer
-			])
-		]);
+	var actions = (buttons || [ { label: '关闭', value: null } ]).map(function(button) {
+		return {
+			label: button.label,
+			value: button.value,
+			className: button['class'] || 'btn'
+		};
 	});
+	return CP.runtime.modal({ title: title, content: contents, actions: actions });
 }
 
 function confirm(title, message, confirmLabel, danger) {
@@ -194,6 +169,8 @@ function confirmRisk(err) {
 function reloadAfterConflict(err, opts) {
 	opts = opts || {};
 	function failed(loadErr) {
+		if (loadErr.cancelled || loadErr.code === 'unauthorized' || loadErr.code === 'csrf_failed')
+			throw loadErr;
 		// 页面 refresh 已标注 reported 的错误不会在此重复提示。
 		notifyError(loadErr);
 		err.reported = true;
@@ -423,47 +400,34 @@ function formatTime(value) {
 	return date.toLocaleString();
 }
 
-function ensureStyle() {
-	if (typeof(document) === 'undefined' || !document.head)
-		return;
-	if (document.getElementById('capture-proxy-ui-style'))
-		return;
+var fieldSeq = 0;
 
-	var style = document.createElement('style');
-	style.id = 'capture-proxy-ui-style';
-	style.appendChild(document.createTextNode([
-		'.capture-proxy-page h2 { margin-top: .5em; }',
-		'.capture-proxy-page .cbi-section { margin-top: 1.5em; }',
-		'.capture-proxy-page .cp-actions { display: flex; flex-wrap: wrap; gap: .4em; align-items: center; }',
-		'.capture-proxy-page .cp-actions .btn, .capture-proxy-page .cp-actions .cbi-button { margin: 0; }',
-		'.capture-proxy-page.cp-modal > .cp-actions { justify-content: flex-end; }',
-		'.capture-proxy-page .cp-muted { color: #777; }',
-		'.capture-proxy-page .cp-warn { color: #b00; }',
-		'.capture-proxy-page .cp-inline { border: 1px solid rgba(128,128,128,.35); border-radius: 4px; padding: 1em; margin: .8em 0; }',
-		'.capture-proxy-page .cp-pre { white-space: pre-wrap; word-break: break-all; max-height: 320px; overflow: auto; padding: .6em; background: rgba(128,128,128,.08); border-radius: 4px; font-family: monospace; }',
-		'.capture-proxy-page .cp-scroll { max-height: 70vh; overflow: auto; }',
-		'.capture-proxy-page .cp-table-scroll { overflow-x: auto; }',
-		'.capture-proxy-page .cp-badge { display: inline-block; padding: 1px 6px; border-radius: 3px; font-size: 90%; border: 1px solid currentColor; }',
-		'.capture-proxy-page .cp-badge-ok { color: #1a7f37; }',
-		'.capture-proxy-page .cp-badge-warn { color: #b26a00; }',
-		'.capture-proxy-page .cp-badge-error { color: #b00; }',
-		'.capture-proxy-page .cp-plugin-row { padding: .5em 0; border-bottom: 1px dashed rgba(128,128,128,.35); }',
-		'.capture-proxy-page .cp-plugin-head { margin-bottom: .3em; }',
-		'.capture-proxy-page .cp-dialog { max-width: 62em; }',
-		'.capture-proxy-page .cp-grow { flex: 1 1 auto; }',
-		'.capture-proxy-page .cp-nowrap { white-space: nowrap; }',
-		'.capture-proxy-page .cp-code { font-family: monospace; }',
-		'.capture-proxy-page textarea { width: 100%; box-sizing: border-box; }'
-	].join('\n')));
-	document.head.appendChild(style);
+function singleControl(field) {
+	if (field && typeof(field.tagName) === 'string') {
+		var tag = field.tagName.toLowerCase();
+		if (tag === 'input' || tag === 'select' || tag === 'textarea')
+			return field;
+	}
+	if (field && typeof(field.querySelectorAll) === 'function') {
+		var controls = field.querySelectorAll('input:not([type="hidden"]), select, textarea');
+		if (controls && controls.length === 1)
+			return controls[0];
+	}
+	return null;
 }
 
 function formRow(title, field, hint) {
+	var control = singleControl(field);
+	if (control && !control.id)
+		control.id = 'cp-field-' + (++fieldSeq);
+	var labelAttrs = { 'class': 'cbi-value-title' };
+	if (control && control.id)
+		labelAttrs['for'] = control.id;
 	var children = [ field ];
 	if (hint)
 		children.push(E('div', { 'class': 'cbi-value-description' }, [ hint ]));
 	return E('div', { 'class': 'cbi-value' }, [
-		E('label', { 'class': 'cbi-value-title' }, [ title ]),
+		E('label', labelAttrs, [ title ]),
 		E('div', { 'class': 'cbi-value-field' }, children)
 	]);
 }
@@ -532,12 +496,14 @@ function safeCell(value) {
 }
 
 function kvTable(rows) {
-	return E('table', { 'class': 'table' }, rows.map(function(row) {
-		return E('tr', { 'class': 'tr' }, [
-			E('td', { 'class': 'td', 'style': 'width: 240px; vertical-align: top;' }, safeCell(row[0])),
-			E('td', { 'class': 'td' }, safeCell(row[1]))
-		]);
-	}));
+	return E('div', { 'class': 'cp-table-scroll' }, [
+		E('table', { 'class': 'table cp-kv-table' }, rows.map(function(row) {
+			return E('tr', { 'class': 'tr' }, [
+				E('td', { 'class': 'td cp-kv-key' }, safeCell(row[0])),
+				E('td', { 'class': 'td' }, safeCell(row[1]))
+			]);
+		}))
+	]);
 }
 
 function badge(text, type) {
@@ -657,7 +623,7 @@ function downloadText(filename, text, mime) {
 	setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
 }
 
-return baseclass.extend({
+CP.common = {
 	RPC_SPEC: RPC_SPEC,
 	call: call,
 	unwrap: unwrap,
@@ -680,7 +646,6 @@ return baseclass.extend({
 	decodeBodySample: decodeBodySample,
 	formatBytes: formatBytes,
 	formatTime: formatTime,
-	ensureStyle: ensureStyle,
 	formRow: formRow,
 	section: section,
 	input: input,
@@ -693,4 +658,5 @@ return baseclass.extend({
 	badge: badge,
 	pluginsEditor: pluginsEditor,
 	downloadText: downloadText
-});
+};
+})(window.CaptureProxy);

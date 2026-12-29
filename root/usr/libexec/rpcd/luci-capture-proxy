@@ -1,73 +1,38 @@
 #!/bin/sh
-# rpcd 传统 exec 插件：只做白名单转发，不解析、不拼接管理响应 JSON。
-# 管理接口由 /usr/bin/capture-proxy rpc --stdin <method> 读取 stdin 参数并输出
+# rpcd 传统 exec 插件：LuCI 只允许访问基础设置方法。
+# 管理接口由 /usr/bin/capture-proxy rpc --rpcd <method> 读取 stdin 参数并输出
 # {"result": ...} 或 {"error": {"code","message","details"}} 响应包。
 
 PROG=/usr/bin/capture-proxy
-METHODS='status get_config apply_config list_flows get_flow get_flow_content clear_flows ca_cert diagnose test_upstream list_clients'
 
 case "$1" in
 list)
 	cat <<'EOF'
 {
-	"status": {},
-	"get_config": {},
-	"apply_config": {
+	"get_basic": {},
+	"apply_basic": {
 		"expected_revision": 0,
-		"config": {},
-		"risk_acknowledged": false
-	},
-	"list_flows": {
-		"device_mac": "",
-		"host": "",
-		"upstream": "",
-		"since": "",
-		"until": "",
-		"offset": 0,
-		"limit": 0
-	},
-	"get_flow": {
-		"id": ""
-	},
-	"get_flow_content": {
-		"id": ""
-	},
-	"clear_flows": {},
-	"ca_cert": {},
-	"diagnose": {
-		"device_mac": "",
-		"destination_ip": "",
-		"port": 0,
-		"sni": "",
-		"host": "",
-		"method": "",
-		"alpn": [],
-		"ech": false
-	},
-	"test_upstream": {
-		"upstream_id": "",
-		"target_host": "",
-		"target_port": 0
-	},
-	"list_clients": {}
+		"capture_enabled": false,
+		"web": {
+			"listen": "",
+			"username": "",
+			"password": ""
+		}
+	}
 }
 EOF
 	;;
 call)
 	method="${2:-}"
-	case " $METHODS " in
-		*" $method "*)
-			[ -n "$method" ] || {
-				printf '%s\n' '{"error":{"code":"method_not_found","message":"未知方法"}}'
-				exit 0
-			}
+	case "$method" in
+		get_basic|apply_basic)
+			exec "$PROG" rpc --rpcd "$method"
 			;;
 		*)
 			printf '%s\n' '{"error":{"code":"method_not_found","message":"未知方法"}}'
 			exit 0
 			;;
 	esac
-	exec "$PROG" rpc --stdin "$method"
 	;;
 *)
 	printf '%s\n' '{"error":{"code":"bad_request","message":"用法: list | call <method>"}}' >&2

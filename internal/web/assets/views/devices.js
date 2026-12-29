@@ -1,8 +1,9 @@
 'use strict';
-'require view';
-'require ui';
-'require dom';
-'require view.capture-proxy.common as common';
+(function(CP) {
+
+var E = CP.dom.el;
+var dom = CP.dom;
+var common = CP.common;
 
 function findDevice(config, mac) {
 	var devices = (config && config.devices) || [];
@@ -31,7 +32,7 @@ function pluginName(status, id) {
 	return id;
 }
 
-return view.extend({
+CP.views.define('devices', {
 	load: function() {
 		return this.fetch().then(function(data) {
 			return data;
@@ -68,7 +69,6 @@ return view.extend({
 	},
 
 	render: function(data) {
-		common.ensureStyle();
 		this.root = E('div', { 'class': 'capture-proxy-page' });
 
 		if (data.error) {
@@ -382,3 +382,4 @@ return view.extend({
 		]);
 	}
 });
+})(window.CaptureProxy);

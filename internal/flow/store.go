@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -216,46 +217,40 @@ func cloneStringMap(values map[string]string) map[string]string {
 
 // List 按 StartedAt 最新优先返回满足条件的 flow；非正 Limit 表示不限制数量。
 func (s *Store) List(query Query) ([]Flow, error) {
-	return listFlowViews(s, query, decodeFlow, func(f Flow) bool {
-		return matchesQuery(f.DeviceMAC, f.Host, f.Upstream, query)
+	return listFlowViews(s, query, func(filter *queryFilter, f *Flow) bool {
+		return filter.matches(&Summary{
+			DeviceMAC: f.DeviceMAC, Host: f.Host, Upstream: f.Upstream,
+			Method: f.Method, Protocol: f.Protocol, Status: f.Status, Error: f.Error, Path: f.Path,
+		})
 	})
 }
 
 // ListSummaries 与 List 的过滤、分页与排序语义一致，但只返回列表轻量视图。
 func (s *Store) ListSummaries(query Query) ([]Summary, error) {
-	return listFlowViews(s, query, decodeSummary, func(f Summary) bool {
-		return matchesQuery(f.DeviceMAC, f.Host, f.Upstream, query)
-	})
-}
-
-func decodeFlow(value []byte) (Flow, error) {
-	var item Flow
-	err := json.Unmarshal(value, &item)
-	return item, err
-}
-
-func decodeSummary(value []byte) (Summary, error) {
-	var stored struct{ Summary }
-	if err := json.Unmarshal(value, &stored); err != nil {
-		return Summary{}, err
+	items, err := listFlowViews(s, query, (*queryFilter).matches)
+	for i := range items {
+		summary := &items[i]
+		summary.Host = truncateUTF8(summary.Host, summaryMaxHostBytes)
+		summary.Method = truncateUTF8(summary.Method, summaryMaxMethodBytes)
+		summary.Path = truncateUTF8(summary.Path, summaryMaxPathBytes)
+		summary.Upstream = truncateUTF8(summary.Upstream, summaryMaxUpstreamBytes)
+		summary.Error = truncateUTF8(summary.Error, summaryMaxErrorBytes)
 	}
-	summary := stored.Summary
-	summary.Host = truncateUTF8(summary.Host, summaryMaxHostBytes)
-	summary.Method = truncateUTF8(summary.Method, summaryMaxMethodBytes)
-	summary.Path = truncateUTF8(summary.Path, summaryMaxPathBytes)
-	summary.Upstream = truncateUTF8(summary.Upstream, summaryMaxUpstreamBytes)
-	summary.Error = truncateUTF8(summary.Error, summaryMaxErrorBytes)
-	return summary, nil
+	return items, err
 }
 
-func listFlowViews[T any](s *Store, query Query, decode func([]byte) (T, error), match func(T) bool) ([]T, error) {
+func listFlowViews[T any](s *Store, query Query, match func(*queryFilter, *T) bool) ([]T, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.closed {
 		return nil, ErrClosed
 	}
+	filter, err := query.filter()
+	if err != nil {
+		return nil, err
+	}
 	items := make([]T, 0)
-	err := s.db.View(func(tx *bbolt.Tx) error {
+	err = s.db.View(func(tx *bbolt.Tx) error {
 		bucket := tx.Bucket([]byte(flowsBucket))
 		if bucket == nil {
 			return nil
@@ -273,11 +268,11 @@ func listFlowViews[T any](s *Store, query Query, decode func([]byte) (T, error),
 			if !query.Since.IsZero() && startedAt.Before(query.Since) {
 				break
 			}
-			item, err := decode(value)
-			if err != nil {
+			var item T
+			if err := json.Unmarshal(value, &item); err != nil {
 				return fmt.Errorf("解析 flow: %w", err)
 			}
-			if !match(item) {
+			if !match(&filter, &item) {
 				continue
 			}
 			if skipped < query.Offset {
@@ -334,17 +329,78 @@ func (s *Store) Get(id string) (Flow, bool, error) {
 	return found, ok, nil
 }
 
-func matchesQuery(deviceMAC, host, upstream string, query Query) bool {
-	if query.DeviceMAC != "" && !strings.EqualFold(deviceMAC, query.DeviceMAC) {
+type queryFilter struct {
+	Query
+	matchStatus func(int, string) bool
+}
+
+// ValidateFilters 检查协议与状态过滤条件，不依赖存储是否就绪。
+func (q Query) ValidateFilters() error {
+	_, err := q.filter()
+	return err
+}
+
+func (q Query) filter() (queryFilter, error) {
+	q.Method = strings.TrimSpace(q.Method)
+	q.Protocol = Protocol(strings.ToLower(strings.TrimSpace(string(q.Protocol))))
+	switch q.Protocol {
+	case "", ProtocolHTTP1, ProtocolH2, ProtocolWebSocket:
+	default:
+		return queryFilter{}, errors.New("protocol 过滤条件非法")
+	}
+	q.Keyword = strings.ToLower(strings.TrimSpace(q.Keyword))
+	matchStatus, err := statusFilter(strings.ToLower(strings.TrimSpace(q.Status)))
+	return queryFilter{Query: q, matchStatus: matchStatus}, err
+}
+
+func statusFilter(status string) (func(int, string) bool, error) {
+	const (
+		classSize = 100
+		maxStatus = 599
+	)
+	switch status {
+	case "":
+		return nil, nil
+	case "error":
+		return func(_ int, message string) bool { return message != "" }, nil
+	case "failed":
+		return func(code int, message string) bool {
+			return message != "" || (code >= http.StatusBadRequest && code <= maxStatus)
+		}, nil
+	}
+	if len(status) == 3 && status[0] >= '1' && status[0] <= '5' {
+		if status[1:] == "xx" {
+			class := int(status[0] - '0')
+			return func(code int, _ string) bool { return code/classSize == class }, nil
+		}
+		if exact, err := strconv.Atoi(status); err == nil {
+			return func(code int, _ string) bool { return code == exact }, nil
+		}
+	}
+	return nil, errors.New("status 过滤条件非法")
+}
+
+func (q *queryFilter) matches(f *Summary) bool {
+	if q.DeviceMAC != "" && !strings.EqualFold(f.DeviceMAC, q.DeviceMAC) {
 		return false
 	}
-	if query.Host != "" && !strings.EqualFold(host, query.Host) {
+	if q.Host != "" && !strings.EqualFold(f.Host, q.Host) {
 		return false
 	}
-	if query.Upstream != "" && upstream != query.Upstream {
+	if q.Upstream != "" && f.Upstream != q.Upstream {
 		return false
 	}
-	return true
+	if q.Method != "" && !strings.EqualFold(f.Method, q.Method) {
+		return false
+	}
+	if q.Protocol != "" && f.Protocol != q.Protocol {
+		return false
+	}
+	if q.matchStatus != nil && !q.matchStatus(f.Status, f.Error) {
+		return false
+	}
+	return q.Keyword == "" || strings.Contains(strings.ToLower(f.Host), q.Keyword) ||
+		strings.Contains(strings.ToLower(f.Path), q.Keyword)
 }
 
 // Clear 删除全部 flow。

@@ -1,8 +1,9 @@
 'use strict';
-'require view';
-'require ui';
-'require dom';
-'require view.capture-proxy.common as common';
+(function(CP) {
+
+var E = CP.dom.el;
+var dom = CP.dom;
+var common = CP.common;
 
 var METRIC_LABELS = {
 	mitm: 'MITM 捕获次数',
@@ -32,20 +33,22 @@ function metricsTable(metrics) {
 	if (!keys.length)
 		return E('p', { 'class': 'cp-muted' }, '暂无计数。');
 
-	return E('table', { 'class': 'table' }, [
-		E('tr', { 'class': 'tr' }, [
-			E('th', { 'class': 'th' }, '指标'),
-			E('th', { 'class': 'th' }, '说明'),
-			E('th', { 'class': 'th' }, '值')
-		])
-	].concat(keys.map(function(key) {
-		var label = METRIC_LABELS[key] || '其他计数';
-		return E('tr', { 'class': 'tr' }, [
-			E('td', { 'class': 'td' }, [ E('span', { 'class': 'cp-code' }, [ key ]) ]),
-			E('td', { 'class': 'td' }, [ label ]),
-			E('td', { 'class': 'td' }, [ String(metrics[key] == null ? 0 : metrics[key]) ])
-		]);
-	})));
+	return E('div', { 'class': 'cp-table-scroll' }, [
+		E('table', { 'class': 'table' }, [
+			E('tr', { 'class': 'tr' }, [
+				E('th', { 'class': 'th' }, '指标'),
+				E('th', { 'class': 'th' }, '说明'),
+				E('th', { 'class': 'th' }, '值')
+			])
+		].concat(keys.map(function(key) {
+			var label = METRIC_LABELS[key] || '其他计数';
+			return E('tr', { 'class': 'tr' }, [
+				E('td', { 'class': 'td' }, [ E('span', { 'class': 'cp-code' }, [ key ]) ]),
+				E('td', { 'class': 'td' }, [ label ]),
+				E('td', { 'class': 'td' }, [ String(metrics[key] == null ? 0 : metrics[key]) ])
+			]);
+		})))
+	]);
 }
 
 function connectionsText(connections) {
@@ -60,11 +63,9 @@ function connectionsText(connections) {
 	return rows.join('；');
 }
 
-return view.extend({
+CP.views.define('overview', {
 	load: function() {
-		return Promise.all([ common.call('status', {}), common.getConfig() ]).then(function(res) {
-			return { status: res[0], config: res[1].config, revision: res[1].revision };
-		}).catch(function(err) {
+		return this.fetch().catch(function(err) {
 			err = common.normalizeError(err);
 			common.notifyError(err);
 			return { error: err };
@@ -72,8 +73,8 @@ return view.extend({
 	},
 
 	fetch: function() {
-		return Promise.all([ common.call('status', {}), common.getConfig() ]).then(function(res) {
-			return { status: res[0], config: res[1].config, revision: res[1].revision };
+		return common.call('status', {}).then(function(status) {
+			return { status: status };
 		});
 	},
 
@@ -88,7 +89,6 @@ return view.extend({
 	},
 
 	render: function(data) {
-		common.ensureStyle();
 		this.root = E('div', { 'class': 'capture-proxy-page' });
 
 		if (data.error) {
@@ -112,23 +112,10 @@ return view.extend({
 	build: function() {
 		var self = this;
 		var status = this.store.status || {};
-		var config = this.store.config || {};
+		const web = status.web || {};
 		var nft = status.nft || {};
 		var ca = status.ca || {};
 		var metrics = status.metrics || {};
-
-		var captureInput = common.checkbox(config.capture_enabled);
-		var applyCapture = common.button('应用全局捕获开关', { 'class': 'cbi-button-apply' }, function(ev) {
-			common.press(ev.currentTarget, function() {
-				var candidate = common.clone(self.store.config);
-				candidate.capture_enabled = !!captureInput.checked;
-				return common.saveConfig(self.store, candidate, {
-					successMessage: '全局捕获开关已应用',
-					onApplied: function() { return self.refresh(); },
-					onConflictReload: function() { return self.refresh(); }
-				});
-			});
-		});
 
 		var refreshButton = common.button('刷新状态', {}, function(ev) {
 			common.press(ev.currentTarget, function() { return self.refresh(); });
@@ -170,18 +157,11 @@ return view.extend({
 					[ '版本', status.version || '—' ],
 					[ '配置修订', String(status.revision == null ? '—' : status.revision) ],
 					[ '构建标签', (status.build_tags && status.build_tags.length) ? status.build_tags.join(', ') : '（无）' ],
-					[ '管理监听', status.listen_address || '—' ],
+					[ '代理与 DNS 监听地址', status.listen_address || '—' ],
+					[ 'Web 实际监听', (web.bound_listen || '—') + (web.restart_required ? '（已修改配置，重启 manager 后生效）' : '') ],
 					[ 'LAN 接口', status.lan_interface || '—' ],
 					[ '数据面捕获状态', status.capture_enabled ? common.badge('已开启', 'ok') : common.badge('已关闭', 'warn') ]
 				])
-			]),
-
-			common.section('全局捕获开关', [
-				E('div', { 'class': 'cp-actions' }, [
-					E('label', {}, [ captureInput, ' 启用全局捕获' ]),
-					applyCapture
-				]),
-				E('p', { 'class': 'cp-muted' }, '全局开关是总开关；关闭时所有设备停止捕获并停止拒绝 QUIC，已缓存的 fake 租约按设计直通至到期。')
 			]),
 
 			common.section('风险提示', [
@@ -222,7 +202,7 @@ return view.extend({
 					[ '失效时间', common.formatTime(ca.not_after) ]
 				]),
 				E('div', { 'class': 'cp-actions' }, [ downloadCa ]),
-				E('p', { 'class': 'cp-muted' }, '根证书只能经认证后的 LuCI/rpcd 下载；客户端必须信任该 CA，iOS 需要手动完全信任。')
+				E('p', { 'class': 'cp-muted' }, '根证书只能经认证后的 Web 控制台下载；客户端必须信任该 CA，iOS 需要手动完全信任。')
 			]),
 
 			common.section('指标摘要', [
@@ -231,3 +211,4 @@ return view.extend({
 		];
 	}
 });
+})(window.CaptureProxy);

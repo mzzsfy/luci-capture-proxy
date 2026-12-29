@@ -1,8 +1,9 @@
 'use strict';
-'require view';
-'require ui';
-'require dom';
-'require view.capture-proxy.common as common';
+(function(CP) {
+
+var E = CP.dom.el;
+var dom = CP.dom;
+var common = CP.common;
 
 // 与后端 config 校验上限对应，确保 get_flow 详情体积可控。
 var MAX_SNI_READ_LIMIT = 32 * 1024;
@@ -60,7 +61,7 @@ function describeMCPStatus(config, runtime) {
 	return parts.join('；');
 }
 
-return view.extend({
+CP.views.define('settings', {
 	load: function() {
 		return this.fetch().catch(function(err) {
 			err = common.normalizeError(err);
@@ -86,7 +87,6 @@ return view.extend({
 	},
 
 	render: function(data) {
-		common.ensureStyle();
 		this.root = E('div', { 'class': 'capture-proxy-page' });
 
 		if (data.error) {
@@ -122,7 +122,6 @@ return view.extend({
 		var emudhra = plugins.emudhra_guard || {};
 		var ca = status.ca || {};
 
-		this.captureInput = common.checkbox(config.capture_enabled);
 		this.lanInput = common.input(network.lan_interface || '');
 		this.excludeInput = common.textarea(common.textLines(network.exclude_cidrs || []), { 'rows': 4, 'placeholder': '每行一个 IPv4 CIDR，例如 192.168.1.0/24' });
 
@@ -193,9 +192,11 @@ return view.extend({
 		var saveBottom = common.button('保存并应用', { 'class': 'cbi-button-apply' }, function(ev) {
 			common.press(ev.currentTarget, function() { return self.save(); });
 		});
-		var refreshButton = common.button('放弃修改并重新加载', {}, function(ev) {
+		function refreshHandler(ev) {
 			common.press(ev.currentTarget, function() { return self.refresh(); });
-		});
+		}
+		var refreshTop = common.button('放弃修改并重新加载', {}, refreshHandler);
+		var refreshBottom = common.button('放弃修改并重新加载', {}, refreshHandler);
 
 		var downloadCa = common.button('下载 CA 根证书', {}, function(ev) {
 			common.press(ev.currentTarget, function() {
@@ -223,11 +224,8 @@ return view.extend({
 		var nodes = [
 			E('h2', {}, '设置'),
 			E('p', {}, '所有配置项通过 get_config 完整读取、保存时完整提交整个 config 对象；未知字段会被服务端拒绝。时间字段为 Go duration 文本（如 30s、24h、10m），由服务端校验。'),
-			E('div', { 'class': 'cp-actions' }, [ saveTop, refreshButton ]),
-
-			common.section('全局', [
-				common.formRow('启用全局捕获', this.captureInput, '总开关；关闭时所有设备停止捕获并停止拒绝 QUIC，fake 租约直通至到期。')
-			]),
+			E('p', { 'class': 'cp-muted' }, '捕获总开关、Web 监听地址、管理员用户名与密码不在本页修改；请在 LuCI 的“抓包代理 → 基础设置”中管理。'),
+			E('div', { 'class': 'cp-actions' }, [ saveTop, refreshTop ]),
 
 			common.section('网络', [
 				common.formRow('LAN 接口', this.lanInput, 'nft 规则只处理从该接口进入的选中设备流量，例如 br-lan。'),
@@ -281,10 +279,10 @@ return view.extend({
 					[ '失效时间', common.formatTime(ca.not_after) ]
 				]),
 				E('div', { 'class': 'cp-actions' }, [ downloadCa ]),
-				E('p', { 'class': 'cp-muted' }, '根证书只经认证后的 LuCI/rpcd 下载，不提供匿名 LAN 端点；客户端必须信任该 CA。')
+				E('p', { 'class': 'cp-muted' }, '根证书只经认证后的 Web 控制台下载，不提供匿名 LAN 端点；客户端必须信任该 CA。')
 			]),
 
-			E('div', { 'class': 'cp-actions' }, [ saveBottom, refreshButton ])
+			E('div', { 'class': 'cp-actions' }, [ saveBottom, refreshBottom ])
 		];
 
 		return nodes;
@@ -297,7 +295,7 @@ return view.extend({
 			{ value: 'http', label: 'http' },
 			{ value: 'tls', label: 'tls' }
 		], protocol || 'http');
-		var rowNode = E('div', { 'class': 'cp-actions', 'style': 'margin-bottom: .4em;' });
+		var rowNode = E('div', { 'class': 'cp-actions cp-port-row' });
 		var row = { original: original, portInput: portInput, protocolSelect: protocolSelect, node: rowNode };
 		var removeButton = common.button('移除', { 'class': 'cbi-button-remove' }, function() {
 			var index = self.portRows.indexOf(row);
@@ -317,8 +315,6 @@ return view.extend({
 	collect: function() {
 		var config = this.store.config || {};
 		var cfg = common.clone(config);
-
-		cfg.capture_enabled = !!this.captureInput.checked;
 
 		var network = ensureObject(cfg, 'network');
 		network.lan_interface = this.lanInput.value.trim();
@@ -398,3 +394,4 @@ return view.extend({
 		});
 	}
 });
+})(window.CaptureProxy);

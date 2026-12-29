@@ -116,12 +116,17 @@ type Summary struct {
 }
 
 // Query 是 flow 查询条件；零值过滤器不参与过滤。
-// DeviceMAC 与 Host 忽略大小写并精确匹配，Upstream 精确匹配；
+// DeviceMAC、Host 与 Method 忽略大小写并精确匹配，Upstream 精确匹配；
+// Status 匹配状态码、状态类别或错误条件，Keyword 只搜索 Host 与 Path；
 // Since 包含边界，Until 不包含边界；非正 Limit 不限制数量。
 type Query struct {
 	DeviceMAC string    `json:"device_mac,omitempty"`
 	Host      string    `json:"host,omitempty"`
 	Upstream  string    `json:"upstream,omitempty"`
+	Method    string    `json:"method,omitempty"`
+	Protocol  Protocol  `json:"protocol,omitempty"`
+	Status    string    `json:"status,omitempty"`
+	Keyword   string    `json:"keyword,omitempty"`
 	Since     time.Time `json:"since,omitempty"`
 	Until     time.Time `json:"until,omitempty"`
 	Offset    int       `json:"offset,omitempty"`
