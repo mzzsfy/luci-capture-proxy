@@ -299,6 +299,45 @@ func TestStore_Record_AssignsMissingIdentityAndCopiesInput(t *testing.T) {
 	}
 }
 
+func TestStore_PrepareCopiesProtocolContent(t *testing.T) {
+	// Given 一条带可变协议内容切片、属性与数据的 flow
+	clock := newFixedClock(testBaseTime)
+	store := &Store{now: clock.Now}
+	input := testFlow("", testBaseTime)
+	input.ProtocolContent = []ProtocolContent{{
+		Plugin:     "protocol_sse",
+		Direction:  ContentServerToClient,
+		Kind:       "event",
+		Text:       true,
+		Attributes: map[string]string{"event": "message"},
+		Data:       []byte("event-data"),
+		DataBytes:  10,
+	}}
+	input.ProtocolContentTruncated = true
+
+	// When 准备写入后修改调用方持有序内容
+	prepared := store.prepare(input)
+	data := input.ProtocolContent[0].Data
+	data[0] = 'X'
+	input.ProtocolContent[0].DataBytes = 1
+	input.ProtocolContent[0].Attributes["event"] = "mutated"
+
+	// Then 已准备写入的内容保持原值
+	got := prepared.ProtocolContent[0]
+	if !reflect.DeepEqual(got.Data, []byte("event-data")) {
+		t.Errorf("协议内容数据被共享: %q", got.Data)
+	}
+	if got.Attributes["event"] != "message" {
+		t.Errorf("协议内容属性被共享: %v", got.Attributes)
+	}
+	if got.DataBytes != 10 {
+		t.Errorf("协议内容 DataBytes = %d, want 10", got.DataBytes)
+	}
+	if !prepared.ProtocolContentTruncated {
+		t.Error("ProtocolContentTruncated 未保留")
+	}
+}
+
 func TestStore_List_FiltersAndPaginatesNewestFirst(t *testing.T) {
 	// Given 多设备、多域名、多上游、不同时间的记录
 	path := filepath.Join(t.TempDir(), "flows.db")

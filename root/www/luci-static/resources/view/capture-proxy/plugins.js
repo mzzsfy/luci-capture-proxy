@@ -81,6 +81,7 @@ return view.extend({
 		var status = this.store.status || {};
 		var config = this.store.config || {};
 		var plugins = status.plugins || [];
+		var protocolPlugins = status.protocol_plugins || [];
 		var tags = status.build_tags || [];
 
 		var refreshButton = common.button('刷新', {}, function(ev) {
@@ -90,7 +91,8 @@ return view.extend({
 		var nodes = [
 			E('h2', {}, '插件'),
 			E('p', {}, '插件在构建时由 Go build tag 编入 manager 二进制，没有运行时加载、脚本插件或 JS 插件。未编译进当前二进制的插件不可用，也不能在设备上启用。'),
-			E('p', {}, [ '当前构建标签：' + (tags.length ? tags.join(', ') : '（无）') + '。插件按设备启用/关闭与配置参数，设备页可覆盖启用状态；全局默认在设置页编辑。' ]),
+			E('p', {}, [ '当前构建标签：' + (tags.length ? tags.join(', ') : '（无）') + '。TLS 修复插件按设备启用/关闭与配置参数，设备页可覆盖启用状态；全局默认在设置页编辑。' ]),
+			E('p', {}, '协议内容插件由 build tag 编入后自动对所有命中策略的流量生效，没有设备级开关，也不会出现在设备启用的插件列表中。'),
 			E('div', { 'class': 'cp-actions' }, [ refreshButton ])
 		];
 
@@ -103,59 +105,95 @@ return view.extend({
 		]));
 
 		if (!plugins.length) {
-			nodes.push(E('p', { 'class': 'cp-muted' }, '状态接口未返回插件信息。'));
-			return nodes;
+			nodes.push(E('p', { 'class': 'cp-muted' }, '状态接口未返回 TLS 修复插件信息。'));
+		} else {
+			var header = E('tr', { 'class': 'tr' }, [
+				E('th', { 'class': 'th' }, '名称 / ID'),
+				E('th', { 'class': 'th' }, '版本'),
+				E('th', { 'class': 'th' }, '可用性'),
+				E('th', { 'class': 'th' }, '构建标签'),
+				E('th', { 'class': 'th' }, '数据版本 / 来源'),
+				E('th', { 'class': 'th' }, '默认启用'),
+				E('th', { 'class': 'th' }, '命中 / 失败'),
+				E('th', { 'class': 'th' }, '设备覆盖'),
+				E('th', { 'class': 'th' }, '描述')
+			]);
+
+			var rows = plugins.map(function(plugin) {
+				var availability = [];
+				if (plugin.available) {
+					availability.push(common.badge('已编译', 'ok'));
+				} else {
+					availability.push(common.badge('不可用', 'error'));
+					availability.push(E('div', { 'class': 'cp-warn' }, [ plugin.reason || '当前二进制未编译该插件' ]));
+				}
+
+				var dataCell = [
+					E('div', {}, [ '版本：' + (plugin.data_version || '—') ]),
+					E('div', {}, [ '来源：' + (plugin.data_source || '—') ]),
+					E('div', { 'class': 'cp-muted' }, [ '数据文件：' + (plugin.data_file || '—') ])
+				];
+
+				return E('tr', { 'class': 'tr' }, [
+					E('td', { 'class': 'td' }, [
+						E('div', {}, [ plugin.name || plugin.id || '—' ]),
+						E('div', { 'class': 'cp-muted cp-code' }, [ plugin.id || '' ])
+					]),
+					E('td', { 'class': 'td' }, [ plugin.version || '—' ]),
+					E('td', { 'class': 'td' }, availability),
+					E('td', { 'class': 'td cp-code' }, [ plugin.build_tag || '—' ]),
+					E('td', { 'class': 'td' }, dataCell),
+					E('td', { 'class': 'td' }, [ plugin.default_enabled ? '是' : '否' ]),
+					E('td', { 'class': 'td cp-nowrap' }, [ String(plugin.hits == null ? 0 : plugin.hits) + ' / ' + String(plugin.failures == null ? 0 : plugin.failures) ]),
+					E('td', { 'class': 'td' }, [ overrideSummary(config, plugin.id) ]),
+					E('td', { 'class': 'td' }, [ plugin.description || '—' ])
+				]);
+			});
+
+			nodes.push(common.section('TLS 修复插件', [
+				E('div', { 'class': 'cp-table-scroll' }, [
+					E('table', { 'class': 'table' }, [ header ].concat(rows))
+				]),
+				E('p', { 'class': 'cp-muted' }, '命中/失败为运行时计数；默认启用为当前全局默认（每设备还可覆盖）。')
+			]));
 		}
 
-		var header = E('tr', { 'class': 'tr' }, [
-			E('th', { 'class': 'th' }, '名称 / ID'),
-			E('th', { 'class': 'th' }, '版本'),
-			E('th', { 'class': 'th' }, '可用性'),
-			E('th', { 'class': 'th' }, '构建标签'),
-			E('th', { 'class': 'th' }, '数据版本 / 来源'),
-			E('th', { 'class': 'th' }, '默认启用'),
-			E('th', { 'class': 'th' }, '命中 / 失败'),
-			E('th', { 'class': 'th' }, '设备覆盖'),
-			E('th', { 'class': 'th' }, '描述')
-		]);
-
-		var rows = plugins.map(function(plugin) {
-			var availability = [];
-			if (plugin.available) {
-				availability.push(common.badge('已编译', 'ok'));
-			} else {
-				availability.push(common.badge('不可用', 'error'));
-				availability.push(E('div', { 'class': 'cp-warn' }, [ plugin.reason || '当前二进制未编译该插件' ]));
-			}
-
-			var dataCell = [
-				E('div', {}, [ '版本：' + (plugin.data_version || '—') ]),
-				E('div', {}, [ '来源：' + (plugin.data_source || '—') ]),
-				E('div', { 'class': 'cp-muted' }, [ '数据文件：' + (plugin.data_file || '—') ])
-			];
-
-			return E('tr', { 'class': 'tr' }, [
-				E('td', { 'class': 'td' }, [
-					E('div', {}, [ plugin.name || plugin.id || '—' ]),
-					E('div', { 'class': 'cp-muted cp-code' }, [ plugin.id || '' ])
-				]),
-				E('td', { 'class': 'td' }, [ plugin.version || '—' ]),
-				E('td', { 'class': 'td' }, availability),
-				E('td', { 'class': 'td cp-code' }, [ plugin.build_tag || '—' ]),
-				E('td', { 'class': 'td' }, dataCell),
-				E('td', { 'class': 'td' }, [ plugin.default_enabled ? '是' : '否' ]),
-				E('td', { 'class': 'td cp-nowrap' }, [ String(plugin.hits == null ? 0 : plugin.hits) + ' / ' + String(plugin.failures == null ? 0 : plugin.failures) ]),
-				E('td', { 'class': 'td' }, [ overrideSummary(config, plugin.id) ]),
-				E('td', { 'class': 'td' }, [ plugin.description || '—' ])
+		var protocolNodes = [];
+		if (!protocolPlugins.length) {
+			protocolNodes.push(E('p', { 'class': 'cp-muted' }, '状态接口未返回协议内容插件信息。'));
+		} else {
+			var protocolHeader = E('tr', { 'class': 'tr' }, [
+				E('th', { 'class': 'th' }, '名称 / ID'),
+				E('th', { 'class': 'th' }, '版本'),
+				E('th', { 'class': 'th' }, '可用性'),
+				E('th', { 'class': 'th' }, '构建标签'),
+				E('th', { 'class': 'th' }, '描述')
 			]);
-		});
-
-		nodes.push(common.section('已编译与官方插件', [
-			E('div', { 'class': 'cp-table-scroll' }, [
-				E('table', { 'class': 'table' }, [ header ].concat(rows))
-			]),
-			E('p', { 'class': 'cp-muted' }, '命中/失败为运行时计数；默认启用为当前全局默认（每设备还可覆盖）。')
-		]));
+			var protocolRows = protocolPlugins.map(function(plugin) {
+				var availability = [];
+				if (plugin.available) {
+					availability.push(common.badge('已编译', 'ok'));
+				} else {
+					availability.push(common.badge('不可用', 'error'));
+					availability.push(E('div', { 'class': 'cp-warn' }, [ plugin.reason || '当前二进制未编译该插件' ]));
+				}
+				return E('tr', { 'class': 'tr' }, [
+					E('td', { 'class': 'td' }, [
+						E('div', {}, [ plugin.name || plugin.id || '—' ]),
+						E('div', { 'class': 'cp-muted cp-code' }, [ plugin.id || '' ])
+					]),
+					E('td', { 'class': 'td' }, [ plugin.version || '—' ]),
+					E('td', { 'class': 'td' }, availability),
+					E('td', { 'class': 'td cp-code' }, [ plugin.build_tag || '—' ]),
+					E('td', { 'class': 'td' }, [ plugin.description || '—' ])
+				]);
+			});
+			protocolNodes.push(E('div', { 'class': 'cp-table-scroll' }, [
+				E('table', { 'class': 'table' }, [ protocolHeader ].concat(protocolRows))
+			]));
+			protocolNodes.push(E('p', { 'class': 'cp-muted' }, '协议内容插件由构建标签决定可用性，编入后自动生效；运行时没有启停、参数或设备覆盖。'));
+		}
+		nodes.push(common.section('协议内容插件', protocolNodes));
 
 		var devices = status.devices || [];
 		var deviceRows = devices.map(function(device) {

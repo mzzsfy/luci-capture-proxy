@@ -71,6 +71,11 @@ type getFlowParams struct {
 	ID string `json:"id"`
 }
 
+type getFlowContentResult struct {
+	ProtocolContent          []flow.ProtocolContent `json:"protocol_content"`
+	ProtocolContentTruncated bool                   `json:"protocol_content_truncated"`
+}
+
 func (m *Manager) checkRPCUnused() error {
 	info, err := os.Lstat(m.opts.SocketPath)
 	if errors.Is(err, os.ErrNotExist) {
@@ -214,7 +219,25 @@ func (m *Manager) dispatchRPC(ctx context.Context, request rpcRequest) (any, err
 		if err != nil {
 			return nil, err
 		}
+		found.ProtocolContent = nil
 		return map[string]any{"flow": found}, nil
+	case "get_flow_content":
+		var params getFlowParams
+		if err := decodeParams(request.Params, &params); err != nil {
+			return nil, err
+		}
+		found, err := m.GetFlow(params.ID)
+		if err != nil {
+			return nil, err
+		}
+		content := found.ProtocolContent
+		if content == nil {
+			content = []flow.ProtocolContent{}
+		}
+		return getFlowContentResult{
+			ProtocolContent:          content,
+			ProtocolContentTruncated: found.ProtocolContentTruncated,
+		}, nil
 	case "clear_flows":
 		if err := decodeParams(request.Params, &struct{}{}); err != nil {
 			return nil, err

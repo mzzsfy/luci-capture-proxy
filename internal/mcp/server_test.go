@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -350,12 +351,24 @@ type expectedBodySample struct {
 	TextTruncated   bool   `json:"text_truncated"`
 }
 
+type expectedProtocolContentView struct {
+	Plugin     string                `json:"plugin"`
+	Direction  flow.ContentDirection `json:"direction"`
+	Kind       string                `json:"kind"`
+	Attributes map[string]string     `json:"attributes,omitempty"`
+	DataBytes  int64                 `json:"data_bytes"`
+	Truncated  bool                  `json:"truncated,omitempty"`
+	Data       expectedBodySample    `json:"data"`
+}
+
 type expectedFlowView struct {
-	ID                 string              `json:"id"`
-	RequestHeaders     map[string][]string `json:"request_headers"`
-	ResponseHeaders    map[string][]string `json:"response_headers"`
-	RequestBodySample  expectedBodySample  `json:"request_body_sample"`
-	ResponseBodySample expectedBodySample  `json:"response_body_sample"`
+	ID                       string                        `json:"id"`
+	RequestHeaders           map[string][]string           `json:"request_headers"`
+	ResponseHeaders          map[string][]string           `json:"response_headers"`
+	RequestBodySample        expectedBodySample            `json:"request_body_sample"`
+	ResponseBodySample       expectedBodySample            `json:"response_body_sample"`
+	ProtocolContent          []expectedProtocolContentView `json:"protocol_content"`
+	ProtocolContentTruncated bool                          `json:"protocol_content_truncated"`
 }
 
 func parseFlowView(t *testing.T, result *sdk.CallToolResult) expectedFlowView {
@@ -616,6 +629,142 @@ func validUTF8Prefix(data []byte) []byte {
 		data = data[:len(data)-1]
 	}
 	return data
+}
+
+func TestServer_FlowsGetRendersProtocolContentViews(t *testing.T) {
+	// Given 一条包含文本、二进制、空数据与截断标记的协议内容 flow
+	fake := &fakeFlows{}
+	fake.setDetail(flow.Flow{
+		ID: "flow-protocol",
+		ProtocolContent: []flow.ProtocolContent{
+			{
+				Plugin:     "protocol_sse",
+				Direction:  flow.ContentServerToClient,
+				Kind:       "event",
+				Text:       true,
+				Attributes: map[string]string{"event": "message", "id": "7"},
+				Data:       []byte("你好"),
+				DataBytes:  6,
+			},
+			{
+				Plugin:    "protocol_ws",
+				Direction: flow.ContentClientToServer,
+				Kind:      "text",
+				Text:      true,
+				Data:      []byte("abc"),
+				DataBytes: 3,
+			},
+			{
+				Plugin:    "protocol_ws",
+				Direction: flow.ContentServerToClient,
+				Kind:      "binary",
+				Text:      false,
+				Data:      []byte("xyz"),
+				DataBytes: 3,
+			},
+			{
+				Plugin:    "protocol_ws",
+				Direction: flow.ContentClientToServer,
+				Kind:      "text",
+				Text:      true,
+				DataBytes: 10,
+				Truncated: true,
+			},
+		},
+		ProtocolContentTruncated: true,
+	})
+	server := startTestServer(t, fake)
+	session := connectTestClient(t, server, testToken)
+
+	// When 以较小的文本预算读取 flow
+	result := callTool(t, session, map[string]any{
+		"action":     flowActionGet,
+		"id":         "flow-protocol",
+		"body_bytes": 5,
+	})
+	if result.IsError {
+		t.Fatalf("get 返回错误: %s", toolText(t, result))
+	}
+	var got struct {
+		Flow expectedFlowView `json:"flow"`
+	}
+	if err := json.Unmarshal([]byte(toolText(t, result)), &got); err != nil {
+		t.Fatalf("解析 get 结果: %v", err)
+	}
+
+	// Then 每条记录返回元数据与数据视图，文本总预算在记录间共享
+	want := []expectedProtocolContentView{
+		{
+			Plugin:     "protocol_sse",
+			Direction:  flow.ContentServerToClient,
+			Kind:       "event",
+			Attributes: map[string]string{"event": "message", "id": "7"},
+			DataBytes:  6,
+			Data: expectedBodySample{
+				Encoding: bodyEncodingText, Text: "你", SampleBytes: 6, TextTruncated: true,
+			},
+		},
+		{
+			Plugin:    "protocol_ws",
+			Direction: flow.ContentClientToServer,
+			Kind:      "text",
+			DataBytes: 3,
+			Data: expectedBodySample{
+				Encoding: bodyEncodingText, Text: "ab", SampleBytes: 3, TextTruncated: true,
+			},
+		},
+		{
+			Plugin:    "protocol_ws",
+			Direction: flow.ContentServerToClient,
+			Kind:      "binary",
+			DataBytes: 3,
+			Data: expectedBodySample{
+				Encoding: bodyEncodingBinary, SampleBytes: 3,
+			},
+		},
+		{
+			Plugin:    "protocol_ws",
+			Direction: flow.ContentClientToServer,
+			Kind:      "text",
+			DataBytes: 10,
+			Truncated: true,
+			Data: expectedBodySample{
+				Encoding: bodyEncodingEmpty, SampleTruncated: true,
+			},
+		},
+	}
+	if !reflect.DeepEqual(got.Flow.ProtocolContent, want) {
+		t.Fatalf("协议内容视图不一致:\n got = %+v\nwant = %+v", got.Flow.ProtocolContent, want)
+	}
+	if !got.Flow.ProtocolContentTruncated {
+		t.Fatal("flow 协议内容截断标记丢失")
+	}
+}
+
+func TestServer_FlowsGetAlwaysIncludesProtocolContentArray(t *testing.T) {
+	fake := &fakeFlows{}
+	fake.setDetail(flow.Flow{ID: "flow-empty"})
+	server := startTestServer(t, fake)
+	session := connectTestClient(t, server, testToken)
+	result := callTool(t, session, map[string]any{"action": flowActionGet, "id": "flow-empty"})
+	if result.IsError {
+		t.Fatalf("get 返回错误: %s", toolText(t, result))
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(toolText(t, result)), &top); err != nil {
+		t.Fatalf("解析工具结果: %v", err)
+	}
+	var flowFields map[string]json.RawMessage
+	if err := json.Unmarshal(top["flow"], &flowFields); err != nil {
+		t.Fatalf("解析 flow 字段: %v", err)
+	}
+	raw, ok := flowFields["protocol_content"]
+	if !ok {
+		t.Fatal("flow 缺少 protocol_content 字段")
+	}
+	if string(raw) != "[]" {
+		t.Fatalf("无协议内容时 protocol_content = %s, want []", raw)
+	}
 }
 
 func TestServer_FlowsToolErrors(t *testing.T) {

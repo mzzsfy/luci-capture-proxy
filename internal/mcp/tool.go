@@ -49,10 +49,10 @@ const (
 	utf8F4SecondMax      = 0x8F
 )
 
-const flowToolInstructions = "只读抓包分析。先用 flows 的 list 动作定位 flow，再用 get 按 id 读取头和正文样本；不要请求不需要的正文。"
+const flowToolInstructions = "只读抓包分析。先用 flows 的 list 动作定位 flow，再用 get 按 id 读取头、正文样本与协议内容；不要请求不需要的正文。"
 
 type flowToolInput struct {
-	Action    string `json:"action" jsonschema:"动作：list 查看最近 flow 摘要；get 按 id 查看单条 flow 的头和正文样本"`
+	Action    string `json:"action" jsonschema:"动作：list 查看最近 flow 摘要；get 按 id 查看单条 flow 的头、正文样本与协议内容"`
 	ID        string `json:"id,omitempty" jsonschema:"get 必填：flow id"`
 	DeviceMAC string `json:"device_mac,omitempty" jsonschema:"list 可选：设备 MAC，忽略大小写并精确匹配"`
 	Host      string `json:"host,omitempty" jsonschema:"list 可选：Host，忽略大小写并精确匹配"`
@@ -61,7 +61,7 @@ type flowToolInput struct {
 	Until     string `json:"until,omitempty" jsonschema:"list 可选：RFC3339 结束时间，不包含边界"`
 	Offset    int    `json:"offset,omitempty" jsonschema:"list 可选：跳过条数，默认 0"`
 	Limit     *int   `json:"limit,omitempty" jsonschema:"list 可选：返回条数；未提供时使用较小的默认值，最大值沿用管理面限制"`
-	BodyBytes *int   `json:"body_bytes,omitempty" jsonschema:"get 可选：请求与响应各自返回的正文文本字节上限；仅返回可读文本，压缩或二进制正文不返回内容"`
+	BodyBytes *int   `json:"body_bytes,omitempty" jsonschema:"get 可选：请求与响应各自返回的正文文本字节上限，协议内容合计共用同一预算；仅返回可读文本，压缩或二进制正文不返回内容"`
 }
 
 type flowListResult struct {
@@ -74,8 +74,9 @@ type flowGetResult struct {
 
 type flowDetail struct {
 	flow.Flow
-	RequestBodySample  bodySampleView `json:"request_body_sample"`
-	ResponseBodySample bodySampleView `json:"response_body_sample"`
+	RequestBodySample  bodySampleView        `json:"request_body_sample"`
+	ResponseBodySample bodySampleView        `json:"response_body_sample"`
+	ProtocolContent    []protocolContentView `json:"protocol_content"`
 }
 
 type bodySampleView struct {
@@ -86,9 +87,19 @@ type bodySampleView struct {
 	TextTruncated   bool   `json:"text_truncated"`
 }
 
+type protocolContentView struct {
+	Plugin     string                `json:"plugin"`
+	Direction  flow.ContentDirection `json:"direction"`
+	Kind       string                `json:"kind"`
+	Attributes map[string]string     `json:"attributes,omitempty"`
+	DataBytes  int64                 `json:"data_bytes"`
+	Truncated  bool                  `json:"truncated,omitempty"`
+	Data       bodySampleView        `json:"data"`
+}
+
 func flowToolDescription() string {
 	return fmt.Sprintf(
-		"只读分析已捕获的请求。action=list 返回最近 flow 摘要，默认 %d 条，可按设备 MAC、Host、上游与时间过滤，并用 offset/limit 翻页；action=get 按 id 返回单条 flow 的头、路由与正文样本，默认每侧最多 %d 字节可读文本，可用 body_bytes 调整。压缩或二进制正文只报告样本长度，不返回内容。该工具不会修改配置、flow 或捕获状态。",
+		"只读分析已捕获的请求。action=list 返回最近 flow 摘要，默认 %d 条，可按设备 MAC、Host、上游与时间过滤，并用 offset/limit 翻页；action=get 按 id 返回单条 flow 的头、路由、正文样本与协议内容（如 WebSocket/SSE），默认请求与响应各自、协议内容合计最多 %d 字节可读文本，可用 body_bytes 调整。压缩或二进制正文只报告样本长度，不返回内容。该工具不会修改配置、flow 或捕获状态。",
 		defaultFlowListLimit,
 		defaultBodyBytes,
 	)
@@ -179,10 +190,13 @@ func (s *Server) getFlow(input flowToolInput) (flowGetResult, error) {
 	if err != nil {
 		return flowGetResult{}, err
 	}
+	protocolContent := buildProtocolContentViews(found.ProtocolContent, bodyBytes)
+	found.ProtocolContent = nil
 	return flowGetResult{Flow: flowDetail{
 		Flow:               found,
 		RequestBodySample:  classifyBodySample(found.RequestBodySample, found.RequestHeaders, found.RequestBytes, bodyBytes),
 		ResponseBodySample: classifyBodySample(found.ResponseBodySample, found.ResponseHeaders, found.ResponseBytes, bodyBytes),
+		ProtocolContent:    protocolContent,
 	}}, nil
 }
 
@@ -214,6 +228,62 @@ func classifyBodySample(sample []byte, headers http.Header, totalBytes int64, bu
 	if !isTextSample(sample, view.SampleTruncated) {
 		view.Encoding = bodyEncodingBinary
 		return view
+	}
+	limit := budget
+	if limit > len(sample) {
+		limit = len(sample)
+	}
+	data := trimIncompleteUTF8(sample[:limit])
+	if !utf8.Valid(data) {
+		view.Encoding = bodyEncodingBinary
+		return view
+	}
+	view.Encoding = bodyEncodingText
+	view.Text = string(data)
+	view.TextTruncated = len(data) < len(sample)
+	return view
+}
+
+func buildProtocolContentViews(records []flow.ProtocolContent, budget int) []protocolContentView {
+	views := make([]protocolContentView, 0, len(records))
+	remaining := budget
+	for _, record := range records {
+		data := classifyProtocolContentData(record.Data, record.DataBytes, record.Text, remaining)
+		remaining -= len(data.Text)
+		if remaining < 0 {
+			remaining = 0
+		}
+		views = append(views, protocolContentView{
+			Plugin:     record.Plugin,
+			Direction:  record.Direction,
+			Kind:       record.Kind,
+			Attributes: record.Attributes,
+			DataBytes:  record.DataBytes,
+			Truncated:  record.Truncated,
+			Data:       data,
+		})
+	}
+	return views
+}
+
+func classifyProtocolContentData(sample []byte, dataBytes int64, textAllowed bool, budget int) bodySampleView {
+	if dataBytes < int64(len(sample)) {
+		dataBytes = int64(len(sample))
+	}
+	view := bodySampleView{
+		SampleBytes:     len(sample),
+		SampleTruncated: dataBytes > int64(len(sample)),
+	}
+	if len(sample) == 0 {
+		view.Encoding = bodyEncodingEmpty
+		return view
+	}
+	if !textAllowed || !isTextSample(sample, view.SampleTruncated) {
+		view.Encoding = bodyEncodingBinary
+		return view
+	}
+	if budget < 0 {
+		budget = 0
 	}
 	limit := budget
 	if limit > len(sample) {

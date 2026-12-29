@@ -15,6 +15,11 @@ const (
 	BuildTagEmudhra = "plugin_tls_emudhra"
 	OfficialAIA     = "tls_aia"
 	OfficialEmudhra = "tls_emudhra"
+
+	BuildTagProtocolWS  = "plugin_protocol_ws"
+	BuildTagProtocolSSE = "plugin_protocol_sse"
+	OfficialProtocolWS  = "protocol_ws"
+	OfficialProtocolSSE = "protocol_sse"
 )
 
 // PluginInfo 是状态页使用的插件元数据与编译可用性。
@@ -25,6 +30,17 @@ type PluginInfo struct {
 	Description string `json:"description"`
 	Source      string `json:"source"`
 	DataFile    string `json:"data_file"`
+	BuildTag    string `json:"build_tag,omitempty"`
+	Available   bool   `json:"available"`
+}
+
+// CaptureInfo 是状态页使用的协议内容插件元数据与编译可用性。
+type CaptureInfo struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Version     string `json:"version"`
+	Description string `json:"description"`
+	Source      string `json:"source"`
 	BuildTag    string `json:"build_tag,omitempty"`
 	Available   bool   `json:"available"`
 }
@@ -52,6 +68,25 @@ var officialCatalog = []PluginInfo{
 	},
 }
 
+var officialCaptureCatalog = []CaptureInfo{
+	{
+		ID:          OfficialProtocolWS,
+		Name:        "WebSocket 内容解析",
+		Version:     "1.0.0",
+		Description: "解析 WebSocket 双向文本、二进制与关闭消息；不自动解压扩展负载",
+		Source:      "luci-capture-proxy 内置",
+		BuildTag:    BuildTagProtocolWS,
+	},
+	{
+		ID:          OfficialProtocolSSE,
+		Name:        "SSE 事件解析",
+		Version:     "1.0.0",
+		Description: "解析 text/event-stream 的 data、event 与 id 字段；不解析压缩响应",
+		Source:      "luci-capture-proxy 内置",
+		BuildTag:    BuildTagProtocolSSE,
+	},
+}
+
 // Catalog 合并官方目录与实际编译的插件，未编译项 available=false。
 func Catalog() []PluginInfo {
 	return mergeCatalog(plugin.Builtins(), officialCatalog)
@@ -60,6 +95,37 @@ func Catalog() []PluginInfo {
 // Definitions 返回当前二进制已编译的插件定义。
 func Definitions() []plugin.Definition {
 	return plugin.Builtins()
+}
+
+func CaptureCatalog() []CaptureInfo {
+	return mergeCaptureCatalog(plugin.CaptureBuiltins(), officialCaptureCatalog)
+}
+
+func CaptureDefinitions() []plugin.CaptureDefinition {
+	return plugin.CaptureBuiltins()
+}
+
+func mergeCaptureCatalog(builtins []plugin.CaptureDefinition, base []CaptureInfo) []CaptureInfo {
+	merged := make(map[string]CaptureInfo, len(base)+len(builtins))
+	for _, info := range base {
+		merged[info.ID] = info
+	}
+	for _, def := range builtins {
+		info := merged[def.ID]
+		info.ID = def.ID
+		info.Name = def.Name
+		info.Version = def.Version
+		info.Description = def.Description
+		info.Source = def.Source
+		info.Available = true
+		merged[def.ID] = info
+	}
+	out := make([]CaptureInfo, 0, len(merged))
+	for _, info := range merged {
+		out = append(out, info)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
 }
 
 func mergeCatalog(builtins []plugin.Definition, base []PluginInfo) []PluginInfo {
@@ -99,6 +165,11 @@ func BuildTags() []string {
 	}
 	// 部分 Go 版本的 go test 二进制不记录 -tags，编译进入口本身才是可用性的权威来源。
 	for _, info := range Catalog() {
+		if info.Available && info.BuildTag != "" {
+			tags = append(tags, info.BuildTag)
+		}
+	}
+	for _, info := range CaptureCatalog() {
 		if info.Available && info.BuildTag != "" {
 			tags = append(tags, info.BuildTag)
 		}

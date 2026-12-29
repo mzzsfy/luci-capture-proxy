@@ -154,6 +154,7 @@ func (s *Store) prepare(flow Flow) Flow {
 	flow.ResponseHeaders = cloneHeader(flow.ResponseHeaders)
 	flow.RequestBodySample = cloneBytes(flow.RequestBodySample)
 	flow.ResponseBodySample = cloneBytes(flow.ResponseBodySample)
+	flow.ProtocolContent = cloneProtocolContent(flow.ProtocolContent)
 	flow.Error = truncateUTF8(flow.Error, MaxErrorBytes)
 	return flow
 }
@@ -186,6 +187,30 @@ func cloneBytes(data []byte) []byte {
 	}
 	cloned := make([]byte, len(data))
 	copy(cloned, data)
+	return cloned
+}
+
+func cloneProtocolContent(items []ProtocolContent) []ProtocolContent {
+	if items == nil {
+		return nil
+	}
+	cloned := make([]ProtocolContent, len(items))
+	for index, item := range items {
+		cloned[index] = item
+		cloned[index].Data = cloneBytes(item.Data)
+		cloned[index].Attributes = cloneStringMap(item.Attributes)
+	}
+	return cloned
+}
+
+func cloneStringMap(values map[string]string) map[string]string {
+	if values == nil {
+		return nil
+	}
+	cloned := make(map[string]string, len(values))
+	for key, value := range values {
+		cloned[key] = value
+	}
 	return cloned
 }
 

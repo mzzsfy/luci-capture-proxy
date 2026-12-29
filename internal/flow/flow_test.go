@@ -32,6 +32,17 @@ func sampleFlow() Flow {
 		StartedAt:          started,
 		CompletedAt:        started.Add(1500 * time.Millisecond),
 		Error:              "upstream reset",
+		ProtocolContent: []ProtocolContent{{
+			Plugin:     "protocol_sse",
+			Direction:  ContentServerToClient,
+			Kind:       "event",
+			Text:       true,
+			Attributes: map[string]string{"event": "message", "id": "7"},
+			Data:       []byte("hello"),
+			DataBytes:  7,
+			Truncated:  true,
+		}},
+		ProtocolContentTruncated: true,
 	}
 }
 
@@ -55,6 +66,7 @@ func TestFlowJSON_UsesStableFieldNamesAndBase64Samples(t *testing.T) {
 		"status", "duration_ms", "request_bytes", "response_bytes",
 		"request_headers", "response_headers", "request_body_sample", "response_body_sample",
 		"upstream", "route_id", "started_at", "completed_at", "error",
+		"protocol_content", "protocol_content_truncated",
 	}
 	for _, key := range wantKeys {
 		if _, ok := fields[key]; !ok {
@@ -103,6 +115,8 @@ func TestFlowEnums_JSONValues(t *testing.T) {
 		{"host", HostSourceHost, "host"},
 		{"ip_san", HostSourceIPSAN, "ip_san"},
 		{"direct", UpstreamDirect, "direct"},
+		{"client_to_server", ContentClientToServer, "client_to_server"},
+		{"server_to_client", ContentServerToClient, "server_to_client"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

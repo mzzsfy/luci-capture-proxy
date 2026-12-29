@@ -8,6 +8,7 @@
 					"get_config",
 					"list_flows",
 					"get_flow",
+					"get_flow_content",
 					"ca_cert",
 					"diagnose",
 					"list_clients"

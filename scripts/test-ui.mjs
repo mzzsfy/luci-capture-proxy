@@ -261,11 +261,13 @@ const rpcdList = JSON.parse(listRaw);
 const rpcdMethods = Object.keys(rpcdList).sort();
 assert.deepEqual(rpcdMethods, [
 	'apply_config', 'ca_cert', 'clear_flows', 'diagnose', 'get_config', 'get_flow',
-	'list_clients', 'list_flows', 'status', 'test_upstream'
+	'get_flow_content', 'list_clients', 'list_flows', 'status', 'test_upstream'
 ].sort());
 ok('rpcd list 输出合法且方法完整');
 assert.deepEqual(Object.keys(rpcdList.get_flow), [ 'id' ]);
 ok('rpcd get_flow 参数 schema');
+assert.deepEqual(Object.keys(rpcdList.get_flow_content), [ 'id' ]);
+ok('rpcd get_flow_content 参数 schema');
 
 const unknownRaw = execFileSync('sh', [ RPCD, 'call', 'not_a_method' ], { cwd: ROOT, encoding: 'utf8' });
 assert.equal(JSON.parse(unknownRaw).error.code, 'method_not_found');
@@ -274,7 +276,7 @@ ok('rpcd call 白名单拒绝未知方法');
 const acl = JSON.parse(read(ACL))['luci-capture-proxy'];
 const aclRead = acl.read.ubus['luci-capture-proxy'].slice().sort();
 const aclWrite = acl.write.ubus['luci-capture-proxy'].slice().sort();
-assert.deepEqual(aclRead, [ 'ca_cert', 'diagnose', 'get_config', 'get_flow', 'list_clients', 'list_flows', 'status' ].sort());
+assert.deepEqual(aclRead, [ 'ca_cert', 'diagnose', 'get_config', 'get_flow', 'get_flow_content', 'list_clients', 'list_flows', 'status' ].sort());
 assert.deepEqual(aclWrite, [ 'apply_config', 'clear_flows', 'test_upstream' ].sort());
 assert.deepEqual(aclRead.concat(aclWrite).sort(), rpcdMethods);
 ok('ACL read/write 分离且覆盖全部 rpc 方法');
@@ -754,6 +756,41 @@ await (async function pluginsCaptureStateTest() {
 	ok('插件页捕获列以 capture_active 为主并保留配置启用状态');
 })();
 
+await (async function pluginsProtocolSectionTest() {
+	const loaded = loadView('plugins', function() { return { result: null }; });
+	loaded.view.store = {
+		status: {
+			build_tags: [ 'plugin_protocol_sse' ],
+			plugins: [],
+			protocol_plugins: [
+				{
+					id: 'protocol_sse', name: 'SSE 事件解析', version: '1.0.0', available: true,
+					build_tag: 'plugin_protocol_sse', description: '解析 SSE 事件'
+				},
+				{
+					id: 'protocol_ws', name: 'WebSocket 内容解析', version: '1.0.0', available: false,
+					build_tag: 'plugin_protocol_ws',
+					reason: '当前二进制未编译该插件（需要 build tag plugin_protocol_ws）',
+					description: '解析 WebSocket 消息'
+				}
+			],
+			devices: []
+		},
+		config: { devices: [] }
+	};
+	const nodes = loaded.view.build();
+	const text = textOf(nodes);
+	assert.ok(text.indexOf('协议内容插件') >= 0);
+	assert.ok(text.indexOf('状态接口未返回 TLS 修复插件信息') >= 0);
+	assert.ok(text.indexOf('SSE 事件解析') >= 0);
+	assert.ok(text.indexOf('WebSocket 内容解析') >= 0);
+	assert.ok(text.indexOf('已编译') >= 0);
+	assert.ok(text.indexOf('plugin_protocol_sse') >= 0);
+	assert.ok(text.indexOf('当前二进制未编译该插件') >= 0);
+	assert.ok(text.indexOf('没有设备级开关') >= 0 || text.indexOf('运行时没有启停') >= 0);
+	ok('插件页展示协议内容插件目录与可用性');
+})();
+
 await (async function settingsLimitsTest() {
 	const loaded = loadView('settings', function() { return { result: null }; });
 	loaded.view.store = {
@@ -1162,6 +1199,121 @@ await (async function flowsLightListAndDetailTest() {
 	await flushTasks();
 	assert.equal(failedCalls.length, 2);
 	ok('get_flow 失败提示错误且不打开弹窗、按钮可再次点击');
+})();
+
+await (async function flowsProtocolContentDetailTest() {
+	const lightFlow = {
+		id: 'flow-content-1',
+		device_mac: '02:00:00:00:00:01',
+		protocol: 'http1',
+		host_source: 'host',
+		host: 'example.com',
+		method: 'GET',
+		path: '/events',
+		status: 200,
+		duration_ms: 12,
+		request_bytes: 10,
+		response_bytes: 20,
+		upstream: 'direct',
+		started_at: '2026-01-02T03:04:05Z',
+		completed_at: '2026-01-02T03:04:06Z',
+		error: ''
+	};
+	const detailFlow = Object.assign({}, lightFlow, {
+		request_headers: {},
+		response_headers: { 'Content-Type': [ 'text/event-stream' ] },
+		request_body_sample: '',
+		response_body_sample: ''
+	});
+	const calls = [];
+	const loaded = loadFlowsView(function(method, params) {
+		calls.push({ method: method, params: params });
+		if (method === 'get_flow')
+			return { result: { flow: detailFlow } };
+		if (method === 'get_flow_content') {
+			return { result: {
+				protocol_content: [
+					{
+						plugin: 'protocol_sse', direction: 'server_to_client', kind: 'event', text: true,
+						attributes: { event: 'message', id: '7' },
+						data: Buffer.from('hello').toString('base64'), data_bytes: 5, truncated: false
+					},
+					{
+						plugin: 'protocol_ws', direction: 'client_to_server', kind: 'binary', text: false,
+						data: Buffer.from('binary').toString('base64'), data_bytes: 6, truncated: false
+					},
+					{
+						plugin: 'protocol_ws', direction: 'client_to_server', kind: 'text', text: true,
+						data: '', data_bytes: 10, truncated: true
+					}
+				],
+				protocol_content_truncated: true
+			} };
+		}
+		return { result: null };
+	});
+	loaded.view.store.status = {
+		protocol_plugins: [
+			{ id: 'protocol_sse', name: 'SSE 事件解析' },
+			{ id: 'protocol_ws', name: 'WebSocket 内容解析' }
+		]
+	};
+	loaded.view.state.flows = [ lightFlow ];
+	loaded.view.state.lastCount = 1;
+	const detailButton = findDetailButtons(loaded.view.build())[0];
+	detailButton.attrs.click({ currentTarget: detailButton });
+	await flushTasks();
+	assert.equal(loaded.uiState.dialogs.length, 1);
+	const dialogText = textOf(loaded.uiState.dialogs[0].children);
+	assert.ok(dialogText.indexOf('SSE 事件解析') >= 0);
+	assert.ok(dialogText.indexOf('源站→客户端') >= 0);
+	assert.ok(dialogText.indexOf('客户端→源站') >= 0);
+	assert.ok(dialogText.indexOf('event=message') >= 0);
+	assert.ok(dialogText.indexOf('hello') >= 0);
+	assert.ok(dialogText.indexOf('非文本内容，显示 base64') >= 0);
+	assert.ok(dialogText.indexOf(Buffer.from('binary').toString('base64')) >= 0);
+	assert.ok(dialogText.indexOf('协议内容不完整：可能因采样预算、记录上限或插件异常被省略') >= 0);
+	assert.ok(dialogText.indexOf('原始数据 10 B（已截断）') >= 0);
+	assert.ok(calls.some(function(call) {
+		return call.method === 'get_flow_content' && call.params.id === 'flow-content-1';
+	}));
+	ok('Flow 详情通过 get_flow_content 展示协议内容、方向与截断');
+
+	const contentFailed = loadFlowsView(function(method) {
+		if (method === 'get_flow')
+			return { result: { flow: detailFlow } };
+		if (method === 'get_flow_content')
+			return envelopeError('internal_error', '协议内容暂不可用');
+		return { result: null };
+	});
+	contentFailed.view.store.status = {};
+	contentFailed.view.state.flows = [ lightFlow ];
+	contentFailed.view.state.lastCount = 1;
+	const failedButton = findDetailButtons(contentFailed.view.build())[0];
+	failedButton.attrs.click({ currentTarget: failedButton });
+	await flushTasks();
+	assert.equal(contentFailed.uiState.dialogs.length, 1);
+	const failedText = textOf(contentFailed.uiState.dialogs[0].children);
+	assert.ok(failedText.indexOf('读取协议内容失败：协议内容暂不可用') >= 0);
+	assert.ok(failedText.indexOf('example.com') >= 0);
+	ok('协议内容读取失败时仍展示 flow 详情并提示原因');
+
+	const emptyTruncated = loadFlowsView(function(method) {
+		if (method === 'get_flow')
+			return { result: { flow: detailFlow } };
+		if (method === 'get_flow_content')
+			return { result: { protocol_content: [], protocol_content_truncated: true } };
+		return { result: null };
+	});
+	emptyTruncated.view.store.status = {};
+	emptyTruncated.view.state.flows = [ lightFlow ];
+	emptyTruncated.view.state.lastCount = 1;
+	const emptyButton = findDetailButtons(emptyTruncated.view.build())[0];
+	emptyButton.attrs.click({ currentTarget: emptyButton });
+	await flushTasks();
+	const emptyText = textOf(emptyTruncated.uiState.dialogs[0].children);
+	assert.ok(emptyText.indexOf('协议内容不完整：可能因采样预算、记录上限或插件异常被省略') >= 0);
+	ok('协议内容为空但已截断时仍提示内容不完整');
 })();
 
 console.log('\n全部通过：' + passed + ' 组检查');

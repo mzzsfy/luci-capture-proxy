@@ -27,6 +27,7 @@ import (
 	"github.com/mzzsfy/luci-capture-proxy/internal/metrics"
 	"github.com/mzzsfy/luci-capture-proxy/internal/nft"
 	"github.com/mzzsfy/luci-capture-proxy/internal/origdst"
+	"github.com/mzzsfy/luci-capture-proxy/internal/pluginregistry"
 	"github.com/mzzsfy/luci-capture-proxy/internal/proxy"
 	"github.com/mzzsfy/luci-capture-proxy/internal/system"
 )
@@ -265,12 +266,13 @@ func (m *Manager) Start() error {
 	}
 	state.excludes = excludes
 	m.proxy, err = proxy.NewServer(proxy.Options{
-		Admission:     m.admit,
-		LookupMapping: m.lookupMapping,
-		Flows:         m.flows,
-		Metrics:       m.metrics,
-		CA:            m.ca,
-		Now:           m.now,
+		Admission:       m.admit,
+		LookupMapping:   m.lookupMapping,
+		Flows:           m.flows,
+		Metrics:         m.metrics,
+		CA:              m.ca,
+		Now:             m.now,
+		ProtocolPlugins: pluginregistry.CaptureDefinitions(),
 		ResolveDestination: func(conn net.Conn) (netip.AddrPort, error) {
 			return m.tcpResolver.TCPSocket(conn)
 		},

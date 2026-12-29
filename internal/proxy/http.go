@@ -38,6 +38,7 @@ type flowDraft struct {
 	requestBody    *httpBodyReader
 	requestBytes   int64
 	upstream       string
+	capture        *protocolCapture
 }
 
 func (s *connSession) newFlowDraft(r *http.Request, host string, protocol flow.Protocol, decision config.RouteDecision) *flowDraft {
@@ -51,7 +52,7 @@ func (s *connSession) newFlowDraft(r *http.Request, host string, protocol flow.P
 	}
 	headers.Del("Proxy-Authorization")
 	headers.Del("Proxy-Connection")
-	return &flowDraft{
+	draft := &flowDraft{
 		protocol:       protocol,
 		host:           host,
 		method:         r.Method,
@@ -60,6 +61,8 @@ func (s *connSession) newFlowDraft(r *http.Request, host string, protocol flow.P
 		started:        s.now(),
 		decision:       decision,
 	}
+	draft.capture = s.newProtocolCapture()
+	return draft
 }
 
 func (s *connSession) finishFlow(
@@ -79,26 +82,29 @@ func (s *connSession) finishFlow(
 	if draft.requestBody != nil {
 		requestBytes, requestSample = draft.requestBody.stats()
 	}
+	protocolContent, protocolContentTruncated := draft.capture.finish()
 	record := flow.Flow{
-		DeviceMAC:          s.deviceMAC,
-		Protocol:           draft.protocol,
-		HostSource:         s.source,
-		Host:               draft.host,
-		Method:             draft.method,
-		Path:               draft.path,
-		Status:             status,
-		DurationMS:         completed.Sub(draft.started).Milliseconds(),
-		RequestBytes:       requestBytes,
-		ResponseBytes:      responseBytes,
-		RequestHeaders:     draft.requestHeaders,
-		ResponseHeaders:    cloneHeader(responseHeaders),
-		RequestBodySample:  requestSample,
-		ResponseBodySample: responseSample,
-		Upstream:           draft.upstream,
-		RouteID:            draft.decision.RouteID,
-		StartedAt:          draft.started,
-		CompletedAt:        completed,
-		Error:              errText,
+		DeviceMAC:                s.deviceMAC,
+		Protocol:                 draft.protocol,
+		HostSource:               s.source,
+		Host:                     draft.host,
+		Method:                   draft.method,
+		Path:                     draft.path,
+		Status:                   status,
+		DurationMS:               completed.Sub(draft.started).Milliseconds(),
+		RequestBytes:             requestBytes,
+		ResponseBytes:            responseBytes,
+		RequestHeaders:           draft.requestHeaders,
+		ResponseHeaders:          cloneHeader(responseHeaders),
+		RequestBodySample:        requestSample,
+		ResponseBodySample:       responseSample,
+		Upstream:                 draft.upstream,
+		RouteID:                  draft.decision.RouteID,
+		StartedAt:                draft.started,
+		CompletedAt:              completed,
+		Error:                    errText,
+		ProtocolContent:          protocolContent,
+		ProtocolContentTruncated: protocolContentTruncated,
 	}
 	if record.DurationMS < 0 {
 		record.DurationMS = 0
@@ -218,7 +224,8 @@ func (s *connSession) handleRequest(
 		http.Error(w, "upstream unavailable", http.StatusBadGateway)
 		return
 	}
-	transfer := copyHTTPResponse(w, response, policy, sampleLimit)
+	capture := s.openResponseCapture(draft, response)
+	transfer := copyHTTPResponse(w, response, policy, sampleLimit, capture)
 	if transfer.err != nil {
 		if draft != nil {
 			s.finishFlow(draft, response.StatusCode, response.Header, transfer.bytes, transfer.sample, transfer.err.Error())
@@ -346,6 +353,7 @@ func copyHTTPResponse(
 	response *http.Response,
 	measure bool,
 	sampleLimit int,
+	capture *captureFeed,
 ) responseTransfer {
 	copyResponseHeaders(w.Header(), response.Header)
 	if len(response.Trailer) > 0 {
@@ -374,6 +382,7 @@ func copyHTTPResponse(
 	for {
 		n, readErr := body.Read(buffer)
 		if n > 0 {
+			capture.Write(buffer[:n])
 			if _, writeErr := w.Write(buffer[:n]); writeErr != nil {
 				transfer.err = fmt.Errorf("写入客户端响应失败: %w", writeErr)
 				break
@@ -479,7 +488,8 @@ func (s *connSession) handleWebSocket(
 		return
 	}
 	if response.StatusCode != http.StatusSwitchingProtocols {
-		transfer := copyHTTPResponse(w, response, policy, sampleLimit)
+		capture := s.openResponseCapture(draft, response)
+		transfer := copyHTTPResponse(w, response, policy, sampleLimit, capture)
 		_ = response.Body.Close()
 		if draft != nil {
 			draft.upstream = upstreamName
@@ -520,12 +530,21 @@ func (s *connSession) handleWebSocket(
 		return
 	}
 	idle := time.Duration(limits.WebSocketIdleTimeout)
+	clientCapture, serverCapture := s.openWebSocketCapture(draft, response)
+	var clientSource io.Reader = clientRW.Reader
+	if clientCapture != nil {
+		clientSource = captureReader{source: clientSource, feed: clientCapture}
+	}
+	var upstreamSource io.Reader = upstreamReader
+	if serverCapture != nil {
+		upstreamSource = captureReader{source: upstreamSource, feed: serverCapture}
+	}
 	requestBytes, responseBytes := tunnelBidirectional(
 		s.ctx,
 		idle,
-		clientRW.Reader,
+		clientSource,
 		clientConn,
-		upstreamReader,
+		upstreamSource,
 		conn,
 	)
 	if draft != nil {

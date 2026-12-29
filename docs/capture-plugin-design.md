@@ -21,6 +21,7 @@
 - 支持 HTTP/1.1 与 HTTP/2 的捕获、流式转发和 flow 记录。
 - 支持按域名把上游连接交给 HTTP、HTTPS 或 SOCKS5 代理。
 - 支持按设备启用的 TLS 兼容插件，处理近期证书链和 CA 信任变化引发的 HTTPS 故障。
+- 支持编译期协议内容插件，只读解析 WebSocket 消息、SSE 事件等应用层内容，并把结构化记录写入 flow；后续可用同一扩展点加入自定义协议解析器。
 - 通过 LuCI 管理设备、策略、flows、上游代理、插件与证书。
 - 通过独立的只读 MCP 端点，让内网 AI 查询已捕获 flow 并分析对应请求；不提供写操作。
 
@@ -33,6 +34,7 @@
 - HTTP/2 明文（h2c）与 HTTP/2 Extended CONNECT（WebSocket over h2）。
 - 非 `proxy.capture_ports` 端口。
 - HTTP 请求/响应改写插件。
+- 协议内容改写、协议消息重放与压缩负载自动解压；协议内容插件只读观察，不改变转发字节。
 - MCP 写操作、脚本执行、配置/证书管理、resources、prompts 与 stdio 传输；MCP 不按设备或域名分权，也不提供 TLS 终止。
 - 证书 pinning 绕过、ECH 解密。
 - CA 在线轮换与匿名公开证书下载端点。
@@ -44,6 +46,7 @@
 - 客户端发送 ECH 时不做 MITM，原样直通。
 - 客户端解析器可能把 DNS TTL 钳制到自身最小值，服务端无法强制清除缓存。
 - 只有进入 MITM 的连接才能被 TLS 兼容插件处理；原始直通流量不受插件影响。
+- 协议内容插件同样只观察命中策略并进入 MITM 的 flow；原始直通流量不解析。插件解析失败、超过预算或被截断时，flow 内容不完整，但转发字节不受影响。
 
 ## 2. 术语
 
@@ -60,6 +63,8 @@
 | 上游路由 | 按域名选择直连或指定上游代理的规则 |
 | 编译期插件 | 以 Go package 形式实现、由 build tag 决定是否进入 manager 二进制的扩展 |
 | TLS 修复插件 | 在源站 TLS 校验阶段介入的编译期插件 |
+| 协议内容插件 | 只读解析命中策略流量的应用层内容、由 build tag 编入的编译期插件 |
+| 协议内容 | 协议内容插件按方向输出的结构化记录，存储在 flow 中，与请求/响应正文样本分开读取 |
 | 插件数据 | 带版本号、随包分发、由插件读取的只读数据文件 |
 | flow | 一条被记录的 HTTP 请求/响应；HTTP/2 下对应一个 stream |
 | MCP | Model Context Protocol；本项目的只读分析端点，只提供一个 `flows` 工具 |
@@ -84,7 +89,7 @@
 | `route_defaults.priority` | `0` | 设备作用域与域名明确度相同时的优先级；大者优先 |
 | `plugins.default_enabled` | `false` | 除 eMudhra 安全基线外的 TLS 修复插件默认不启用 |
 | `plugins.emudhra_guard.default_enabled` | `true` | 选中设备默认执行 eMudhra 平台封禁匹配 |
-| `flows.body_sample_max` | `64 KiB` | flow 请求/响应体采样上限；允许范围不超过 128 KiB |
+| `flows.body_sample_max` | `64 KiB` | flow 请求/响应体采样上限，同时作为每个 flow 的协议内容总数据预算；允许范围不超过 128 KiB |
 | `flows.retention` | `24h` | flows 保留期 |
 | `mcp.enabled` | `false` | 只读 MCP 端点开关 |
 | `mcp.listen` | `127.0.0.1:8787` | 只读 MCP 的 Streamable HTTP 监听；仅 IPv4 `host:port` |
@@ -127,7 +132,7 @@ nft（仅选中 MAC；IPv4 TCP HTTP/HTTPS、DNS、UDP 443）
 - 每设备 DNS：分配 fake IP，处理策略域名的特殊记录，其余转发到原始 DNS 上游。
 - 每设备透明代理：按监听端口识别设备；读取原始目的地址；分类、MITM、h2、原始直通、上游路由。
 - 上游适配器：直连、HTTP 代理、HTTPS 代理、SOCKS5 代理。
-- 插件装配层：Go build tag 决定编译进 manager 的插件集合；按设备启用，在源站 TLS 校验阶段生效。
+- 插件装配层：Go build tag 决定编译进 manager 的插件集合；TLS 修复插件按设备启用并在源站 TLS 校验阶段生效，协议内容插件编入后自动观察命中策略的流量。
 - 策略与配置存储：持久分区；flows 默认放易失分区。
 - CA 服务：根证书、叶子证书缓存、经认证的根证书下载。
 - 后台进程：manager（配置/数据面/RPC）与 guard（看护与清理）。
@@ -272,7 +277,7 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 
 - TLS ALPN 同时提供 `h2` 与 `http/1.1`；客户端支持 h2 时使用 h2，否则使用 HTTP/1.1。
 - 每个 h2 stream 独立作为一个 flow；同一连接内并发流按流处理，受每设备/全局 stream 与队列上限约束。
-- 请求/响应 body 流式转发，支持流控背压、trailers、gRPC、SSE；不整包缓存。
+- 请求/响应 body 流式转发，支持流控背压、trailers、gRPC、SSE；不整包缓存。编入 `protocol_sse` 时，对匹配的未压缩 `text/event-stream` 响应按事件只读解析；转发字节不变。
 - 以 HTTP/1.1 Upgrade 支持 `ws`（明文 HTTP）与 `wss`（TLS）；h2 Extended CONNECT 不在本版范围。
 - h2c（明文 HTTP/2）不在本版范围；服务端仅处理 TLS ALPN 协商出的 h2。
 
@@ -292,7 +297,8 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 ### 8.4 WebSocket（HTTP/1.1）
 
 - 支持 `ws`（明文 HTTP 端口）与 `wss`（TLS 端口），二者都通过 HTTP/1.1 `Upgrade`；带 Upgrade 的请求使用不进入普通池的独占 HTTP/1.1 连接，不复用 h2 连接，即使源站支持 h2；101 后永不归还，随客户端连接关闭。
-- 代理转发 `101 Switching Protocols`；升级完成后在客户端与源站的应用连接之间做双向字节隧道，TLS 或明文 TCP 对等处理；不解析 WebSocket 帧、不采样消息内容。flow 的 `protocol` 为 `websocket`（握手协议仍为 HTTP/1.1），记录握手头与累计字节；空闲超时使用 `limits.websocket_idle_timeout`，任一方向关闭或到达超时同时结束两侧。
+- 代理转发 `101 Switching Protocols`；升级完成后在客户端与源站的应用连接之间做双向字节隧道，TLS 或明文 TCP 对等处理，转发字节原样。flow 的 `protocol` 为 `websocket`（握手协议仍为 HTTP/1.1），记录握手头与累计字节；空闲超时使用 `limits.websocket_idle_timeout`，任一方向关闭或到达超时同时结束两侧。
+- 编入 `protocol_ws` 时，升级完成后解析器只读观察两个方向的帧流，按消息记录协议内容；未编入、`flows.body_sample_max` 为零或没有 flow 记录器时不解析。解析不修改帧或转发字节；协议内容在 flow 结束时写入。
 - h2 Extended CONNECT 不在本版范围（见 1.2）。
 
 ## 9. 自定义上游
@@ -356,24 +362,25 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 - 未终结的 h2 连接只按连接 SNI 路由，不能按流 authority 拆路由；这是保留原始字节的固有限制。
 - 路由规则变更只影响新连接。
 
-## 10. 插件体系与 TLS 修复插件
+## 10. 插件体系与官方插件
 
 ### 10.1 插件模型
 
 - 插件只用 Go 编写，是独立 Go package；通过 Go build tag 决定是否编译进 manager。不存在 JavaScript、脚本解释器、运行时源码编译、运行时加载 Go 代码、动态库或外部可执行插件。
-- 插件注册表在构建期确定：每个插件包提供构造函数与元数据，由带 build tag 的注册文件加入全局注册表。官方构建使用 `plugin_tls_aia`、`plugin_tls_emudhra` 两个 tag；仓库构建入口（`scripts/build-ipk.sh` 与直接 `go build`）、测试入口与 OpenWrt 包必须使用同一默认 tag 集合。自定义构建可用不同 tag 集合选择插件子集或加入第三方 Go 插件包。
-- 未编译进二进制的插件在状态接口、配置与 UI 中标记为不可用且不能启用；被禁用或剔除的插件不会保留占位实现。构建信息（tag 集合、插件 ID、版本、来源）在启动时生成并暴露。
-- 启用粒度为设备：每台设备独立选择启用哪些修复插件及其参数。eMudhra 过渡插件是选中设备的默认安全基线（`plugins.emudhra_guard.default_enabled`），可显式关闭并确认风险；AIA 等其余修复插件默认不启用（`plugins.default_enabled`），由设备显式开启。
-- 已实现钩子：
+- 插件注册表在构建期确定：每个插件包提供元数据与实现，由带 build tag 的注册文件加入全局注册表。官方构建使用 `plugin_tls_aia`、`plugin_tls_emudhra`、`plugin_protocol_ws`、`plugin_protocol_sse` 四个 tag；仓库构建入口（`scripts/build-ipk.sh` 与直接 `go build`）、测试入口与 OpenWrt 包必须使用同一默认 tag 集合。自定义构建可用不同 tag 集合选择插件子集或加入第三方 Go 插件包。
+- 未编译进二进制的插件在状态接口与 UI 中标记为不可用；TLS 修复插件同时不能启用，协议内容插件不参与采集。被禁用或剔除的插件不会保留占位实现。构建信息（tag 集合、插件 ID、版本、来源）在启动时生成并暴露。
+- 插件分为两类：TLS 修复插件在源站 TLS 校验阶段介入，按设备启用并可带参数；协议内容插件只读解析已捕获流量，由 build tag 编入后自动生效，没有设备级启停或配置。
+- TLS 修复插件的启用粒度为设备：每台设备独立选择启用哪些修复插件及其参数。eMudhra 过渡插件是选中设备的默认安全基线（`plugins.emudhra_guard.default_enabled`），可显式关闭并确认风险；AIA 等其余修复插件默认不启用（`plugins.default_enabled`），由设备显式开启。
+- TLS 修复已实现钩子：
   - 源站证书校验因缺链失败时提供额外中间证书；
   - 源站标准校验通过后附加约束或否决。
-- 标准证书校验由宿主执行，插件只能为校验提供额外中间证书、在标准校验通过后附加约束或否决，不能把标准校验失败直接改成成功。AIA 补链后必须重新执行标准校验。
-- 插件的网络访问只能通过宿主注入的受控出口执行，以复用当前连接的实际上游路径以及第 10.2 节的 SSRF、固定 IP 和 TLS 校验规则；插件不能另行创建绕过这些约束的网络客户端。
-- 插件只在策略命中、进入 MITM 的上游 TLS 连接上执行；原始直通流量不进入 TLS 决策钩子。
-- 连接建立时确定该设备启用的插件集合、参数与数据版本；一次握手内允许在源站校验过程中补充证书和缓存，但不允许失败后重试第二次客户端握手、换插件或自动改走原始直通。
-- 同一连接的插件集合按固定注册顺序执行；AIA 补链先于校验后的约束/否决决策；插件之间不依赖未定义的执行顺序，不做 A 失败后换 B 的重试。
+- TLS 修复插件的标准证书校验由宿主执行，插件只能为校验提供额外中间证书、在标准校验通过后附加约束或否决，不能把标准校验失败直接改成成功。AIA 补链后必须重新执行标准校验。
+- TLS 修复插件的网络访问只能通过宿主注入的受控出口执行，以复用当前连接的实际上游路径以及第 10.2 节的 SSRF、固定 IP 和 TLS 校验规则；插件不能另行创建绕过这些约束的网络客户端。
+- TLS 修复插件只在策略命中、进入 MITM 的上游 TLS 连接上执行；原始直通流量不进入 TLS 决策钩子。
+- 连接建立时确定该设备启用的 TLS 修复插件集合、参数与数据版本；一次握手内允许在源站校验过程中补充证书和缓存，但不允许失败后重试第二次客户端握手、换插件或自动改走原始直通。
+- 同一连接的 TLS 修复插件集合按固定注册顺序执行；AIA 补链先于校验后的约束/否决决策；插件之间不依赖未定义的执行顺序，不做 A 失败后换 B 的重试。
 - 修改设备插件配置或插件数据版本只影响随后建立的客户端连接；该连接的上游池与 TLS 会话不与其他连接共享；失败时返回明确错误并计数，不静默降级。
-- 插件数据（如 CA/SPKI 列表、版本号、来源）为带版本号的只读数据文件，随包更新；插件运行时不得联网更新代码或数据。UI 显示版本、来源与当前二进制是否包含该插件。
+- TLS 修复插件数据（如 CA/SPKI 列表、版本号、来源）为带版本号的只读数据文件，随包更新；插件运行时不得联网更新代码或数据。UI 显示版本、来源与当前二进制是否包含该插件。
 
 ### 10.2 AIA 补链插件
 
@@ -404,7 +411,31 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 - 兼容模式不用于“某个私有根不在系统信任库”或缺中间证书问题；此类情况使用额外信任锚或 AIA 补链。
 - 兼容模式为设备级插件下的域名级列表。
 
-### 10.4 Apple 平台 TLS 配置
+### 10.4 协议内容插件
+
+- 协议内容插件以独立 Go package 实现 `plugin.CapturePlugin` 契约：`OpenStream(CaptureMeta, CaptureLimits)` 根据流类型、协议、请求/响应头与额度决定是否创建解析流；`CaptureStream.Write` 增量接收原始字节；`Finish` 在流结束时返回 `CaptureRecord` 列表。宿主不内置特定协议的匹配或解析判断，但插件在记录额度为正、数据额度为零时仍须匹配并产出元数据记录。
+- 采集只在命中策略、进入 MITM 且启用 flow 记录时建立。HTTP 响应体按 `server_to_client` 方向投喂；WebSocket 解析流只在 `101` 升级成功后分别为 `client_to_server` 与 `server_to_client` 建立。`flows.body_sample_max` 为零、没有 flow 记录器或没有已编译插件时不采集；非策略流量与原始直通不采集。
+- 预算：每个 flow 的协议内容总数据预算为 `flows.body_sample_max`，总记录预算为 `plugin.MaxCaptureRecords`；WebSocket 的两个方向大致平分数据预算与记录预算。宿主再把所有方向、所有插件的记录汇总到同一全局预算：超过剩余字节的记录只保留前缀并标记 `truncated`，任一方向或全局达到记录上限即置 flow 的 `protocol_content_truncated`（无法确认是否还有后续记录）。插件在记录额度为正而数据额度为零时必须创建解析流并产出无数据负载的记录（标记记录截断）；只有记录额度不大于零时才能以额度不足拒绝匹配。宿主对元数据执行防御性上限：`Kind`、属性数量、属性键值长度与整个 flow 的属性总字节均有上限，超限内容被截断或省略并置 flow 截断。插件自身也必须按传入额度限流。
+- 协议内容预算与请求/响应正文样本预算数值相同但分别计数，互不扣减。flow 增加 `protocol_content` 与 `protocol_content_truncated`：`get_flow` 为控制 ubus 单条消息体积不返回数组，`get_flow_content` 单独返回；MCP `flows get` 投影为文本/二进制视图；LuCI Flows 详情展示方向、类型、插件、属性、内容与截断。
+- 只读与隔离：插件只收到转发字节的独立副本，不能改变转发内容或其他插件看到的字节；打开、写入或结束阶段的 panic 由宿主恢复并记 warning，后续插件与转发继续，缺失内容置 flow 截断。插件遇到非法流可停止解析该方向；流结束时未完成的消息或事件丢弃。插件不应自行发起网络请求或依赖外部可变状态。
+
+**官方 SSE 插件**
+
+- `protocol_sse`（tag `plugin_protocol_sse`）只匹配 HTTP 响应：`Content-Type` 必须是唯一的 `text/event-stream`（允许媒体类型参数，类型大小写不敏感），`Content-Encoding` 为空或 `identity`；压缩响应不解析。
+- 按事件流规则增量解析任意分块与 CR/LF/CRLF 行结尾，忽略流首 UTF-8 BOM；注释、`retry` 与未知字段忽略；多行 `data` 用换行连接；`event` 缺省为 `message`；`id` 跨事件持久、空 `id` 重置、含 NUL 的 `id` 不更新。每条完整事件输出 `kind=event` 记录，`text=true`，`data` 为连接后的内容，属性包含 `event` 与可选的 `id`；未完成尾部在结束时丢弃。字段与属性值按插件上限截断。
+
+**官方 WebSocket 插件**
+
+- `protocol_ws`（tag `plugin_protocol_ws`）匹配 WebSocket 两个方向的流，按 RFC 6455 增量解析帧头、7/16/64 位长度、掩码、扩展长度与任意分块边界；不要求按方向拒绝另一种掩码状态。
+- 支持分片消息与控制帧穿插；ping/pong 忽略；文本、二进制与关闭消息分别输出 `kind=text`、`binary`、`close`。关闭记录的 `data` 为 reason，`code` 属性在存在关闭码时给出；`Text` 标记文本候选，二进制与带压缩位的文本为 false。RSV1 只标记 `compressed` 属性，不自动解压；非法帧终止该方向解析，未完成消息不输出。
+
+**自定义协议扩展**
+
+- 新增协议解析器只需新增独立 Go package：实现 `CapturePlugin` 与 `CaptureStream`，提供稳定的 ID、名称、版本、描述与来源，在初始化时通过 `plugin.RegisterCapture` 注册，并在 `pluginregistry` 增加带自定义 build tag 的注册文件空白导入该包。`CaptureDefinitions` 会把已编译定义交给代理，宿主捕获循环、flow 存储、管理面、MCP 与 LuCI 不需要按协议改动。
+- 插件通过 `CaptureMeta` 与 `CaptureLimits` 判断是否匹配，并必须遵守额度；记录额度为正、数据额度为零时仍须匹配并保留记录元数据，只有记录额度不大于零时才可拒绝。从 `Write` 到 `Finish` 不得修改传入切片或声称未观察到的字节。新增构建 tag 选择使用同一构建期插件模型，不提供运行时加载。
+- 状态接口的 `protocol_plugins` 列出已编译定义；官方目录还登记未编译的官方项及其构建标签与不可用原因，供插件页展示。自定义插件若需要未编入时的提示，可扩展同一协议目录；否则只在已编入时出现。
+
+### 10.5 Apple 平台 TLS 配置
 
 若问题指 iOS/iPadOS 27 对管理、注册、配置安装、App 安装与软件更新等系统进程实施的更严格 TLS 要求，则需要独立的客户端 TLS profile 插件，而不是 AIA 补链插件：
 
@@ -432,15 +463,15 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 - 上游代理密码只写不读，RPC 只返回是否已设置，导出与日志默认剔除；eMudhra leaf SPKI pin 是公开校验值，属于配置并随 `get_config` 返回。
 - MCP 令牌只写入持久配置，管理面只返回 `token_set`；不以明文进入日志或状态。
 - `limits.flow_queue_size` 只影响启动时创建的异步 flow 队列，运行时保存该字段后需要重启 manager 才生效；flows 的保留期支持运行时更新。
-- flows 默认可丢弃；保留期与正文采样上限可配置。
+- flows 默认可丢弃；保留期与正文采样上限可配置，协议内容与正文样本同受保留期约束，协议内容另按 `flows.body_sample_max` 的数值使用独立的每 flow 总数据预算。
 
 ### 11.3 LuCI 页面
 
 - **概览**：捕获开关、nft 状态、设备监听、MITM/直通/h2/IP-SAN/ECH/QUIC 拒绝计数、上游代理失败、CA 指纹、风险提示。
 - **设备**：从 DHCP 租约/邻居表选择 MAC；策略域名；IP-SAN 开关；TLS 修复插件启用列表与参数；上游路由设备作用域；抓包开关；设备级抓包开关受全局总开关约束。
-- **Flows**：设备、协议（HTTP/1.1、h2、websocket）、host 来源（fake/SNI/Host/IP-SAN）、上游（直连或代理名）、方法、路径、状态、耗时、上下行字节、请求/响应头、采样正文；按设备/域名/时间/上游过滤。
+- **Flows**：设备、协议（HTTP/1.1、h2、websocket）、host 来源（fake/SNI/Host/IP-SAN）、上游（直连或代理名）、方法、路径、状态、耗时、上下行字节、请求/响应头、采样正文与协议内容；协议内容按方向、类型、插件、属性与截断提示展示；按设备/域名/时间/上游过滤。
 - **上游**：代理列表、域名路由、优先级、设备作用域、`fallback_direct`、测试连接；凭据掩码。
-- **插件**：当前二进制按 build tag 编译进来的插件列表、构建 tag、数据版本与默认值（含 eMudhra 默认安全基线）；未编译插件显示为不可用；设备可覆盖；每插件命中/失败计数。
+- **插件**：当前二进制按 build tag 编译进来的 TLS 修复插件列表、构建 tag、数据版本与默认值（含 eMudhra 默认安全基线）；未编译插件显示为不可用；设备可覆盖；每插件命中/失败计数。另有协议内容插件目录，显示构建可用性、构建 tag、描述与不可用原因；协议内容插件没有设备级开关或参数。
 - **设置**：LAN 接口、排除网段、端口基址、捕获端口协议声明、fake 池/参数、资源限制、flows 保留、MCP 启用/监听/令牌生成与运行状态/重启提示、CA 根证书下载与证书信息（经认证的 LuCI/rpcd）。
 - **诊断**：输入设备、目的地址/端口、SNI/Host、ALPN、ECH 标记，输出路径判定（fake/SNI/IP-SAN/原始直通）、命中的策略、启用的插件、选定的上游。
 
@@ -454,8 +485,9 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 
 - 传输：无状态 Streamable HTTP，仅 `POST /mcp` 与 JSON 响应，不提供 GET SSE；请求要求 JSON 媒体类型，非 POST 返回 405，未知路径返回 404。客户端 POST 必须带 `Accept: application/json, text/event-stream`，否则 SDK 返回 400。HTTP 超时与请求体上限在 `internal/mcp` 中以常量约束。
 - 认证：独立 `mcp.token` 通过 `Authorization: Bearer` 传入，常量时间比较；缺失、错误、关闭或监听配置不一致统一 401。令牌只写不读，长度与字符集由 `internal/config` 校验；令牌轮换和关闭立即生效，启用状态或监听地址变化后旧监听在重启前持续拒绝请求（即使配置改回原值），运行状态通过 `status.mcp` 暴露。
-- 工具面：仅一个只读、幂等工具 `flows`。`action=list` 复用 `Manager.ListFlows` 的过滤、归一化与上限，返回轻量摘要；`action=get` 复用 `Manager.GetFlow`，返回头部、路由与正文样本。MCP 层只负责 action、正文预算、时间格式与输出投影，不重复 flow 存储与业务校验。显式 `limit`、`body_bytes` 必须为正数。
+- 工具面：仅一个只读、幂等工具 `flows`。`action=list` 复用 `Manager.ListFlows` 的过滤、归一化与上限，返回轻量摘要；`action=get` 复用 `Manager.GetFlow`，返回头部、路由、正文样本与 `protocol_content` 数组。MCP 层只负责 action、正文预算、时间格式与输出投影，不重复 flow 存储与业务校验。显式 `limit`、`body_bytes` 必须为正数。
 - 正文：先按完整存储样本判定是否为压缩、有效 UTF-8 且控制字符符合阈值的文本，再按预算截断；压缩或二进制正文只报告类型、样本长度与截断标记，不返回 base64。`get` 支持 `body_bytes`，默认预算较小、可显式调大，最大不超过存储样本；存储样本本身受 `flows.body_sample_max` 限制。
+- 协议内容：`get` 始终返回 `protocol_content` 数组，每条内容把存储字节投影为与正文样本相同的文本/二进制视图，不返回 base64；协议记录文本标记为 false 或字段不符合文本阈值时按二进制报告。请求、响应各使用一份 `body_bytes` 预算，全部协议内容合计共用另一份预算，互不扣减；协议记录的数据字节数与 flow 级截断标记原样保留。
 - 访问控制：单个令牌可读取全部保留 flow；不按设备、域名或调用者分权。端点默认仅监听回环，不自动修改防火墙；直连内网时必须显式改监听地址并自行限制来源。HTTP 明文传输，不提供 TLS。
 
 ## 12. 安全、隐私与性能
@@ -466,7 +498,7 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 - IP-SAN 会先解密无 SNI 的连接才能得知 Host；仅对显式启用的设备生效，非策略请求也不记录但已被本地终结。
 - 原始直通不解密、不缓存 body、不执行插件。
 - ECH 不尝试降级或 MITM。
-- MCP 只读端点返回已捕获 flow 的头部与正文样本；持有令牌即等于读取保留期内全部策略命中请求，不按设备或域名隔离。默认关闭且仅监听回环，启用前应确认内网信任边界。
+- MCP 只读端点返回已捕获 flow 的头部、正文样本与协议内容；持有令牌即等于读取保留期内全部策略命中请求，不按设备或域名隔离。默认关闭且仅监听回环，启用前应确认内网信任边界。
 
 ### 12.2 安全约束
 
@@ -477,6 +509,7 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 - 上游代理默认不回退直连，凭据不回显；HTTPS 代理证书默认校验。
 - MCP 令牌只写不回显、常量时间比较；缺失、错误、关闭或监听配置不一致统一 401。令牌轮换和关闭立即生效，旧监听释放或地址切换需要重启。
 - MCP 端点不提供 TLS，Bearer 与捕获内容在 LAN 上以明文传输；直连内网时只允许可信来源访问并设置防火墙限制，禁止暴露到公网。
+- 协议内容插件只读采样、不能改写转发；插件 panic 被隔离，预算耗尽或记录上限只造成 flow 内容截断。
 - 不包含遥测、远程更新代码或时间炸弹。
 - 仅操作自有 nft 表；不 flush 其他防火墙规则，不删除其他 conntrack。
 
@@ -603,14 +636,14 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 
 - Given 策略包含 `example.com`，客户端在明文 HTTP 端口通过 HTTP/1.1 `Upgrade` 发起 `ws`
 - When 源站返回 `101 Switching Protocols`
-- Then 明文应用连接之间双向透传字节，不解析帧、不采样内容；flow 的 `protocol` 为 `websocket`
+- Then 明文应用连接之间双向透传字节，转发内容不变；flow 的 `protocol` 为 `websocket`
 - And 该请求使用独立的 HTTP/1.1 上游连接，不复用 h2，即使源站支持 h2
 
 ### 场景：WebSocket（wss）
 
 - Given 策略包含 `example.com`，客户端在 TLS 端口以 ALPN `http/1.1` 通过 `Upgrade` 发起 `wss`
 - When 源站返回 `101 Switching Protocols`
-- Then 客户端与源站的 TLS 应用连接之间双向透传字节，不解析帧、不采样内容；flow 的 `protocol` 为 `websocket`
+- Then 客户端与源站的 TLS 应用连接之间双向透传字节，转发内容不变；flow 的 `protocol` 为 `websocket`
 - And 该请求使用独立的 HTTP/1.1 上游连接，不复用 h2，即使源站支持 h2
 
 ### 场景：WebSocket 上游连接不复用
@@ -619,6 +652,42 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 - When 设备以新的客户端连接请求同一 authority 的普通 HTTP/1.1
 - Then 不复用已升级连接，建立新的上游连接
 - And 已升级连接随原客户端连接关闭
+
+### 场景：WebSocket 协议内容
+
+- Given 构建编入 `protocol_ws` 且 `flows.body_sample_max` 大于零，设备策略包含 `example.com`
+- When 客户端与源站完成升级并双向发送文本、二进制、分片消息与控制帧，其中一条文本带压缩位
+- Then 转发字节不变；flow 的 `protocol_content` 包含两个方向的消息记录
+- And 文本与二进制分别使用 `kind=text`、`binary`，分片合并为一条，ping/pong 不产生记录，关闭记录带 `code` 与 reason
+- And 带压缩位的消息标记 `compressed` 且不自动解压；未编入插件或无预算时 flow 不产生协议内容
+
+### 场景：WebSocket 升级被非 101 响应拒绝
+
+- Given 构建编入响应协议插件，设备通过带升级头的请求访问策略域名
+- When 源站返回普通 HTTP 响应且响应体匹配 HTTP 响应插件
+- Then 响应字节原样转发，flow 仍按 WebSocket 协议记录，响应体按 `server_to_client` 交给 HTTP 响应插件
+
+### 场景：SSE 协议内容
+
+- Given 构建编入 `protocol_sse` 且 `flows.body_sample_max` 大于零，对策略内的 HTTP/1.1 或 h2 请求返回未压缩 `text/event-stream`
+- When 源站分块发送包含多行 `data`、`event`、`id`、注释和跨块字符的 SSE 事件
+- Then flow 记录每个完整事件，未完成尾部不记录；转发字节不变
+- And `event` 缺省为 `message`，`id` 按事件继承与重置；压缩响应不解析
+
+### 场景：协议内容预算与插件隔离
+
+- Given 多个协议内容插件或 WebSocket 双向流同时产生记录，且某插件在打开、写入或结束阶段 panic
+- When flow 结束
+- Then panic 被记录且不影响转发，其他插件内容按预算保留，缺失内容的 flow 标记截断
+- And 数据预算耗尽时记录只保留前缀并标记记录与 flow 截断；任一方向或全局记录达到上限时标记 flow 截断；零数据额度方向仍保留记录元数据
+- And 内容种类、属性数量、属性键值长度或 flow 属性总字节超限时截断或省略并标记 flow 截断
+
+### 场景：自定义协议内容插件
+
+- Given 新增独立 Go 包实现 `CapturePlugin`，并通过自定义 build tag 的注册文件编入 manager
+- When 构建启动并捕获命中策略的对应流
+- Then 该插件自动收到流副本并写入 flow，无需修改捕获循环、flow、RPC、MCP 或 LuCI
+- And 未编入该 tag 时构建不含该解析器，也不存在运行时加载或设备级开关
 
 ### 场景：上游连接不跨客户端连接复用
 
@@ -821,9 +890,9 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 - HTTP/1.1 与 HTTP/2（客户端和上游）、每流 flow。
 - HTTP/1.1 WebSocket（ws/wss）。
 - HTTP、HTTPS、SOCKS5 上游代理与域名路由；代理失败默认不回退。
-- Go 编译期插件体系：Go build tag 选择插件集合；TLS 修复插件包含 eMudhra 过渡（官方构建默认安全基线）与 AIA 补链；按设备启用/关闭、握手一次生效。
+- Go 编译期插件体系：Go build tag 选择插件集合；TLS 修复插件包含 eMudhra 过渡（官方构建默认安全基线）与 AIA 补链，按设备启用/关闭；协议内容插件包含 WebSocket 双向解析与 SSE 事件解析，编入后只读自动生效。
 - 单个持久 CA 根与叶子证书缓存；不提供 CA 在线轮换。
-- 只读 MCP 端点：单个 `flows` 工具提供 list/get，Bearer 令牌、默认回环监听、正文文本预算；不提供写操作、resources、prompts、stdio 或按设备分权。
+- 只读 MCP 端点：单个 `flows` 工具提供 list/get，Bearer 令牌、默认回环监听、正文与协议内容文本预算；不提供写操作、resources、prompts、stdio 或按设备分权。
 - LuCI 管理页、CA、flows、guard、nft、验收测试。
 
 ### 14.2 后续阶段
@@ -834,6 +903,7 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 - 额外信任锚管理、凭证/代理健康检查增强。
 - CA 在线轮换与匿名公开证书端点。
 - 第三方插件的独立分发、版本约束、构建矩阵与插件数据更新机制。
+- 更多应用层协议解析插件（如 gRPC 等）及其可选构建组合。
 - 为设备/域名选择客户端 TLS profile、由插件声明域名绕过 MITM 的钩子。
 - 原始直通零拷贝/`splice`、h2 stream 总响应超时、AIA PKCS#7 证书容器、可配置的叶子证书参数。
 
@@ -852,17 +922,21 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 - eMudhra 随包数据不是 Microsoft 公告全部移除根的完整清单，只覆盖能核验 PEM 且在 Mozilla/OpenWrt 信任路径中的根，不含 AAA Certificate Services 交叉根，运行时不联网更新；具体见 10.3。
 - 设置页不暴露叶子证书参数；根证书与叶子证书有效期、缓存规模使用内置常量。CA 仍只支持根证书下载与本地生成，不提供在线轮换。
 - 原始直通使用用户态缓冲拷贝，未实现零拷贝/`splice`；h2 stream 随客户端取消或连接关闭而结束，不设总响应超时。
-- 当前插件钩子只有补链与校验后约束；客户端 TLS profile 与插件声明绕过 MITM 未实现。AIA 只接受 PEM/DER 证书容器，不支持 PKCS#7 `SignedData`，遇到时拒绝补链并保留校验失败。
+- TLS 修复插件钩子只覆盖补链与校验后约束；客户端 TLS profile 与插件声明绕过 MITM 未实现。AIA 只接受 PEM/DER 证书容器，不支持 PKCS#7 `SignedData`，遇到时拒绝补链并保留校验失败。
+- 协议内容插件复用 `plugin.CapturePlugin` 契约与独立注册表，复用 `flows.body_sample_max` 作为每个 flow 的协议内容总数据预算，并使用 `plugin.MaxCaptureRecords` 作为记录上限；WebSocket 的两个方向大致平分数据与记录预算。协议内容预算与请求/响应正文样本预算分别计数。宿主另对 `Kind`、属性数量、属性键值长度与 flow 属性总字节设上限，共同约束 `get_flow_content` 的 ubus 响应体积。
+- 官方协议内容插件为 `protocol_ws`（`plugin_protocol_ws`）与 `protocol_sse`（`plugin_protocol_sse`）。插件只读观察、不能改写转发；打开、写入、结束阶段 panic 被恢复并记 warning；宿主对多插件、多方向汇总执行数据与记录上限。SSE 只接受未压缩且 `Content-Type` 唯一的 `text/event-stream` 响应；WebSocket 压缩负载只标记、不自动解压。
+- flow 新增 `protocol_content` 与 `protocol_content_truncated`。为保持最大配置下的 ubus 单条消息体积，`get_flow` 剥离 `protocol_content`，`get_flow_content` 单独返回内容数组与截断标记；LuCI Flow 详情联合读取两者，MCP `flows get` 始终返回协议内容视图。协议内容视图复用正文样本的文本/二进制判定与截断语义，不返回 base64，`body_bytes` 对协议内容全部记录合计一份预算。插件打开、写入、结束异常均置 flow 截断；非 `101` 的 WebSocket 升级响应按 HTTP 响应交由响应插件处理。
+- 协议内容插件通过状态接口 `protocol_plugins` 暴露编译可用性；官方目录登记未编译项及构建标签，自定义插件至少以已编译定义出现。插件页显示协议内容插件表，并说明其没有设备级开关；协议内容不进入设备插件启用列表。
 - 审计日志只覆盖配置应用；flows 清理、上游测试等辅助操作不写审计日志。
 - DNS TCP 监听默认每设备最多并发 64 个连接、空闲 30 秒、单连接最长 10 分钟；当前不暴露为配置项，超限或超时关闭并释放资源。
 - 心跳周期写入失败时 manager 通过致命通道上报，命令行入口随即停止并清理；guard 仍只按心跳新鲜度清理，不以 `ManagerPID` 存活作为前置条件，避免心跳停摆后无法清理。
 - 配置应用在 fake 映射事务持有 Catalog 锁期间执行 nft 应用；最坏情况下约在 nft 操作超时时间内阻塞该设备的 DNS 映射查询与租约更新，当前未解耦。
-- 仓库测试入口为 `scripts/test.sh`，默认带官方 build tags；`GO_TAGS="" sh scripts/test.sh` 覆盖无插件构建。
+- 仓库测试入口为 `scripts/test.sh`，默认带四个官方 build tags；`GO_TAGS="" sh scripts/test.sh` 覆盖无插件构建。
 - MCP 使用官方 Go SDK，版本固定在仍支持 Go 1.23 的 v1.3.1；采用无状态 Streamable HTTP 与 JSON 响应，不自行实现协议。
 - MCP 监听在 manager 启动时按配置创建；启用状态与监听地址变化需要重启。令牌轮换和关闭通过访问快照立即生效，`status.mcp` 报告实际监听、最近错误与 `restart_required`。MCP 绑定失败只影响 MCP。
-- MCP 仅提供只读 `flows` 工具的 list/get；查询复用 `Manager.ListFlows`/`Manager.GetFlow`。正文只返回可读文本，压缩与二进制仅报告元数据，不输出 base64；默认预算与列表默认值由 `internal/mcp` 常量约束。
+- MCP 仅提供只读 `flows` 工具的 list/get；查询复用 `Manager.ListFlows`/`Manager.GetFlow`。正文与协议内容只返回可读文本，压缩或二进制仅报告元数据，不输出 base64；`body_bytes` 对请求、响应各一份预算，对协议内容全部记录合计一份预算；默认预算与列表默认值由 `internal/mcp` 常量约束。
 - MCP 令牌只写不读，请求鉴权失败统一 401；单个令牌可读全部保留 flow，不按设备或域名分权，端点不提供 TLS。
-- Flows 页列表通过不含 headers 与正文样本的轻量 `list_flows` 读取，进入详情时再用 `get_flow` 按 ID 获取完整记录；列表对长文本摘要截断且分页上限与默认值一致，配置校验限制头部、正文采样上限与上游名称长度，使最大允许配置下的完整详情仍低于 ubus 单条消息上限。
+- Flows 页列表通过不含 headers、正文样本与协议内容的轻量 `list_flows` 读取，进入详情时联合 `get_flow` 与 `get_flow_content`；列表对长文本摘要截断且分页上限与默认值一致，配置校验限制头部、正文采样上限与上游名称长度；最大允许配置下的 `get_flow` 与 `get_flow_content` 各自低于 ubus 单条消息上限。
 - flow 详情按 ID 扫描全表并解码完整记录，列表摘要同样解码完整记录后再裁剪字段；大记录集下的列表与详情延迟随保留集线性增长，当前未建立独立索引或摘要分桶。
 - flow 错误摘要写入时按 `flow.MaxErrorBytes` 截断；`get_flow` 的其余文本字段受请求读取上限、SNI 上限与配置上限约束。
 - 捕获排除项在 Start/Apply 时推导，并由 reaper 周期重读接口；运行期接口变化后先成功刷新 nft 再替换运行时排除项，接口读取失败保留上一次成功排除项并限频 warning。
@@ -874,6 +948,8 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 
 - [MCP Go SDK](https://github.com/modelcontextprotocol/go-sdk)
 - [Model Context Protocol](https://modelcontextprotocol.io/)
+- [WHATWG HTML：Server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html)
+- [RFC 6455：The WebSocket Protocol](https://www.rfc-editor.org/rfc/rfc6455)
 - [Chrome 安全公告：eMudhra 中间 CA 事件](https://blog.google/security/protecting-chrome-and-android-users-from-compromised-emudhra-intermediate-ca-certificates/)
 - [Apple iOS 27.4 Beta 发布说明](https://developer.apple.com/documentation/ios-ipados-release-notes/ios-ipados-27_4-release-notes)
 - [Apple：准备满足更严格网络安全的网络环境](https://support.apple.com/en-us/126655)

@@ -59,6 +59,11 @@ type pluginStatus struct {
 	Failures       int64  `json:"failures"`
 }
 
+type protocolPluginStatus struct {
+	pluginregistry.CaptureInfo
+	Reason string `json:"reason,omitempty"`
+}
+
 type riskStatus struct {
 	Level     string `json:"level"`
 	Code      string `json:"code"`
@@ -167,6 +172,15 @@ func (m *Manager) Status(ctx context.Context) (*Status, error) {
 			Failures:       failures,
 		})
 	}
+	protocolCatalog := pluginregistry.CaptureCatalog()
+	status.ProtocolPlugins = make([]protocolPluginStatus, 0, len(protocolCatalog))
+	for _, info := range protocolCatalog {
+		item := protocolPluginStatus{CaptureInfo: info}
+		if !info.Available {
+			item.Reason = pluginUnavailableReason(info.BuildTag)
+		}
+		status.ProtocolPlugins = append(status.ProtocolPlugins, item)
+	}
 	for _, risk := range m.configurationRisks(cfg) {
 		status.Risks = append(status.Risks, risk.riskStatus)
 	}
@@ -255,24 +269,25 @@ func (m *Manager) logConfigurationRisks(cfg config.Config, trigger string) {
 
 // Status 是 /status 的响应模型。
 type Status struct {
-	Version        string           `json:"version"`
-	Revision       uint64           `json:"revision"`
-	CaptureEnabled bool             `json:"capture_enabled"`
-	BuildTags      []string         `json:"build_tags"`
-	ListenAddress  string           `json:"listen_address"`
-	LANInterface   string           `json:"lan_interface"`
-	CA             caStatus         `json:"ca"`
-	NFT            nftStatus        `json:"nft"`
-	Listeners      int              `json:"listeners"`
-	MappingCount   int              `json:"mapping_count"`
-	LeaseCount     int              `json:"lease_count"`
-	Devices        []deviceStatus   `json:"devices"`
-	Plugins        []pluginStatus   `json:"plugins"`
-	Risks          []riskStatus     `json:"risks"`
-	Metrics        map[string]int64 `json:"metrics"`
-	Connections    connectionStatus `json:"connections"`
-	MCP            mcpStatus        `json:"mcp"`
-	LastApply      lastApplyInfo    `json:"last_apply"`
+	Version         string                 `json:"version"`
+	Revision        uint64                 `json:"revision"`
+	CaptureEnabled  bool                   `json:"capture_enabled"`
+	BuildTags       []string               `json:"build_tags"`
+	ListenAddress   string                 `json:"listen_address"`
+	LANInterface    string                 `json:"lan_interface"`
+	CA              caStatus               `json:"ca"`
+	NFT             nftStatus              `json:"nft"`
+	Listeners       int                    `json:"listeners"`
+	MappingCount    int                    `json:"mapping_count"`
+	LeaseCount      int                    `json:"lease_count"`
+	Devices         []deviceStatus         `json:"devices"`
+	Plugins         []pluginStatus         `json:"plugins"`
+	ProtocolPlugins []protocolPluginStatus `json:"protocol_plugins"`
+	Risks           []riskStatus           `json:"risks"`
+	Metrics         map[string]int64       `json:"metrics"`
+	Connections     connectionStatus       `json:"connections"`
+	MCP             mcpStatus              `json:"mcp"`
+	LastApply       lastApplyInfo          `json:"last_apply"`
 }
 
 type mcpStatus struct {

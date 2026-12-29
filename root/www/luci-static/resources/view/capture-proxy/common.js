@@ -13,6 +13,7 @@ var RPC_SPEC = {
 	apply_config: [ 'expected_revision', 'config', 'risk_acknowledged' ],
 	list_flows: [ 'device_mac', 'host', 'upstream', 'since', 'until', 'offset', 'limit' ],
 	get_flow: [ 'id' ],
+	get_flow_content: [ 'id' ],
 	clear_flows: [],
 	ca_cert: [],
 	diagnose: [ 'device_mac', 'destination_ip', 'port', 'sni', 'host', 'method', 'alpn', 'ech' ],

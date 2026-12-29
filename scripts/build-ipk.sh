@@ -9,7 +9,7 @@ RELEASE=${RELEASE:-1}
 ARCH=x86_64
 GOOS_TARGET=linux
 GOARCH_TARGET=amd64
-DEFAULT_GO_TAGS="plugin_tls_aia plugin_tls_emudhra"
+DEFAULT_GO_TAGS="plugin_tls_aia plugin_tls_emudhra plugin_protocol_ws plugin_protocol_sse"
 
 if [ -z "${GO_TAGS+x}" ]; then
 	GO_TAGS="$DEFAULT_GO_TAGS"

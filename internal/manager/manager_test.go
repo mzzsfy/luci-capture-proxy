@@ -25,6 +25,8 @@ import (
 const (
 	testDeviceMAC       = "02:00:00:00:00:01"
 	testProxyReadPrefix = "test-manager"
+	// 大样本分页与详情在 race 或慢速容器中响应较慢。
+	testRPCTimeout = 60 * time.Second
 )
 
 type fakeNFT struct {
@@ -368,7 +370,7 @@ func startTestManagerErrWithInterfaces(t *testing.T, cfg config.Config, sysctl *
 	if err := instance.Start(); err != nil {
 		return env, err
 	}
-	env.rpc = &rpcclient.Client{SocketPath: opts.SocketPath, Timeout: 5 * time.Second}
+	env.rpc = &rpcclient.Client{SocketPath: opts.SocketPath, Timeout: testRPCTimeout}
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()

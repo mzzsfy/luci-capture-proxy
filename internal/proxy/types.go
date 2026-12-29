@@ -13,6 +13,7 @@ import (
 	"github.com/mzzsfy/luci-capture-proxy/internal/config"
 	"github.com/mzzsfy/luci-capture-proxy/internal/flow"
 	"github.com/mzzsfy/luci-capture-proxy/internal/metrics"
+	"github.com/mzzsfy/luci-capture-proxy/internal/plugin"
 )
 
 // AIAFetch 是 TLS 插件在宿主约束下获取 AIA 数据的唯一网络入口。
@@ -56,4 +57,6 @@ type Options struct {
 	Now                func() time.Time
 	ResolveDestination func(net.Conn) (netip.AddrPort, error)
 	Logger             *slog.Logger
+	// ProtocolPlugins 是编入二进制的协议内容插件；只读观察命中策略的流量。
+	ProtocolPlugins []plugin.CaptureDefinition
 }

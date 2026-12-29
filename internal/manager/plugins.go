@@ -104,11 +104,7 @@ func loadPluginCatalog(dataDir string) (*pluginCatalog, error) {
 		}
 		switch {
 		case !info.Available:
-			if info.BuildTag == "" {
-				entry.reason = "当前二进制未编译该插件"
-			} else {
-				entry.reason = fmt.Sprintf("当前二进制未编译该插件（需要 build tag %s）", info.BuildTag)
-			}
+			entry.reason = pluginUnavailableReason(info.BuildTag)
 		case !entry.hasDef:
 			entry.info.Available = false
 			entry.reason = "缺少插件定义"
@@ -123,6 +119,13 @@ func loadPluginCatalog(dataDir string) (*pluginCatalog, error) {
 	}
 	sort.Strings(catalog.ids)
 	return catalog, nil
+}
+
+func pluginUnavailableReason(buildTag string) string {
+	if buildTag == "" {
+		return "当前二进制未编译该插件"
+	}
+	return fmt.Sprintf("当前二进制未编译该插件（需要 build tag %s）", buildTag)
 }
 
 func readPluginDataMeta(path string) (pluginDataMeta, error) {

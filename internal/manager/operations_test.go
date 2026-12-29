@@ -13,14 +13,16 @@ import (
 
 	"github.com/mzzsfy/luci-capture-proxy/internal/config"
 	"github.com/mzzsfy/luci-capture-proxy/internal/flow"
+	"github.com/mzzsfy/luci-capture-proxy/internal/plugin"
 )
 
 const (
 	flowAPISampleBytes      = 64 << 10
 	flowAPIHeaderValueBytes = 1 << 10
-	flowAPIWaitTimeout      = 10 * time.Second
-	flowAPIWaitInterval     = 10 * time.Millisecond
-	ubusMessageLimit        = 1 << 20
+	// 大样本 flow 在 race 或慢速容器中入库需要更长的等待窗口。
+	flowAPIWaitTimeout  = 30 * time.Second
+	flowAPIWaitInterval = 10 * time.Millisecond
+	ubusMessageLimit    = 1 << 20
 )
 
 var flowAPISummaryKeys = []string{
@@ -35,6 +37,11 @@ type flowAPIListResult struct {
 
 type flowAPIGetResult struct {
 	Flow flow.Flow `json:"flow"`
+}
+
+type flowAPIContentResult struct {
+	ProtocolContent          []flow.ProtocolContent `json:"protocol_content"`
+	ProtocolContentTruncated bool                   `json:"protocol_content_truncated"`
 }
 
 func flowAPITestFlow(id string, startedAt time.Time) flow.Flow {
@@ -226,6 +233,16 @@ func TestManager_GetFlow_ReturnsFullFlowAndErrors(t *testing.T) {
 	want.ResponseHeaders = http.Header{"Content-Type": {"application/json"}}
 	want.RequestBodySample = bytes.Repeat([]byte("r"), flowAPISampleBytes)
 	want.ResponseBodySample = bytes.Repeat([]byte("s"), flowAPISampleBytes)
+	want.ProtocolContent = []flow.ProtocolContent{{
+		Plugin:     "protocol_sse",
+		Direction:  flow.ContentServerToClient,
+		Kind:       "event",
+		Text:       true,
+		Attributes: map[string]string{"event": "message", "id": "7"},
+		Data:       []byte("hello"),
+		DataBytes:  5,
+	}}
+	want.ProtocolContentTruncated = true
 	flowAPIRecord(t, store, want)
 	flowAPIWaitCount(t, env, 1)
 
@@ -239,8 +256,24 @@ func TestManager_GetFlow_ReturnsFullFlowAndErrors(t *testing.T) {
 	}
 	got.StartedAt, want.StartedAt = time.Time{}, time.Time{}
 	got.CompletedAt, want.CompletedAt = time.Time{}, time.Time{}
+	contentWant := want
+	if len(got.ProtocolContent) != 0 {
+		t.Fatalf("get_flow 不应携带协议内容: %+v", got.ProtocolContent)
+	}
+	want.ProtocolContent = nil
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("完整 flow 不一致:\n got = %+v\nwant = %+v", got, want)
+	}
+
+	content, rpcErr, code := callRPC[flowAPIContentResult](t, env.rpc, "get_flow_content", map[string]string{"id": want.ID})
+	if rpcErr != nil || code != http.StatusOK {
+		t.Fatalf("get_flow_content code=%d err=%+v", code, rpcErr)
+	}
+	if !reflect.DeepEqual(content.ProtocolContent, contentWant.ProtocolContent) ||
+		content.ProtocolContentTruncated != contentWant.ProtocolContentTruncated {
+		t.Fatalf("协议内容不一致:\n got = %+v\ntruncated = %v\nwant = %+v\ntruncated = %v",
+			content.ProtocolContent, content.ProtocolContentTruncated,
+			contentWant.ProtocolContent, contentWant.ProtocolContentTruncated)
 	}
 
 	_, rpcErr, code = callRPC[flowAPIGetResult](t, env.rpc, "get_flow", map[string]string{"id": "missing-id"})
@@ -281,6 +314,15 @@ func TestManager_GetFlow_MaximumDetailStaysWithinUbusMessageLimit(t *testing.T) 
 	f.Path = strings.Repeat("<", config.MaxSNIReadLimit)
 	f.Upstream = strings.Repeat("<", config.MaxUpstreamNameBytes)
 	f.Error = strings.Repeat("<", flow.MaxErrorBytes)
+	f.ProtocolContent = []flow.ProtocolContent{{
+		Plugin:    "protocol_sse",
+		Direction: flow.ContentServerToClient,
+		Kind:      "event",
+		Text:      true,
+		Data:      bytes.Repeat([]byte("c"), config.MaxBodySampleMax),
+		DataBytes: int64(config.MaxBodySampleMax),
+	}}
+	f.ProtocolContentTruncated = true
 	flowAPIRecord(t, store, f)
 	flowAPIWaitCount(t, env, 1)
 
@@ -306,6 +348,78 @@ func TestManager_GetFlow_MaximumDetailStaysWithinUbusMessageLimit(t *testing.T) 
 			len(got.Flow.RequestBodySample), len(got.Flow.ResponseBodySample),
 			len(got.Flow.RequestHeaders.Get("X-Large")), len(got.Flow.ResponseHeaders.Get("X-Large")),
 			len(got.Flow.Error))
+	}
+	if len(got.Flow.ProtocolContent) != 0 {
+		t.Fatalf("get_flow 最大详情不应携带协议内容: %d 条", len(got.Flow.ProtocolContent))
+	}
+	contentRaw, rpcErr, code := callRPC[json.RawMessage](t, env.rpc, "get_flow_content", map[string]string{"id": f.ID})
+	if rpcErr != nil || code != http.StatusOK {
+		t.Fatalf("get_flow_content code=%d err=%+v", code, rpcErr)
+	}
+	if len(contentRaw) >= ubusMessageLimit {
+		t.Fatalf("最大协议内容响应大小 = %d, want < %d", len(contentRaw), ubusMessageLimit)
+	}
+	var content flowAPIContentResult
+	if err := json.Unmarshal(contentRaw, &content); err != nil {
+		t.Fatalf("解析 get_flow_content 响应: %v", err)
+	}
+	if len(content.ProtocolContent) != 1 ||
+		len(content.ProtocolContent[0].Data) != config.MaxBodySampleMax ||
+		!content.ProtocolContentTruncated {
+		t.Fatalf("最大协议内容不完整: 条数=%d 数据=%d 截断=%v",
+			len(content.ProtocolContent), len(content.ProtocolContent[0].Data), content.ProtocolContentTruncated)
+	}
+}
+
+func TestManager_GetFlowContent_WorstCaseMetadataStaysWithinUbusMessageLimit(t *testing.T) {
+	cfg := testBaseConfig(t)
+	cfg.Flows.BodySampleMax = config.MaxBodySampleMax
+	env := startTestManager(t, cfg)
+	store := env.m.flowStore()
+	if store == nil {
+		t.Fatal("flow 存储未就绪")
+	}
+	f := flowAPITestFlow("flow-max-content-metadata", time.Now().Add(-time.Minute).UTC())
+	records := make([]flow.ProtocolContent, 0, plugin.MaxCaptureRecords)
+	dataPerRecord := config.MaxBodySampleMax / plugin.MaxCaptureRecords
+	attributeValue := strings.Repeat("\u0001", plugin.MaxCaptureAttributeValueBytes-1)
+	for index := 0; index < plugin.MaxCaptureRecords; index++ {
+		content := flow.ProtocolContent{
+			Plugin:    "protocol_sse",
+			Direction: flow.ContentServerToClient,
+			Kind:      strings.Repeat("\u0001", plugin.MaxCaptureKindBytes),
+			Text:      true,
+			Data:      bytes.Repeat([]byte{'a'}, dataPerRecord),
+			DataBytes: int64(dataPerRecord),
+		}
+		if index < plugin.MaxCaptureMetadataBytes/(plugin.MaxCaptureAttributeValueBytes+1) {
+			content.Attributes = map[string]string{"a": attributeValue}
+		}
+		records = append(records, content)
+	}
+	f.ProtocolContent = records
+	f.ProtocolContentTruncated = true
+	flowAPIRecord(t, store, f)
+	flowAPIWaitCount(t, env, 1)
+
+	// When 读取达到宿主数据、记录与属性上限的协议内容
+	raw, rpcErr, code := callRPC[json.RawMessage](t, env.rpc, "get_flow_content", map[string]string{"id": f.ID})
+
+	// Then 响应仍低于 ubus 单条消息上限
+	if rpcErr != nil || code != http.StatusOK {
+		t.Fatalf("get_flow_content code=%d err=%+v", code, rpcErr)
+	}
+	if len(raw) >= ubusMessageLimit {
+		t.Fatalf("最坏协议内容响应大小 = %d, want < %d", len(raw), ubusMessageLimit)
+	}
+	t.Logf("最坏协议内容响应 %d 字节", len(raw))
+	var content flowAPIContentResult
+	if err := json.Unmarshal(raw, &content); err != nil {
+		t.Fatalf("解析 get_flow_content 响应: %v", err)
+	}
+	if len(content.ProtocolContent) != plugin.MaxCaptureRecords || len(content.ProtocolContent[0].Data) != dataPerRecord {
+		t.Fatalf("协议内容条数或数据长度异常: 条数=%d 数据=%d",
+			len(content.ProtocolContent), len(content.ProtocolContent[0].Data))
 	}
 }
 

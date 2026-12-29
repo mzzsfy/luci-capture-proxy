@@ -8,6 +8,8 @@ var DEFAULT_LIMIT = 20;
 var LIMIT_OPTIONS = [ 10, 20, 50, 100 ];
 var PROTOCOL_LABELS = { http1: 'HTTP/1.1', h2: 'HTTP/2', websocket: 'WebSocket' };
 var HOST_SOURCE_LABELS = { fake: 'fake 映射', sni: 'TLS SNI', host: 'Host/authority', ip_san: 'IP-SAN' };
+var CONTENT_DIRECTION_LABELS = { client_to_server: '客户端→源站', server_to_client: '源站→客户端' };
+var CONTENT_KIND_LABELS = { event: '事件', text: '文本', binary: '二进制', close: '关闭' };
 
 function deviceLabel(config, mac) {
 	var devices = (config && config.devices) || [];
@@ -73,6 +75,77 @@ function sampleBlock(title, value) {
 		E('p', { 'class': 'cp-muted' }, [ 'UTF-8 文本样本（' + decoded.bytes + ' 字节）。' ]),
 		E('pre', { 'class': 'cp-pre' }, [ decoded.text ])
 	]);
+}
+
+function protocolPluginLabel(status, pluginID) {
+	var plugins = (status && status.protocol_plugins) || [];
+	for (var i = 0; i < plugins.length; i++) {
+		if (plugins[i].id === pluginID)
+			return plugins[i].name || pluginID || '未知插件';
+	}
+	return pluginID || '未知插件';
+}
+
+function contentAttributeText(attributes) {
+	if (!attributes)
+		return '';
+	return Object.keys(attributes).sort().map(function(key) {
+		return key + '=' + attributes[key];
+	}).join(' · ');
+}
+
+function contentDataBlock(record) {
+	var originalBytes = Number(record.data_bytes) || 0;
+	var decoded = common.decodeBodySample(record.data);
+	if (decoded.kind === 'empty') {
+		if (originalBytes > 0)
+			return [ E('p', { 'class': 'cp-muted' }, [ '未保留可显示内容（原始 ' + common.formatBytes(originalBytes) + '）。' ]) ];
+		return [ E('p', { 'class': 'cp-muted' }, [ '（空内容）' ]) ];
+	}
+	var stored = common.formatBytes(decoded.bytes);
+	var sizeText = '已保留 ' + stored + (originalBytes > decoded.bytes ? '，原始 ' + common.formatBytes(originalBytes) : '');
+	if (record.text !== true || decoded.kind === 'base64') {
+		var note = record.text === true ? '内容不是合法 UTF-8 文本，显示 base64。' : '非文本内容，显示 base64。';
+		return [
+			E('p', { 'class': 'cp-muted' }, [ note + ' ' + sizeText + '。' ]),
+			E('pre', { 'class': 'cp-pre' }, [ record.data ])
+		];
+	}
+	return [
+		E('p', { 'class': 'cp-muted' }, [ 'UTF-8 内容，' + sizeText + '。' ]),
+		E('pre', { 'class': 'cp-pre' }, [ decoded.text ])
+	];
+}
+
+function protocolContentBlock(status, contentResult) {
+	var nodes = [ E('h4', {}, '协议内容') ];
+	if (contentResult && contentResult.error) {
+		nodes.push(E('p', { 'class': 'cp-warn' }, [ '读取协议内容失败：' + contentResult.error.message ]));
+		return nodes;
+	}
+	var records = (contentResult && contentResult.protocol_content) || [];
+	if (contentResult && contentResult.protocol_content_truncated)
+		nodes.push(E('p', { 'class': 'cp-warn' }, [ '协议内容不完整：可能因采样预算、记录上限或插件异常被省略。' ]));
+	if (!records.length) {
+		nodes.push(E('p', { 'class': 'cp-muted' }, [ '（无协议内容；需要对应协议插件已编译且正文采样上限大于 0。）' ]));
+		return nodes;
+	}
+	records.forEach(function(record) {
+		var title = [
+			CONTENT_DIRECTION_LABELS[record.direction] || record.direction || '未知方向',
+			CONTENT_KIND_LABELS[record.kind] || record.kind || '未知内容',
+			protocolPluginLabel(status, record.plugin)
+		].join(' · ');
+		var parts = [ E('h5', {}, [ title ]) ];
+		var attributeText = contentAttributeText(record.attributes);
+		if (attributeText)
+			parts.push(E('p', { 'class': 'cp-muted' }, [ '属性：' + attributeText ]));
+		parts.push(E('p', { 'class': 'cp-muted' }, [
+			'原始数据 ' + common.formatBytes(Number(record.data_bytes) || 0) + (record.truncated ? '（已截断）' : '') + '。'
+		]));
+		nodes.push(E('div', { 'class': 'cp-protocol-content' }, parts.concat(contentDataBlock(record))));
+	});
+	return nodes;
 }
 
 return view.extend({
@@ -252,7 +325,7 @@ return view.extend({
 
 		return [
 			E('h2', {}, 'Flows'),
-			E('p', {}, '只记录命中策略并完成 MITM 的 HTTP 请求；请求/响应正文样本在详情中按 base64 安全解码。'),
+			E('p', {}, '只记录命中策略并完成 MITM 的 HTTP/WebSocket 请求；请求/响应正文样本与协议内容在详情中展示，并按 UTF-8/base64 安全解码。'),
 
 			common.section('过滤条件', filterNodes),
 
@@ -352,11 +425,19 @@ return view.extend({
 		if (this.detailLoading)
 			return Promise.resolve();
 		this.detailLoading = true;
-		return common.call('get_flow', { id: id }).then(function(result) {
-			var flow = result && result.flow;
+		var contentPromise = common.call('get_flow_content', { id: id }).then(function(result) {
+			return result || {};
+		}, function(err) {
+			return { error: common.normalizeError(err) };
+		});
+		return Promise.all([
+			common.call('get_flow', { id: id }),
+			contentPromise
+		]).then(function(results) {
+			var flow = results[0] && results[0].flow;
 			if (!flow || typeof(flow) !== 'object')
 				throw new Error('get_flow 响应缺少 flow');
-			self.showDetail(flow);
+			self.showDetail(flow, results[1]);
 		}).then(function() {
 			self.detailLoading = false;
 		}, function(err) {
@@ -365,7 +446,7 @@ return view.extend({
 		});
 	},
 
-	showDetail: function(flow) {
+	showDetail: function(flow, contentResult) {
 		var config = this.store.config || {};
 		var basic = common.kvTable([
 			[ 'Flow ID', E('span', { 'class': 'cp-code' }, [ flow.id || '—' ]) ],
@@ -386,7 +467,7 @@ return view.extend({
 			[ '错误', flow.error ? E('span', { 'class': 'cp-warn' }, [ flow.error ]) : '—' ]
 		]);
 
-		var content = E('div', { 'class': 'cp-scroll' }, [
+		var contentNodes = [
 			E('h4', {}, '基本信息'),
 			basic,
 			E('h4', {}, [ '请求头' ]),
@@ -395,7 +476,8 @@ return view.extend({
 			E('pre', { 'class': 'cp-pre' }, [ headerText(flow.response_headers) ]),
 			sampleBlock('请求正文样本', flow.request_body_sample),
 			sampleBlock('响应正文样本', flow.response_body_sample)
-		]);
+		].concat(protocolContentBlock(this.store.status, contentResult));
+		var content = E('div', { 'class': 'cp-scroll' }, contentNodes);
 
 		common.dialog('Flow 详情', [ content ], [ { label: '关闭', value: null } ]);
 	}

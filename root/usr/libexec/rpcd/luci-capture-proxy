@@ -4,7 +4,7 @@
 # {"result": ...} 或 {"error": {"code","message","details"}} 响应包。
 
 PROG=/usr/bin/capture-proxy
-METHODS='status get_config apply_config list_flows get_flow clear_flows ca_cert diagnose test_upstream list_clients'
+METHODS='status get_config apply_config list_flows get_flow get_flow_content clear_flows ca_cert diagnose test_upstream list_clients'
 
 case "$1" in
 list)
@@ -27,6 +27,9 @@ list)
 		"limit": 0
 	},
 	"get_flow": {
+		"id": ""
+	},
+	"get_flow_content": {
 		"id": ""
 	},
 	"clear_flows": {},
