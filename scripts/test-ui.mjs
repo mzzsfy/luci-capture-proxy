@@ -26,7 +26,7 @@ const WEB_DIR = 'internal/web/assets';
 
 const OLD_LUCI_VIEWS = [ 'common', 'overview', 'devices', 'flows', 'upstreams', 'plugins', 'settings', 'diagnose' ];
 const BUSINESS_METHODS = [
-	'status', 'get_config', 'apply_config', 'list_flows', 'get_flow', 'get_flow_content',
+	'status', 'get_config', 'apply_config', 'list_flows', 'flow_stats', 'get_flow', 'get_flow_content',
 	'clear_flows', 'ca_cert', 'diagnose', 'test_upstream', 'list_clients'
 ];
 
@@ -712,7 +712,8 @@ await test('独立 Web RPC_SPEC 保留业务方法并可由 manager 分发', fun
 	assert.equal(methods.indexOf('apply_basic') < 0, true, '独立 Web RPC_SPEC 不应包含 apply_basic');
 	const rpcGo = read('internal/manager/rpc.go');
 	const dispatch = rpcGo.slice(rpcGo.indexOf('func (m *Manager) dispatchRPC'));
-	const cases = Array.from(dispatch.matchAll(/case "([a-z_]+)":/g)).map(function(match) { return match[1]; });
+	const cases = Array.from(dispatch.matchAll(/case ("[a-z_]+"(?:,\s*"[a-z_]+")*):/g))
+		.flatMap(match => JSON.parse('[' + match[1] + ']'));
 	BUSINESS_METHODS.forEach(function(method) {
 		assert.ok(cases.indexOf(method) >= 0, 'manager 分发缺少业务方法 ' + method);
 	});
@@ -721,6 +722,7 @@ await test('独立 Web RPC_SPEC 保留业务方法并可由 manager 分发', fun
 		get_config: [],
 		apply_config: goStructJSONFields(rpcGo, 'applyConfigParams'),
 		list_flows: goStructJSONFields(read('internal/flow/flow.go'), 'Query'),
+		flow_stats: goStructJSONFields(read('internal/flow/flow.go'), 'Query'),
 		get_flow: goStructJSONFields(rpcGo, 'getFlowParams'),
 		get_flow_content: goStructJSONFields(rpcGo, 'getFlowParams'),
 		clear_flows: [],
@@ -2245,6 +2247,603 @@ await test('FLOW-05 在同毫秒内按真实起点排序并保留跨毫秒的短
 	const chart = root.querySelector('.cp-waterfall');
 	assert.doesNotMatch(textOf(chart), /invalid/);
 	assert.match(textOf(chart), /early.*late.*\+0\.8 ms.*0\.101 ms/);
+});
+
+await test('FLOW-06 自动刷新只读取已应用条件的首页，保留草稿，隐藏和离页停止请求', async function() {
+	const { env, root } = flowPage([], () => ({ result: { flows: [ makeLightFlow('new') ] } }));
+	env.document.body.appendChild(root);
+	assert.equal(env.timers.pending().length, 0);
+	root.querySelector('[name="method"]').value = 'GET';
+	click(findButtonByText(root, '查询'));
+	await settle();
+	const draft = root.querySelector('[name="keyword"]');
+	draft.value = '尚未提交';
+	click(findButtonByText(root, '自动刷新'));
+	env.document.hidden = true;
+	env.timers.runNext();
+	await settle();
+	assert.equal(env.fetchCalls.length, 1);
+	env.document.hidden = false;
+	env.timers.runNext();
+	await settle();
+	assert.equal(env.fetchCalls.length, 2);
+	assert.deepEqual(rpcCalls(env, 'list_flows')[1].body.params, { method: 'GET', offset: 0, limit: 20 });
+	assert.equal(root.querySelector('[name="keyword"]').value, '尚未提交');
+	env.document.body.removeChild(root);
+	env.timers.runAll();
+	await settle();
+	assert.equal(env.fetchCalls.length, 2);
+	assert.equal(env.timers.pending().length, 0);
+});
+
+await test('FLOW-06 自动刷新能从空页变为有数据，不重建输入框，可暂停', async function() {
+	const { env, root } = flowPage([], () => ({ result: { flows: [ makeLightFlow('new') ] } }));
+	env.document.body.appendChild(root);
+	const draft = root.querySelector('[name="keyword"]');
+	click(findButtonByText(root, '自动刷新'));
+	env.timers.runNext();
+	await settle();
+	assert.match(textOf(root), /example\.com/);
+	assert.equal(root.querySelector('[name="keyword"]'), draft);
+	click(findButtonByText(root, '暂停刷新'));
+	env.timers.runAll();
+	await settle();
+	assert.equal(env.fetchCalls.length, 1);
+});
+
+await test('FLOW-06 轮询不重叠，手动暂停后不采用在途响应', async function() {
+	let finish;
+	const gate = new Promise(resolve => { finish = resolve; });
+	const { env, root } = flowPage([], () => gate);
+	env.document.body.appendChild(root);
+	click(findButtonByText(root, '自动刷新'));
+	env.timers.runNext();
+	await settle();
+	env.timers.runAll();
+	assert.equal(env.fetchCalls.length, 1);
+	click(findButtonByText(root, '暂停刷新'));
+	finish({ result: { flows: [ makeLightFlow('late') ] } });
+	await settle();
+	assert.doesNotMatch(textOf(root), /example\.com/);
+	assert.equal(env.timers.pending().length, 0);
+});
+
+await test('FLOW-06 暂停后立即重开仍等待上一请求结束，并丢弃旧结果', async function() {
+	let finish;
+	const gate = new Promise(resolve => { finish = resolve; });
+	const { env, root } = flowPage([], () => gate);
+	env.document.body.appendChild(root);
+	click(findButtonByText(root, '自动刷新'));
+	env.timers.runNext();
+	await settle();
+	click(findButtonByText(root, '暂停刷新'));
+	click(findButtonByText(root, '自动刷新'));
+	env.timers.runNext();
+	await settle();
+	assert.equal(env.fetchCalls.length, 1);
+	finish({ result: { flows: [ makeLightFlow('late') ] } });
+	await settle();
+	assert.doesNotMatch(textOf(root), /example\.com/);
+	env.timers.runNext();
+	await settle();
+	assert.equal(env.fetchCalls.length, 2);
+	assert.match(textOf(root), /example\.com/);
+});
+
+await test('FLOW-06 翻页停止跟随，轮询异常保留结果且只提示一次', async function() {
+	const flows = Array.from({ length: 20 }, (_, i) => makeLightFlow(String(i)));
+	const { env, root } = flowPage(flows, q => q.offset ? { result: { flows: [] } } : { error: { code: 'internal_error', message: '更新失败' } });
+	env.document.body.appendChild(root);
+	const notices = recordNotifications(env);
+	click(findButtonByText(root, '自动刷新'));
+	env.timers.runNext();
+	await settle();
+	assert.match(textOf(root), /example\.com/);
+	assert.equal(notices.length, 1);
+	assert.equal(env.timers.pending().length, 0);
+	click(findButtonByText(root, '自动刷新'));
+	click(findButtonByText(root, '下一页'));
+	await settle();
+	assert.ok(findButtonByText(root, '自动刷新').disabled);
+	assert.equal(env.timers.pending().length, 0);
+});
+
+function presetPage(storage, username = 'sample') {
+	const env = createViewEnv({ view: 'flows', respond: rpcRespond({ list_flows: () => ({ result: { flows: [] } }) }) });
+	env.CP.session = { username, csrf: 'must-not-store', authenticated: true };
+	env.window.localStorage = storage;
+	const root = makeView(env, 'flows').render({ status: {}, config: {}, flows: [ makeLightFlow('not-for-storage') ] });
+	return { env, root };
+}
+
+await test('FLOW-07 保存的草稿能跨页面应用、按用户名隔离、可删除且不保存会话数据', async function() {
+	const entries = new Map();
+	const storage = { getItem: key => entries.get(key) ?? null, setItem: (key, value) => entries.set(key, value) };
+	const { env, root } = presetPage(storage);
+	root.querySelector('[name="keyword"]').value = 'products';
+	root.querySelector('[name="status"]').value = 'FAILED';
+	root.querySelector('[name="preset_name"]').value = '商品异常';
+	click(findButtonByText(root, '保存筛选'));
+	await settle();
+	assert.equal(env.fetchCalls.length, 0);
+	assert.equal(entries.size, 1);
+	assert.doesNotMatch(JSON.stringify([...entries]), /must-not-store|not-for-storage|example\.com/);
+	assert.doesNotMatch(textOf(presetPage(storage, 'another').root), /商品异常/);
+	const next = presetPage(storage);
+	const select = next.root.querySelector('[name="saved_filter"]');
+	assert.match(textOf(select), /商品异常/);
+	select.value = '商品异常';
+	dispatch(select, 'change');
+	click(findButtonByText(next.root, '应用筛选'));
+	await settle();
+	assert.deepEqual(rpcCalls(next.env, 'list_flows')[0].body.params, { status: 'failed', keyword: 'products', offset: 0, limit: 20 });
+	assert.equal(next.root.querySelector('[name="keyword"]').value, 'products');
+	stubModal(next.env, true);
+	const after = next.root.querySelector('[name="saved_filter"]');
+	after.value = '商品异常';
+	dispatch(after, 'change');
+	click(findButtonByText(next.root, '删除筛选'));
+	await settle();
+	assert.doesNotMatch(textOf(presetPage(storage).root), /商品异常/);
+});
+
+await test('FLOW-07 确认覆盖时保留另一标签页新保存的筛选', async function() {
+	let data = '[]';
+	const storage = { getItem: () => data, setItem: (_, next) => { data = next; } };
+	const { env, root } = presetPage(storage);
+	async function save(value) {
+		root.querySelector('[name="preset_name"]').value = 'A';
+		root.querySelector('[name="keyword"]').value = value;
+		click(findButtonByText(root, '保存筛选'));
+		await settle();
+	}
+	await save('first');
+	stubModal(env, () => {
+		const items = JSON.parse(data);
+		data = JSON.stringify(items.concat({ ...items[0], name: 'B' }));
+		return true;
+	});
+	await save('second');
+	const items = JSON.parse(data);
+	assert.equal(items.find(item => item.name === 'A').filters.keyword, 'second');
+	assert.equal(items.find(item => item.name === 'B')?.filters.keyword, 'first');
+});
+
+await test('FLOW-07 本地存储损坏或写入受限不影响正常查询', async function() {
+	const storage = { getItem: () => 'broken', setItem: () => { throw new Error('denied'); } };
+	const { env, root } = presetPage(storage);
+	const notices = recordNotifications(env);
+	root.querySelector('[name="preset_name"]').value = '仅测试';
+	click(findButtonByText(root, '保存筛选'));
+	await settle();
+	assert.match(notices[0].message, /浏览器/);
+	assert.doesNotMatch(textOf(root.querySelector('[name="saved_filter"]')), /仅测试/);
+	click(findButtonByText(root, '查询'));
+	await settle();
+	assert.equal(rpcCalls(env, 'list_flows').length, 1);
+});
+
+function statsPage(handler) {
+	const flows = [ makeLightFlow('current') ];
+	const env = createViewEnv({ view: 'flows', respond: rpcRespond({ list_flows: () => ({ result: { flows } }), flow_stats: handler }) });
+	const root = makeView(env, 'flows').render({ status: {}, config: {}, flows });
+	env.document.body.appendChild(root);
+	return { env, root };
+}
+
+await test('FLOW-08 跨页快照仅使用已提交条件，不自动重算，查询重置时清除', async function() {
+	const result = { count: 128, failed: 9, request_bytes: 256, response_bytes: 512, statuses: { '2xx': 119, '4xx': 9 }, mean_ms: 24.5, max_ms: 780 };
+	const { env, root } = statsPage(() => ({ result }));
+	root.querySelector('[name="keyword"]').value = '/test';
+	click(findButtonByText(root, '查询'));
+	await settle();
+	root.querySelector('[name="keyword"]').value = '/draft';
+	assert.equal(rpcCalls(env, 'flow_stats').length, 0);
+	click(findButtonByText(root, '全部匹配统计'));
+	await settle();
+	assert.deepEqual(rpcCalls(env, 'flow_stats')[0].body.params, { keyword: '/test' });
+	const panel = root.querySelector('.cp-flow-snapshot');
+	assert.match(textOf(panel), /全部匹配[^0-9]*128.*最长耗时[^0-9]*780 ms/);
+	assert.doesNotMatch(textOf(panel), /P95/);
+	assert.match(textOf(root), /本页请求[^0-9]*1\D/);
+	click(findButtonByText(root, '自动刷新'));
+	env.timers.runNext();
+	await settle();
+	assert.equal(rpcCalls(env, 'flow_stats').length, 1);
+	click(findButtonByText(root, '重置筛选'));
+	await settle();
+	assert.doesNotMatch(textOf(root), /780 ms/);
+});
+
+await test('FLOW-08 旧筛选统计迟到不覆盖新查询，请求期间不允许重复点击', async function() {
+	let finish;
+	const gate = new Promise(resolve => { finish = resolve; });
+	const { env, root } = statsPage(() => gate);
+	const button = findButtonByText(root, '全部匹配统计');
+	click(button);
+	await settle();
+	assert.ok(button.disabled);
+	click(findButtonByText(root, '重置筛选'));
+	await settle();
+	finish({ result: { count: 777, statuses: {} } });
+	await settle();
+	assert.doesNotMatch(textOf(root), /777/);
+	assert.equal(rpcCalls(env, 'flow_stats').length, 1);
+});
+
+await test('FLOW-08 本页平均值和跨页统计均按十分位四舍五入', function() {
+	const flows = Array.from({ length: 20 }, (_, i) => ({ ...makeLightFlow(String(i)), duration_ms: i === 0 ? 4 : 1 }));
+	assert.match(textOf(flowPage(flows).root), /平均耗时1\.2 ms/);
+});
+
+await test('FLOW-08 空结果快照展示零条及缺失耗时', async function() {
+	const { root } = statsPage(() => ({ result: { count: 0, failed: 0, mean_ms: null, max_ms: null, request_bytes: 0, response_bytes: 0, statuses: {} } }));
+	click(findButtonByText(root, '全部匹配统计'));
+	await settle();
+	assert.match(textOf(root.querySelector('.cp-flow-snapshot')), /全部匹配[^0-9]*0.*平均耗时—最长耗时—/);
+});
+
+function comparePage(flows, handlers) {
+	const listed = flows.map(flow => ({
+		...makeLightFlow(flow.id),
+		method: flow.method || 'GET',
+		path: flow.path || '/light',
+		status: flow.status == null ? 200 : flow.status
+	}));
+	const env = createViewEnv({
+		view: 'flows',
+		respond: rpcRespond(Object.assign({
+			list_flows: () => ({ result: { flows: listed } }),
+			get_flow: params => {
+				const flow = flows.find(item => item.id === params.id);
+				return flow ? { result: { flow } } : { error: { code: 'not_found', message: 'flow 不存在' } };
+			}
+		}, handlers || {}))
+	});
+	const root = makeView(env, 'flows').render({ status: {}, config: {}, flows: listed });
+	env.document.body.appendChild(root);
+	return { env, root };
+}
+
+function compareBoxes(root) {
+	return findElements(root, el => el.localName === 'input' && el.classList.contains('cp-compare-select'));
+}
+
+function compareBox(root, id) {
+	return compareBoxes(root).find(box => box.value === id);
+}
+
+function checkCompare(root, id) {
+	const box = compareBox(root, id);
+	box.checked = true;
+	dispatch(box, 'change');
+}
+
+await test('FLOW-09 勾选两条请求后读取详情并展示基本信息与头部正文差异', async function() {
+	const a = {
+		...makeLightFlow('cmp-a'),
+		method: 'POST',
+		path: '/orders',
+		status: 503,
+		duration_ms: 30,
+		request_bytes: 12,
+		response_bytes: 30,
+		request_headers: { 'X-Test': [ 'old' ], 'Content-Type': [ 'application/json' ] },
+		response_headers: { 'Content-Type': [ 'application/json' ] },
+		request_body_sample: Buffer.from('{"id":1,"name":"old"}').toString('base64'),
+		response_body_sample: Buffer.from('{"ok":false}').toString('base64')
+	};
+	const b = {
+		...a,
+		id: 'cmp-b',
+		status: 200,
+		duration_ms: 15,
+		response_bytes: 31,
+		request_headers: { 'X-Test': [ 'new' ], 'Content-Type': [ 'application/json' ] },
+		request_body_sample: Buffer.from('{"id":1,"name":"new"}').toString('base64'),
+		response_body_sample: Buffer.from('{"ok":true}').toString('base64')
+	};
+	const { env, root } = comparePage([ a, b ]);
+	const notices = recordNotifications(env);
+	const modals = stubModal(env, null);
+	assert.equal(findButtonByText(root, '对比所选（0/2）').disabled, true);
+	assert.equal(findButtonByText(root, '清除选择').disabled, true);
+	checkCompare(root, 'cmp-a');
+	assert.equal(findButtonByText(root, '对比所选（1/2）').disabled, true);
+	checkCompare(root, 'cmp-b');
+	const button = findButtonByText(root, '对比所选（2/2）');
+	assert.equal(button.disabled, false);
+	click(button);
+	await settle(3);
+	assert.deepEqual(rpcCalls(env, 'get_flow').map(record => record.body.params.id).sort(), [ 'cmp-a', 'cmp-b' ]);
+	assert.equal(rpcCalls(env, 'get_flow_content').length, 0);
+	assert.equal(notices.length, 0);
+	assert.equal(modals.length, 1);
+	assert.equal(modals[0].title, '请求对比');
+	const content = modals[0].content;
+	const text = textOf(content);
+	assert.match(text, /基本信息/);
+	assert.match(text, /状态: 503/);
+	assert.match(text, /状态: 200/);
+	assert.match(text, /耗时: 30 ms/);
+	assert.match(text, /耗时: 15 ms/);
+	const removed = findElements(content, el => el.classList.contains('cp-diff-del')).map(textOf);
+	const added = findElements(content, el => el.classList.contains('cp-diff-add')).map(textOf);
+	assert.ok(removed.some(line => line.includes('X-Test: old')));
+	assert.ok(added.some(line => line.includes('X-Test: new')));
+	assert.ok(removed.some(line => line.includes('"name": "old"')));
+	assert.ok(added.some(line => line.includes('"name": "new"')));
+	assert.ok(text.includes('请求正文样本'));
+	assert.ok(text.includes('对比范围'));
+});
+
+await test('FLOW-09 最多选择两条，可清除选择且新查询清空选择', async function() {
+	const { env, root } = comparePage([ makeLightFlow('a'), makeLightFlow('b'), makeLightFlow('c') ]);
+	const notices = recordNotifications(env);
+	stubModal(env, null);
+	checkCompare(root, 'a');
+	checkCompare(root, 'b');
+	const third = compareBox(root, 'c');
+	third.checked = true;
+	dispatch(third, 'change');
+	assert.equal(third.checked, false);
+	assert.equal(notices.length, 1);
+	assert.ok(findButtonByText(root, '对比所选（2/2）'));
+	click(findButtonByText(root, '清除选择'));
+	assert.deepEqual(compareBoxes(root).map(box => box.checked), [ false, false, false ]);
+	assert.equal(findButtonByText(root, '对比所选（0/2）').disabled, true);
+	checkCompare(root, 'a');
+	checkCompare(root, 'b');
+	click(findButtonByText(root, '查询'));
+	await settle(3);
+	assert.deepEqual(compareBoxes(root).map(box => box.checked), [ false, false, false ]);
+	assert.equal(findButtonByText(root, '对比所选（0/2）').disabled, true);
+	assert.equal(rpcCalls(env, 'get_flow').length, 0);
+	let finishList;
+	const pendingList = new Promise(resolve => { finishList = resolve; });
+	const delayed = comparePage([ makeLightFlow('a'), makeLightFlow('b') ], { list_flows: () => pendingList });
+	checkCompare(delayed.root, 'a');
+	checkCompare(delayed.root, 'b');
+	click(findButtonByText(delayed.root, '查询'));
+	await settle();
+	assert.deepEqual(compareBoxes(delayed.root).map(box => box.checked), [ false, false ]);
+	assert.equal(findButtonByText(delayed.root, '对比所选（0/2）').disabled, true);
+	finishList({ result: { flows: [ makeLightFlow('a'), makeLightFlow('b') ] } });
+	await settle(3);
+	assert.equal(rpcCalls(delayed.env, 'get_flow').length, 0);
+});
+
+await test('FLOW-09 相同内容提示未发现差异，文本样本按普通文本安全展示', async function() {
+	const shared = {
+		...makeLightFlow('same-a'),
+		request_headers: { 'X-Test': [ '<em>same</em>' ] },
+		request_body_sample: Buffer.from('<em>same</em>').toString('base64'),
+		response_body_sample: ''
+	};
+	const identical = comparePage([ shared, {
+		...shared,
+		id: 'same-b',
+		started_at: '2026-01-03T03:04:05Z',
+		completed_at: '2026-01-03T03:04:06Z'
+	} ]);
+	const modals = stubModal(identical.env, null);
+	checkCompare(identical.root, 'same-a');
+	checkCompare(identical.root, 'same-b');
+	click(findButtonByText(identical.root, '对比所选（2/2）'));
+	await settle(3);
+	const text = textOf(modals[0].content);
+	assert.ok(text.includes('未发现差异'));
+	assert.ok(findElements(modals[0].content, el => el.localName === 'details').every(el => !el.hasAttribute('open')));
+	assert.ok(text.includes('<em>same</em>'));
+	const different = comparePage([
+		{ ...shared, request_body_sample: Buffer.from('<em>old</em>').toString('base64') },
+		{ ...shared, id: 'html-b', request_body_sample: Buffer.from('<em>new</em>').toString('base64') }
+	]);
+	const otherModals = stubModal(different.env, null);
+	checkCompare(different.root, 'same-a');
+	checkCompare(different.root, 'html-b');
+	click(findButtonByText(different.root, '对比所选（2/2）'));
+	await settle(3);
+	const content = otherModals[0].content;
+	assert.ok(textOf(content).includes('<em>old</em>'));
+	assert.ok(textOf(content).includes('<em>new</em>'));
+	assert.equal(findElements(content, el => el.localName === 'em').length, 0);
+});
+
+await test('FLOW-09 二进制样本标注显示方式，长文本仅展示差异附近', async function() {
+	const binaryA = Buffer.from([ 0xff, 0xfe, 0x00 ]).toString('base64');
+	const binaryB = Buffer.from([ 0xff, 0x00, 0xfe ]).toString('base64');
+	const longA = Array.from({ length: 800 }, (_, i) => 'line ' + i).join('\n');
+	const longB = longA.replace(/line 799$/, 'line 799 changed');
+	const { env, root } = comparePage([
+		{
+			...makeLightFlow('bin-a'),
+			request_body_sample: binaryA,
+			response_body_sample: Buffer.from(longA).toString('base64')
+		},
+		{
+			...makeLightFlow('bin-b'),
+			request_body_sample: binaryB,
+			response_body_sample: Buffer.from(longB).toString('base64')
+		}
+	]);
+	const modals = stubModal(env, null);
+	checkCompare(root, 'bin-a');
+	checkCompare(root, 'bin-b');
+	click(findButtonByText(root, '对比所选（2/2）'));
+	await settle(3);
+	const content = modals[0].content;
+	const text = textOf(content);
+	assert.ok(text.includes(binaryA));
+	assert.ok(text.includes(binaryB));
+	assert.ok(text.includes('base64'));
+	const removed = findElements(content, el => el.classList.contains('cp-diff-del')).map(textOf);
+	const added = findElements(content, el => el.classList.contains('cp-diff-add')).map(textOf);
+	assert.ok(removed.some(line => line.includes('line 799')));
+	assert.ok(added.some(line => line.includes('line 799 changed')));
+	assert.ok(text.includes('仅展示差异附近'));
+});
+
+await test('FLOW-09 对比读取失败不弹窗且可重试，查询后迟到结果不打开', async function() {
+	const a = { ...makeLightFlow('cmp-a'), request_headers: { 'X-Test': [ 'a' ] } };
+	const b = { ...makeLightFlow('cmp-b') };
+	let failedOnce = false;
+	const { env, root } = comparePage([ a, b ], {
+		get_flow: params => {
+			if (params.id === 'cmp-b' && !failedOnce) {
+				failedOnce = true;
+				return { error: { code: 'not_found', message: 'flow 不存在' } };
+			}
+			return { result: { flow: params.id === 'cmp-a' ? a : b } };
+		}
+	});
+	const notices = recordNotifications(env);
+	const modals = stubModal(env, null);
+	checkCompare(root, 'cmp-a');
+	checkCompare(root, 'cmp-b');
+	click(findButtonByText(root, '对比所选（2/2）'));
+	await settle(3);
+	assert.equal(modals.length, 0);
+	assert.ok(notices.some(item => item.type === 'error' && item.message.includes('flow 不存在')));
+	const retry = findButtonByText(root, '对比所选（2/2）');
+	assert.equal(retry.disabled, false);
+	click(retry);
+	await settle(3);
+	assert.equal(modals.length, 1);
+	assert.equal(rpcCalls(env, 'get_flow').length, 4);
+
+	let finishA, finishB;
+	const gateA = new Promise(resolve => { finishA = resolve; });
+	const gateB = new Promise(resolve => { finishB = resolve; });
+	const delayed = comparePage([ a, b ], {
+		get_flow: params => params.id === 'cmp-a' ? gateA : gateB
+	});
+	const delayedModals = stubModal(delayed.env, null);
+	checkCompare(delayed.root, 'cmp-a');
+	checkCompare(delayed.root, 'cmp-b');
+	click(findButtonByText(delayed.root, '对比所选（2/2）'));
+	await settle(3);
+	click(findButtonByText(delayed.root, '重置筛选'));
+	await settle(3);
+	finishA({ result: { flow: a } });
+	finishB({ result: { flow: b } });
+	await settle(3);
+	assert.equal(delayedModals.length, 0);
+	assert.equal(findButtonByText(delayed.root, '对比所选（0/2）').disabled, true);
+});
+
+await test('FLOW-09 字节格式化值相同时仍按精确字节识别差异', async function() {
+	const a = { ...makeLightFlow('bytes-a'), request_bytes: 1024, response_bytes: 3000 };
+	const b = { ...makeLightFlow('bytes-b'), request_bytes: 1025, response_bytes: 3001 };
+	const { env, root } = comparePage([ a, b ]);
+	const modals = stubModal(env, null);
+	checkCompare(root, 'bytes-a');
+	checkCompare(root, 'bytes-b');
+	click(findButtonByText(root, '对比所选（2/2）'));
+	await settle(3);
+	const text = textOf(modals[0].content);
+	assert.ok(!text.includes('未发现差异'));
+	assert.ok(text.includes('请求字节: 1.0 KiB（1024 B）'));
+	assert.ok(text.includes('请求字节: 1.0 KiB（1025 B）'));
+	assert.ok(text.includes('响应字节: 2.9 KiB（3000 B）'));
+	assert.ok(text.includes('响应字节: 2.9 KiB（3001 B）'));
+});
+
+await test('FLOW-09 对比在途时清除、改选或自动刷新移出所选会丢弃旧结果', async function() {
+	const flows = [ makeLightFlow('a'), makeLightFlow('b'), makeLightFlow('c') ];
+	const finish = {};
+	const gates = {};
+	flows.slice(0, 2).forEach(flow => {
+		gates[flow.id] = new Promise(resolve => { finish[flow.id] = resolve; });
+	});
+	const page = comparePage(flows, { get_flow: params => gates[params.id] });
+	const modals = stubModal(page.env, null);
+	checkCompare(page.root, 'a');
+	checkCompare(page.root, 'b');
+	click(findButtonByText(page.root, '对比所选（2/2）'));
+	await settle();
+	click(findButtonByText(page.root, '清除选择'));
+	await settle();
+	finish.a({ result: { flow: flows[0] } });
+	finish.b({ result: { flow: flows[1] } });
+	await settle(3);
+	assert.equal(modals.length, 0);
+	assert.equal(findButtonByText(page.root, '对比所选（0/2）').disabled, true);
+
+	const flows2 = [ makeLightFlow('x'), makeLightFlow('y') ];
+	const finish2 = {};
+	const gates2 = {};
+	flows2.forEach(flow => {
+		gates2[flow.id] = new Promise(resolve => { finish2[flow.id] = resolve; });
+	});
+	const page2 = comparePage(flows2, { get_flow: params => gates2[params.id] });
+	const modals2 = stubModal(page2.env, null);
+	checkCompare(page2.root, 'x');
+	checkCompare(page2.root, 'y');
+	click(findButtonByText(page2.root, '对比所选（2/2）'));
+	await settle();
+	const box = compareBox(page2.root, 'x');
+	box.checked = false;
+	dispatch(box, 'change');
+	await settle();
+	finish2.x({ result: { flow: flows2[0] } });
+	finish2.y({ result: { flow: flows2[1] } });
+	await settle(3);
+	assert.equal(modals2.length, 0);
+	assert.equal(findButtonByText(page2.root, '对比所选（1/2）').disabled, true);
+
+	const flows3 = [ makeLightFlow('r1'), makeLightFlow('r2'), makeLightFlow('r3') ];
+	const finish3 = {};
+	const gates3 = {};
+	flows3.slice(0, 2).forEach(flow => {
+		gates3[flow.id] = new Promise(resolve => { finish3[flow.id] = resolve; });
+	});
+	const page3 = comparePage(flows3, {
+		get_flow: params => gates3[params.id],
+		list_flows: () => ({ result: { flows: [ flows3[2] ] } })
+	});
+	const modals3 = stubModal(page3.env, null);
+	checkCompare(page3.root, 'r1');
+	checkCompare(page3.root, 'r2');
+	click(findButtonByText(page3.root, '对比所选（2/2）'));
+	await settle();
+	click(findButtonByText(page3.root, '自动刷新'));
+	page3.env.timers.runNext();
+	await settle(3);
+	assert.deepEqual(compareBoxes(page3.root).map(item => item.checked), [ false ]);
+	assert.equal(findButtonByText(page3.root, '对比所选（0/2）').disabled, true);
+	finish3.r1({ result: { flow: flows3[0] } });
+	finish3.r2({ result: { flow: flows3[1] } });
+	await settle(3);
+	assert.equal(modals3.length, 0);
+});
+
+await test('FLOW-09 长差异限制展示行数与单行长度并明确提示', async function() {
+	const oldLines = Array.from({ length: 700 }, (_, i) => 'old ' + i).join('\n');
+	const newLines = Array.from({ length: 700 }, (_, i) => 'new ' + i).join('\n');
+	const capped = comparePage([
+		{ ...makeLightFlow('cap-a'), response_body_sample: Buffer.from(oldLines).toString('base64') },
+		{ ...makeLightFlow('cap-b'), response_body_sample: Buffer.from(newLines).toString('base64') }
+	]);
+	const cappedModals = stubModal(capped.env, null);
+	checkCompare(capped.root, 'cap-a');
+	checkCompare(capped.root, 'cap-b');
+	click(findButtonByText(capped.root, '对比所选（2/2）'));
+	await settle(3);
+	const cappedText = textOf(cappedModals[0].content);
+	assert.ok(cappedText.includes('内容行数较多，未逐行对齐，按整段展示。'));
+	assert.ok(cappedText.includes('内容较多，仅展示前 500 行。'));
+
+	const longLine = comparePage([
+		{ ...makeLightFlow('line-a'), request_body_sample: Buffer.from('a'.repeat(2100)).toString('base64') },
+		{ ...makeLightFlow('line-b'), request_body_sample: Buffer.from('b'.repeat(2100)).toString('base64') }
+	]);
+	const lineModals = stubModal(longLine.env, null);
+	checkCompare(longLine.root, 'line-a');
+	checkCompare(longLine.root, 'line-b');
+	click(findButtonByText(longLine.root, '对比所选（2/2）'));
+	await settle(3);
+	assert.ok(textOf(lineModals[0].content).includes('…（本行已截断）'));
 });
 
 // WEB-06、WEB-13：详情请求与页面、会话变更交错。

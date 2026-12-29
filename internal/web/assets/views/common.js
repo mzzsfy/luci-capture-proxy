@@ -9,6 +9,7 @@ var RPC_SPEC = {
 	get_config: [],
 	apply_config: [ 'expected_revision', 'config', 'risk_acknowledged' ],
 	list_flows: [ 'device_mac', 'host', 'upstream', 'method', 'protocol', 'status', 'keyword', 'since', 'until', 'offset', 'limit' ],
+	flow_stats: [ 'device_mac', 'host', 'upstream', 'method', 'protocol', 'status', 'keyword', 'since', 'until', 'offset', 'limit' ],
 	get_flow: [ 'id' ],
 	get_flow_content: [ 'id' ],
 	clear_flows: [],

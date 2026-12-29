@@ -139,7 +139,7 @@ capture-proxy rpc get_flow_content '{"id":"f-..."}'
 
 `list_flows` 只返回不含 headers、正文样本与协议内容的轻量摘要，列表文本字段按摘要上限截断，分页上限为 100 条。Flows 页通过 `get_flow` 按 ID 读取头部与样本，再通过 `get_flow_content` 单独读取协议内容与截断标记。`get_flow` 不返回 `protocol_content` 数组；`get_flow_content` 在无内容时返回空数组。两者对不存在或已过期的 ID 返回 `not_found`。
 
-查找异常请求时，可在 **Flows** 页组合输入 Host 或路径关键字、请求方法、协议、状态码或类别（如 `5xx`）。筛选在服务端分页前执行；排序、失败数、平均与 P95 耗时、字节汇总及瀑布图只基于当前页。可导出仅含统计的 JSON，或在详情里切换 JSON 样本的原文和缩进视图。详见[使用示例与桌面抓包工具对比](docs/flow-analysis.md)。
+在 **Flows** 页组合输入 Host 或路径关键字、请求方法、协议、状态码或类别（如 `5xx`），点击查询后可开启首页自动刷新，也可以在当前浏览器保存常用筛选。点击“全部匹配统计”按已提交的条件查看跨页汇总快照；排序、P95、瀑布图和统计 JSON 导出仍只针对当前页。勾选同页两条记录后可点“对比所选”，查看基本信息、请求/响应头和正文样本的差异；对比不读取协议内容。详情支持 JSON 样本原文与缩进视图。详见[使用示例与桌面抓包工具对比](docs/flow-analysis.md)。
 
 详情拆分和 `proxy.sni_read_limit`、`flows.body_sample_max` 的配置上限沿用旧版 ubus 单条消息的体积预算；`proxy.sni_read_limit` 也约束 MITM 上游响应头。当前 rpcd/ubus 不提供 flow 查询，以上管理 RPC 仅通过本机 Unix socket 或已认证的独立 Web `/api/rpc` 调用。
 
@@ -191,9 +191,10 @@ MCP 是独立于管理 RPC 的可选只读 HTTP 端点，配置键为 `mcp.enabl
 独立 Web 与 LuCI 基础设置的验证范围：
 
 - Go 1.23（Linux 容器）下四个官方 tags 的全仓 `go test -race -p 1` 与 `go vet` 通过。
-- `node scripts/test-ui.mjs` 的 75 组检查通过，覆盖独立 Web 登录门禁、会话失效、模态框、七个业务页、会话筛选和统计、LuCI 基础设置保存与版本冲突，以及菜单、rpcd 和 ACL 白名单。
+- `node scripts/test-ui.mjs` 的 95 组检查覆盖独立 Web 登录门禁、会话失效、模态框、七个业务页、自动刷新与暂停、常用筛选、跨页统计、两条请求对比、LuCI 基础设置保存与版本冲突，以及菜单、rpcd 和 ACL 白名单。
 - 有头浏览器验证了独立 Web 登录、错误密码与限流、会话过期后重新登录、退出、七页导航、设备删除确认、键盘焦点、设置保存与窄屏布局。
 - 使用安装包和合成记录，在浏览器中验证了 LuCI 基础设置读取、重置密码、用新凭据登录独立 Web、跨页关键字查询、组合过滤、页内排序、P95、瀑布图、JSON 原文切换及长详情键盘滚动。LuCI 采用原版 Bootstrap 主题；测试容器只为缺失的系统板卡信息提供了模拟 `system.board` 响应，基础设置经真实 rpcd、ubus 和 manager 读写。
+- 在合成会话上验证了 Flows 两条请求对比：实际勾选两条后弹窗展示状态、请求头与 JSON 正文的增删差异，相同的响应头折叠，勾选第三条被拦截，查询会清空选择；360px 视口下页面不横溢且表格可内部滚动。
 - 在 OpenWrt 24.10.0 x86_64 rootfs 中用 opkg 安装 IPK，确认仅安装 LuCI 基础设置页，rpcd/ubus 仅注册 `get_basic` 和 `apply_basic`，旧业务调用被拒绝。用首次启动日志中的随机密码登录，验证静态资源与响应头、匿名访问限制、会话和 CSRF 校验。经 `apply_basic` 重置密码后，旧会话和旧密码失效，新密码可登录，注销后会话失效。
 - 同一 rootfs 中启用捕获并配置设备，验证 manager 启动、四个官方 tag、LAN 网段排除、网关诊断、MAC 规范化、真实 nft 表及 `route_localnet` 的设置和还原、正常停止与 SIGKILL 后 guard 清理。MCP 无令牌返回 401，带令牌完成初始化与 `tools/list`，只暴露只读的 `flows`，GET 返回 405。
 - IPK 解包检查：control 字段、control scripts、数据归档条目和权限正确；二进制、init、rpcd 包装为可执行，数据与视图为 `0644`。

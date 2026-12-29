@@ -2,7 +2,9 @@ package manager
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -272,6 +274,119 @@ func TestManager_ListFlows_RejectsInvalidFilters(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// FLOW-08：比较整个结果对象，避免统计响应意外携带会话明细。
+func assertFlowStats(t *testing.T, env *testEnv, params any, wantJSON string) {
+	t.Helper()
+	var want map[string]any
+	if err := json.Unmarshal([]byte(wantJSON), &want); err != nil {
+		t.Fatal(err)
+	}
+	got, rpcErr, code := callRPC[map[string]any](t, env.rpc, "flow_stats", params)
+	if rpcErr != nil || code != http.StatusOK || !reflect.DeepEqual(got, want) {
+		t.Fatalf("flow_stats code=%d err=%+v got=%v want=%v", code, rpcErr, got, want)
+	}
+}
+
+func TestManager_FlowStats_FiltersBeforeTruncationAcrossPages(t *testing.T) {
+	env := startTestManager(t, testBaseConfig(t))
+	store := env.m.flowStore()
+	since := time.Now().UTC().Add(-time.Hour)
+	until := since.Add(time.Duration(maxFlowListLimit+1) * time.Second)
+	base := flowAPITestFlow("oldest", since)
+	base.Path = "/" + strings.Repeat("x", 1024) + "/Orders"
+	for i := 1; i <= maxFlowListLimit; i++ {
+		f := base
+		f.ID = fmt.Sprintf("newer-%d", i)
+		f.StartedAt = since.Add(time.Duration(i) * time.Second)
+		flowAPIRecord(t, store, f)
+	}
+	oldest := base
+	oldest.Status, oldest.Error, oldest.DurationMS = 599, "reset", 100
+	flowAPIRecord(t, store, oldest)
+
+	// 每条干扰记录只违反一项条件。
+	excluded := []func(*flow.Flow){
+		func(f *flow.Flow) { f.StartedAt = since.Add(-time.Nanosecond) },
+		func(f *flow.Flow) { f.StartedAt = until },
+		func(f *flow.Flow) { f.DeviceMAC = "AA:BB:CC:DD:EE:02" },
+		func(f *flow.Flow) { f.Host = "other.example" },
+		func(f *flow.Flow) { f.Upstream = "proxy" },
+		func(f *flow.Flow) { f.Method = "POST" },
+		func(f *flow.Flow) { f.Protocol = flow.ProtocolH2 },
+		func(f *flow.Flow) { f.Path = "/" },
+	}
+	for i, change := range excluded {
+		f := base
+		f.ID = fmt.Sprintf("excluded-%d", i)
+		change(&f)
+		flowAPIRecord(t, store, f)
+	}
+	flowAPIWaitCount(t, env, maxFlowListLimit+1+len(excluded))
+
+	assertFlowStats(t, env, map[string]any{
+		"device_mac": "aa-bb-cc-dd-ee-01", "host": " EXAMPLE.COM. ", "upstream": "direct",
+		"method": " get ", "protocol": " HTTP1 ", "keyword": " orders ", "since": since, "until": until,
+		"offset": 0, "limit": 0,
+	}, `{"count":101,"failed":1,"request_bytes":1010,"response_bytes":2020,
+		"mean_ms":5.9,"max_ms":100,"statuses":{"2xx":100,"5xx":1}}`)
+}
+
+func TestManager_FlowStats_StatusAndDuration(t *testing.T) {
+	env := startTestManager(t, testBaseConfig(t))
+	store := env.m.flowStore()
+	flows := []flow.Flow{
+		{Status: 0, DurationMS: -1, Error: "timeout"}, {Status: 0, DurationMS: -1},
+		{Status: 99, DurationMS: -1}, {Status: 100, DurationMS: -1},
+		{Status: 200, DurationMS: 0, Error: "reset"}, {Status: 399, DurationMS: 1},
+		{Status: 400, DurationMS: 2}, {Status: 599, DurationMS: 2, Error: "reset"},
+		{Status: 600, DurationMS: -1},
+	}
+	for _, f := range flows {
+		flowAPIRecord(t, store, f)
+	}
+	flowAPIWaitCount(t, env, len(flows))
+	for _, tc := range []struct{ name, status, want string }{
+		{"全量分类与四舍五入", "", `{"count":9,"failed":4,"request_bytes":0,"response_bytes":0,"mean_ms":1.3,"max_ms":2,
+			"statuses":{"none":2,"other":2,"1xx":1,"2xx":1,"3xx":1,"4xx":1,"5xx":1}}`},
+		{"失败不重复", " Failed ", `{"count":4,"failed":4,"request_bytes":0,"response_bytes":0,"mean_ms":1.3,"max_ms":2,
+			"statuses":{"none":1,"2xx":1,"4xx":1,"5xx":1}}`},
+		{"零耗时有效", "200", `{"count":1,"failed":1,"request_bytes":0,"response_bytes":0,"mean_ms":0,"max_ms":0,"statuses":{"2xx":1}}`},
+		{"无有效耗时", "1xx", `{"count":1,"failed":0,"request_bytes":0,"response_bytes":0,"mean_ms":null,"max_ms":null,"statuses":{"1xx":1}}`},
+		{"无匹配", "404", `{"count":0,"failed":0,"request_bytes":0,"response_bytes":0,"mean_ms":null,"max_ms":null,"statuses":{}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertFlowStats(t, env, flow.Query{Status: tc.status}, tc.want)
+		})
+	}
+}
+
+func TestManager_FlowStats_RejectsInvalidQuery(t *testing.T) {
+	env := startTestManager(t, testBaseConfig(t))
+	for _, params := range []string{
+		`{"offset":1}`, `{"offset":-1}`, `{"limit":1}`, `{"limit":-1}`,
+		`{"device_mac":"invalid"}`, `{"host":"*.example"}`, `{"protocol":"h3"}`, `{"status":"6xx"}`,
+		`{"since":"invalid"}`, `{"since":"2026-01-02T00:00:00Z","until":"2026-01-01T00:00:00Z"}`,
+		`{"unexpected":true}`,
+	} {
+		t.Run(params, func(t *testing.T) {
+			_, rpcErr, code := callRPC[struct{}](t, env.rpc, "flow_stats", json.RawMessage(params))
+			if rpcErr == nil || rpcErr.Code != CodeBadRequest || code != http.StatusBadRequest {
+				t.Fatalf("flow_stats code=%d err=%+v", code, rpcErr)
+			}
+		})
+	}
+}
+
+func TestManager_FlowStats_Canceled(t *testing.T) {
+	env := startTestManager(t, testBaseConfig(t))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := env.m.dispatchRPC(ctx, rpcRequest{Method: "flow_stats"})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("flow_stats err=%v, want context.Canceled", err)
 	}
 }
 

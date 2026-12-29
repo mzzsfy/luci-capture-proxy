@@ -1,6 +1,7 @@
 package flow
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -240,24 +241,46 @@ func (s *Store) ListSummaries(query Query) ([]Summary, error) {
 }
 
 func listFlowViews[T any](s *Store, query Query, match func(*queryFilter, *T) bool) ([]T, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.closed {
-		return nil, ErrClosed
-	}
-	filter, err := query.filter()
+	items := make([]T, 0)
+	skipped := 0
+	err := scanFlowViews(context.Background(), s, query, match, func(item *T) bool {
+		if skipped < query.Offset {
+			skipped++
+			return true
+		}
+		items = append(items, *item)
+		return query.Limit <= 0 || len(items) < query.Limit
+	})
 	if err != nil {
 		return nil, err
 	}
-	items := make([]T, 0)
-	err = s.db.View(func(tx *bbolt.Tx) error {
+	return items, nil
+}
+
+// scanFlowViews 在同一快照中按时间倒序遍历原始匹配项，visit 返回 false 时停止。
+func scanFlowViews[T any](ctx context.Context, s *Store, query Query, match func(*queryFilter, *T) bool, visit func(*T) bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return ErrClosed
+	}
+	filter, err := query.filter()
+	if err != nil {
+		return err
+	}
+	return s.db.View(func(tx *bbolt.Tx) error {
 		bucket := tx.Bucket([]byte(flowsBucket))
 		if bucket == nil {
 			return nil
 		}
-		skipped := 0
 		cursor := bucket.Cursor()
 		for key, value := cursor.First(); key != nil; key, value = cursor.Next() {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			startedAt, ok := startedAtFromKey(key)
 			if !ok {
 				continue
@@ -272,24 +295,12 @@ func listFlowViews[T any](s *Store, query Query, match func(*queryFilter, *T) bo
 			if err := json.Unmarshal(value, &item); err != nil {
 				return fmt.Errorf("解析 flow: %w", err)
 			}
-			if !match(&filter, &item) {
-				continue
-			}
-			if skipped < query.Offset {
-				skipped++
-				continue
-			}
-			items = append(items, item)
-			if query.Limit > 0 && len(items) >= query.Limit {
+			if match(&filter, &item) && !visit(&item) {
 				break
 			}
 		}
-		return nil
+		return ctx.Err()
 	})
-	if err != nil {
-		return nil, err
-	}
-	return items, nil
 }
 
 // Get 按 Flow ID 返回完整记录；不存在时 ok 为 false。
@@ -353,25 +364,28 @@ func (q Query) filter() (queryFilter, error) {
 	return queryFilter{Query: q, matchStatus: matchStatus}, err
 }
 
+const (
+	statusClassSize = 100
+	maxHTTPStatus   = 599
+)
+
+func failed(code int, message string) bool {
+	return message != "" || (code >= http.StatusBadRequest && code <= maxHTTPStatus)
+}
+
 func statusFilter(status string) (func(int, string) bool, error) {
-	const (
-		classSize = 100
-		maxStatus = 599
-	)
 	switch status {
 	case "":
 		return nil, nil
 	case "error":
 		return func(_ int, message string) bool { return message != "" }, nil
 	case "failed":
-		return func(code int, message string) bool {
-			return message != "" || (code >= http.StatusBadRequest && code <= maxStatus)
-		}, nil
+		return failed, nil
 	}
 	if len(status) == 3 && status[0] >= '1' && status[0] <= '5' {
 		if status[1:] == "xx" {
 			class := int(status[0] - '0')
-			return func(code int, _ string) bool { return code/classSize == class }, nil
+			return func(code int, _ string) bool { return code/statusClassSize == class }, nil
 		}
 		if exact, err := strconv.Atoi(status); err == nil {
 			return func(code int, _ string) bool { return code == exact }, nil

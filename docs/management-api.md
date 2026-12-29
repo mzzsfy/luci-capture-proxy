@@ -212,6 +212,18 @@ Web 凭据规则：
 
 列表不包含 `request_headers`、`response_headers`、`request_body_sample`、`response_body_sample`、`protocol_content`、`protocol_content_truncated` 与 `route_id`，并对 `host`、`method`、`path`、`upstream`、`error` 等摘要文本按列表上限截断，避免大字段进入列表；需要完整文本、头部、正文样本或路由时用 `get_flow` 按 ID 读取，协议内容用 `get_flow_content` 读取。
 
+### `flow_stats`
+
+手动统计全部匹配记录。参数与 `list_flows` 的筛选项一致，不传分页参数；非零 `offset` 或 `limit` 返回 `bad_request`。例如 `{"status":"failed","protocol":"h2"}`。在单个只读快照中扫描并累加，不返回会话明细。数据量大时请限定时间范围。此方法只通过本机管理 RPC 及认证后的 Web 提供，不加入 LuCI 或 MCP。
+
+结果示例：
+
+```json
+{"count":3,"failed":3,"request_bytes":120,"response_bytes":340,"mean_ms":16.7,"max_ms":30,"statuses":{"4xx":1,"5xx":1,"none":1}}
+```
+
+`count` 为匹配总数，`failed` 按同名筛选规则计数，不重复。`statuses` 只包含实际出现的状态组（`1xx` 至 `5xx`，`none` 表示没有状态码，`other` 表示其他非零状态码），空结果为 `{}`。`mean_ms` 和 `max_ms` 只统计非负耗时，平均值四舍五入至一位小数；没有有效耗时时二者均为 `null`。
+
 ### `get_flow`
 
 参数：

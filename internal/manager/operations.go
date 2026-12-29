@@ -87,6 +87,34 @@ func (m *Manager) ListFlows(query flow.Query) ([]flow.Summary, error) {
 	if query.Offset < 0 {
 		return nil, newApplyError(CodeBadRequest, "offset 不能为负", nil)
 	}
+	store, err := m.prepareFlowQuery(&query)
+	if err != nil {
+		return nil, err
+	}
+	flows, err := store.ListSummaries(query)
+	if err != nil {
+		return nil, fmt.Errorf("读取 flow: %w", err)
+	}
+	return flows, nil
+}
+
+// FlowStats 汇总全部匹配的 flow，不接受分页。
+func (m *Manager) FlowStats(ctx context.Context, query flow.Query) (flow.Stats, error) {
+	if query.Offset != 0 || query.Limit != 0 {
+		return flow.Stats{}, newApplyError(CodeBadRequest, "统计不支持 offset 或 limit 分页", nil)
+	}
+	store, err := m.prepareFlowQuery(&query)
+	if err != nil {
+		return flow.Stats{}, err
+	}
+	stats, err := store.Stats(ctx, query)
+	if err != nil {
+		return flow.Stats{}, fmt.Errorf("统计 flow: %w", err)
+	}
+	return stats, nil
+}
+
+func (m *Manager) prepareFlowQuery(query *flow.Query) (*flow.Store, error) {
 	if !query.Since.IsZero() && !query.Until.IsZero() && query.Since.After(query.Until) {
 		return nil, newApplyError(CodeBadRequest, "since 不能晚于 until", nil)
 	}
@@ -111,11 +139,7 @@ func (m *Manager) ListFlows(query flow.Query) ([]flow.Summary, error) {
 	if store == nil {
 		return nil, newApplyError(CodeNotReady, "flow 存储未就绪", nil)
 	}
-	flows, err := store.ListSummaries(query)
-	if err != nil {
-		return nil, fmt.Errorf("读取 flow: %w", err)
-	}
-	return flows, nil
+	return store, nil
 }
 
 // GetFlow 按 Flow ID 返回包含头部与正文样本的完整 flow。

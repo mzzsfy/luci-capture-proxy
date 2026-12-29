@@ -17,6 +17,14 @@ const NS_PER_MS = 1_000_000n;
 const FRACTION_DIGITS = 9;
 const JSON_DEPTH_LIMIT = 32;
 const JSON_DISPLAY_LIMIT = 512 * 1024;
+const FOLLOW_SECONDS = 5;
+const PRESET_NAME_LIMIT = 40;
+const COMPARE_LIMIT = 2;
+const DIFF_LINE_LIMIT = 500;
+const DIFF_CELL_LIMIT = 120000;
+const DIFF_MAX_LINES = 2000;
+const DIFF_LINE_CHARS = 2000;
+const DIFF_CONTEXT_LINES = 2;
 const PAGE_SORTS = [
 	{ value: '', label: '最新优先' },
 	{ value: 'duration_ms', label: '耗时最长' },
@@ -26,6 +34,68 @@ const PAGE_SORTS = [
 
 function defaultFilters() {
 	return { device_mac: '', host: '', upstream: '', keyword: '', method: '', protocol: '', status: '', since: '', until: '', limit: DEFAULT_LIMIT };
+}
+
+function loadPresets(key) {
+	try {
+		const stored = JSON.parse(window.localStorage.getItem(key) || '[]');
+		const fields = Object.keys(defaultFilters());
+		return stored.filter(item => item && typeof item.name === 'string' && item.name.trim() &&
+			item.name.length <= PRESET_NAME_LIMIT && item.filters && LIMIT_OPTIONS.includes(item.filters.limit) &&
+			fields.every(field => field === 'limit' || typeof item.filters[field] === 'string'));
+	} catch (_) {
+		return [];
+	}
+}
+
+function presetControls(view) {
+	const key = 'capture-proxy:flow-filters:' + CP.session.username;
+	const panel = E('details', { 'class': 'cp-flow-more cp-presets' });
+	function draw(selected) {
+		const items = loadPresets(key);
+		const select = common.select([ { value: '', label: '选择已保存的筛选' } ].concat(
+			items.map(item => ({ value: item.name, label: item.name }))
+		), selected, { name: 'saved_filter', 'aria-label': '常用筛选' });
+		const name = common.input('', { name: 'preset_name', placeholder: '例如：失败请求', maxlength: PRESET_NAME_LIMIT, 'aria-label': '筛选名称' });
+		function store(next, choice) {
+			try {
+				window.localStorage.setItem(key, JSON.stringify(next));
+			} catch (_) {
+				throw new Error('无法写入浏览器本地存储，请检查站点权限和剩余空间');
+			}
+			draw(choice);
+		}
+		const save = common.button('保存筛选', { 'class': 'btn' }, () => common.press(save, async () => {
+			const label = name.value.trim();
+			if (!label)
+				throw new Error('请填写筛选名称');
+			const filters = view.readFilters();
+			if (loadPresets(key).some(item => item.name === label) && !await common.confirm('覆盖筛选', `替换“${label}”的条件？`, '覆盖', false))
+				return;
+			store(loadPresets(key).filter(item => item.name !== label).concat({ name: label, filters }), label);
+			common.notify('info', '已在当前浏览器保存筛选');
+		}));
+		const apply = common.button('应用筛选', { 'class': 'btn' }, () => common.press(apply, () => {
+			const { filters } = items.find(item => item.name === select.value);
+			return view.queryNow(filters, 0);
+		}));
+		const remove = common.button('删除筛选', { 'class': 'btn' }, () => common.press(remove, async () => {
+			const label = select.value;
+			if (await common.confirm('删除筛选', `删除浏览器内的“${label}”？不会删除会话。`, '删除', true))
+				store(loadPresets(key).filter(item => item.name !== label), '');
+		}));
+		const sync = () => { apply.disabled = remove.disabled = !select.value; };
+		select.addEventListener('change', sync);
+		sync();
+		dom.content(panel, [
+			E('summary', {}, `常用筛选（${items.length}）`),
+			E('div', { 'class': 'cp-actions' }, [ select, apply, remove ]),
+			E('div', { 'class': 'cp-actions' }, [ name, save ]),
+			E('p', { 'class': 'cp-muted' }, '保存当前表单，包括关键字和时间范围。仅以明文保存在本浏览器，退出后仍保留，请勿在共用设备上保存敏感条件。')
+		]);
+	}
+	draw('');
+	return panel;
 }
 
 function statusGroup(status) {
@@ -50,17 +120,18 @@ function pageStats(flows) {
 	}
 	if (times.length) {
 		times.sort((a, b) => a - b);
-		stats.mean_ms = Number((times.reduce((sum, value) => sum + value, 0) / times.length).toFixed(1));
+		stats.mean_ms = Math.round(times.reduce((sum, value) => sum + value, 0) * 10 / times.length) / 10;
 		stats.p95_ms = times[Math.ceil(times.length * 0.95) - 1];
 	}
 	return stats;
 }
 
-function statsPanel(stats) {
+function statsPanel(stats, all = false) {
 	const duration = value => value == null ? '—' : value + ' ms';
 	const cells = [
-		[ '本页请求', stats.count ], [ '失败', stats.failed ],
-		[ '平均耗时', duration(stats.mean_ms) ], [ 'P95 耗时', duration(stats.p95_ms) ],
+		[ all ? '全部匹配' : '本页请求', stats.count ], [ '失败', stats.failed ],
+		[ '平均耗时', duration(stats.mean_ms) ],
+		all ? [ '最长耗时', duration(stats.max_ms) ] : [ 'P95 耗时', duration(stats.p95_ms) ],
 		[ '请求字节', common.formatBytes(stats.request_bytes) ], [ '响应字节', common.formatBytes(stats.response_bytes) ]
 	];
 	return E('div', { 'class': 'cp-flow-summary', role: 'status' }, [
@@ -140,7 +211,7 @@ function parseLocalDate(text, label) {
 }
 
 function buildFlowQuery(filters, offset) {
-	var query = { offset: offset, limit: filters.limit };
+	const query = offset === undefined ? {} : { offset, limit: filters.limit };
 	for (const key of [ 'device_mac', 'host', 'upstream', 'method', 'protocol', 'status', 'keyword' ]) {
 		if (filters[key])
 			query[key] = filters[key];
@@ -221,6 +292,210 @@ function sampleBlock(title, value) {
 		E('p', { 'class': 'cp-muted' }, [ 'UTF-8 文本样本（' + decoded.bytes + ' 字节）。' ]),
 		pre
 	]);
+}
+
+function comparisonBytes(value) {
+	const exact = Number(value) || 0;
+	const formatted = common.formatBytes(exact);
+	return formatted === exact + ' B' ? formatted : formatted + '（' + exact + ' B）';
+}
+
+function comparisonInfoText(flow, config) {
+	return [
+		[ '设备', deviceLabel(config, flow.device_mac) ],
+		[ '协议', PROTOCOL_LABELS[flow.protocol] || flow.protocol || '—' ],
+		[ 'Host 来源', HOST_SOURCE_LABELS[flow.host_source] || flow.host_source || '—' ],
+		[ 'Host', flow.host || '—' ],
+		[ '方法', flow.method || '—' ],
+		[ '路径', flow.path || '—' ],
+		[ '状态', flow.status ? String(flow.status) : '—' ],
+		[ '耗时', flow.duration_ms == null ? '—' : flow.duration_ms + ' ms' ],
+		[ '请求字节', comparisonBytes(flow.request_bytes) ],
+		[ '响应字节', comparisonBytes(flow.response_bytes) ],
+		[ '上游', flow.upstream === 'direct' ? '直连' : (flow.upstream || '—') ],
+		[ '路由', flow.route_id || '—' ],
+		[ '错误', flow.error || '—' ]
+	].map(row => row[0] + ': ' + row[1]).join('\n');
+}
+
+function comparisonSample(leftValue, rightValue) {
+	const left = common.decodeBodySample(leftValue);
+	const right = common.decodeBodySample(rightValue);
+	let leftText = left.kind === 'empty' ? '（无采样）' : left.text;
+	let rightText = right.kind === 'empty' ? '（无采样）' : right.text;
+	const notes = [];
+	if (left.kind === 'text' && right.kind === 'text') {
+		const prettyLeft = formatJSONSample(left.text);
+		const prettyRight = formatJSONSample(right.text);
+		if (prettyLeft !== null && prettyRight !== null) {
+			leftText = prettyLeft;
+			rightText = prettyRight;
+			notes.push('有效 JSON 样本已缩进后比较。');
+		}
+	}
+	if ((left.kind !== 'empty' && left.kind !== 'text') || (right.kind !== 'empty' && right.kind !== 'text'))
+		notes.push('非 UTF-8 样本按 base64 文本比较。');
+	return { leftText, rightText, notes };
+}
+
+function diffOperations(beforeText, afterText) {
+	const left = beforeText.split(/\r?\n/);
+	const right = afterText.split(/\r?\n/);
+	let prefix = 0;
+	while (prefix < left.length && prefix < right.length && left[prefix] === right[prefix])
+		prefix++;
+	let suffix = 0;
+	while (suffix < left.length - prefix && suffix < right.length - prefix &&
+		left[left.length - 1 - suffix] === right[right.length - 1 - suffix])
+		suffix++;
+	const a = left.slice(prefix, left.length - suffix);
+	const b = right.slice(prefix, right.length - suffix);
+	let middle;
+	let fallback = false;
+	if (a.length * b.length > DIFF_CELL_LIMIT || a.length + b.length > DIFF_MAX_LINES) {
+		middle = a.map(text => ({ type: 'del', text })).concat(b.map(text => ({ type: 'add', text })));
+		fallback = a.length > 0 && b.length > 0;
+	} else {
+		const table = Array.from({ length: a.length + 1 }, () => new Uint32Array(b.length + 1));
+		for (let i = a.length - 1; i >= 0; i--) {
+			for (let j = b.length - 1; j >= 0; j--)
+				table[i][j] = a[i] === b[j] ? table[i + 1][j + 1] + 1 : Math.max(table[i + 1][j], table[i][j + 1]);
+		}
+		middle = [];
+		let i = 0;
+		let j = 0;
+		while (i < a.length && j < b.length) {
+			if (a[i] === b[j]) {
+				middle.push({ type: 'same', text: a[i] });
+				i++;
+				j++;
+			} else if (table[i + 1][j] >= table[i][j + 1]) {
+				middle.push({ type: 'del', text: a[i++] });
+			} else {
+				middle.push({ type: 'add', text: b[j++] });
+			}
+		}
+		while (i < a.length)
+			middle.push({ type: 'del', text: a[i++] });
+		while (j < b.length)
+			middle.push({ type: 'add', text: b[j++] });
+	}
+	const ops = left.slice(0, prefix).map(text => ({ type: 'same', text }))
+		.concat(middle)
+		.concat(left.slice(left.length - suffix).map(text => ({ type: 'same', text })));
+	return { ops, fallback };
+}
+
+function diffSection(title, beforeText, afterText, notes) {
+	const different = beforeText !== afterText;
+	const section = { title, beforeText, afterText, different, ops: [], added: 0, removed: 0, notes: (notes || []).slice() };
+	if (!different)
+		return section;
+	const result = diffOperations(beforeText, afterText);
+	section.ops = result.ops;
+	for (const op of result.ops) {
+		if (op.type === 'del')
+			section.removed++;
+		else if (op.type === 'add')
+			section.added++;
+	}
+	if (result.fallback)
+		section.notes.push('内容行数较多，未逐行对齐，按整段展示。');
+	if (section.added === 0 && section.removed === 0)
+		section.notes.push('仅换行符不同。');
+	return section;
+}
+
+function diffSectionSummary(section) {
+	if (!section.different)
+		return '相同';
+	if (section.added === 0 && section.removed === 0)
+		return '仅换行符不同';
+	return '+' + section.added + ' / -' + section.removed;
+}
+
+function contextDiffOps(ops) {
+	const keep = new Array(ops.length).fill(false);
+	for (let i = 0; i < ops.length; i++) {
+		if (ops[i].type === 'same')
+			continue;
+		for (let j = Math.max(0, i - DIFF_CONTEXT_LINES); j <= Math.min(ops.length - 1, i + DIFF_CONTEXT_LINES); j++)
+			keep[j] = true;
+	}
+	const out = [];
+	let gap = false;
+	for (let i = 0; i < ops.length; i++) {
+		if (!keep[i]) {
+			gap = true;
+			continue;
+		}
+		if (gap && out.length)
+			out.push({ type: 'gap', text: '（中间行未显示）' });
+		gap = false;
+		out.push(ops[i]);
+	}
+	return out;
+}
+
+function diffSectionNode(section) {
+	const details = E('details', { 'class': 'cp-diff-section', open: section.different ? 'open' : null });
+	details.appendChild(E('summary', {}, section.title + ' · ' + diffSectionSummary(section)));
+	section.notes.forEach(note => details.appendChild(E('p', { 'class': 'cp-muted' }, note)));
+	if (!section.different) {
+		details.appendChild(E('pre', { 'class': 'cp-diff-same' }, section.beforeText));
+		return details;
+	}
+	let ops = section.ops;
+	if (ops.length > DIFF_LINE_LIMIT) {
+		ops = contextDiffOps(ops);
+		details.appendChild(E('p', { 'class': 'cp-muted' }, '行数较多，仅展示差异附近的内容。'));
+	}
+	if (ops.length > DIFF_LINE_LIMIT) {
+		ops = ops.slice(0, DIFF_LINE_LIMIT);
+		details.appendChild(E('p', { 'class': 'cp-muted' }, '内容较多，仅展示前 ' + DIFF_LINE_LIMIT + ' 行。'));
+	}
+	const lines = E('div', { 'class': 'cp-diff-lines' });
+	ops.forEach(function(op) {
+		const prefix = op.type === 'del' ? '- ' : op.type === 'add' ? '+ ' : op.type === 'gap' ? '… ' : '  ';
+		const text = op.text.length > DIFF_LINE_CHARS ? op.text.slice(0, DIFF_LINE_CHARS) + ' …（本行已截断）' : op.text;
+		lines.appendChild(E('div', { 'class': 'cp-diff-line cp-diff-' + op.type }, prefix + text));
+	});
+	details.appendChild(lines);
+	return details;
+}
+
+function comparisonLegend(label, flow) {
+	const result = [
+		(flow.method || '—') + ' ' + (flow.host || '—') + (flow.path || ''),
+		flow.status ? String(flow.status) : '—',
+		flow.duration_ms == null ? '—' : flow.duration_ms + ' ms'
+	].join(' · ');
+	return E('div', {}, [
+		E('strong', {}, label), ' ',
+		E('span', { 'class': 'cp-code' }, flow.id || '—'), ' · ',
+		common.formatTime(flow.started_at), ' · ', result
+	]);
+}
+
+function comparisonContent(a, b, config) {
+	const requestSample = comparisonSample(a.request_body_sample, b.request_body_sample);
+	const responseSample = comparisonSample(a.response_body_sample, b.response_body_sample);
+	const sections = [
+		diffSection('基本信息', comparisonInfoText(a, config), comparisonInfoText(b, config)),
+		diffSection('请求头', headerText(a.request_headers), headerText(b.request_headers)),
+		diffSection('响应头', headerText(a.response_headers), headerText(b.response_headers)),
+		diffSection('请求正文样本', requestSample.leftText, requestSample.rightText, requestSample.notes),
+		diffSection('响应正文样本', responseSample.leftText, responseSample.rightText, responseSample.notes)
+	];
+	const changed = sections.filter(section => section.different);
+	return [
+		E('div', { 'class': 'cp-compare-legend' }, [ comparisonLegend('A', a), comparisonLegend('B', b) ]),
+		E('p', { 'class': changed.length ? 'cp-compare-summary' : 'cp-muted' },
+			changed.length ? '差异区域：' + changed.map(section => section.title + '（' + diffSectionSummary(section) + '）').join('、')
+				: '未发现差异（仅比较已保存的基本信息、头部和正文样本）。'),
+		...sections.map(diffSectionNode),
+		E('p', { 'class': 'cp-muted cp-compare-note' }, '对比范围：基本信息、请求/响应头与正文样本。头部和样本仅覆盖已保存部分，不比较协议内容、ID 和时间。')
+	];
 }
 
 function protocolPluginLabel(status, pluginID) {
@@ -336,7 +611,8 @@ CP.views.define('flows', {
 			sort: '',
 			offset: 0,
 			flows: data.flows,
-			lastCount: data.flows.length
+			lastCount: data.flows.length,
+			selected: []
 		};
 		this.draw();
 		return this.root;
@@ -344,6 +620,60 @@ CP.views.define('flows', {
 
 	draw: function() {
 		dom.content(this.root, this.build());
+	},
+	stopFollowing: function() {
+		if (!this.following)
+			return;
+		clearTimeout(this.following.timer);
+		this.following = null;
+		this.followButton.textContent = '自动刷新';
+		this.followButton.setAttribute('aria-pressed', 'false');
+		this.followHint.textContent = '';
+	},
+
+	toggleFollow: function() {
+		if (this.following)
+			return this.stopFollowing();
+		if (this.state.offset || this.pendingList)
+			return;
+		const session = this.following = {};
+		this.followButton.textContent = '暂停刷新';
+		this.followButton.setAttribute('aria-pressed', 'true');
+		this.followHint.textContent = `每 ${FOLLOW_SECONDS} 秒刷新首页`;
+		const current = () => this.following === session && document.contains(this.root);
+		const busy = () => document.hidden || this.detailLoading || document.querySelector('.cp-modal-body') || this.records.contains(document.activeElement);
+		const schedule = () => { session.timer = setTimeout(poll, FOLLOW_SECONDS * 1000); };
+		const poll = async () => {
+			if (!current())
+				return;
+			if (this.pollPending || busy()) {
+				schedule();
+				return;
+			}
+			this.pollPending = true;
+			try {
+				const result = await common.call('list_flows', buildFlowQuery(this.state.filters, 0));
+				if (!current())
+					return;
+				const rows = result.flows || [];
+				if (!busy() && (rows.length !== this.state.flows.length || rows.some((row, i) => row.id !== this.state.flows[i].id))) {
+					this.pruneCompareSelection(rows);
+					this.state.flows = rows;
+					this.state.lastCount = rows.length;
+					this.drawRecords();
+				}
+				this.followHint.textContent = `每 ${FOLLOW_SECONDS} 秒 · 最近检查 ${new Date().toLocaleTimeString()}`;
+				schedule();
+			} catch (err) {
+				if (current()) {
+					this.stopFollowing();
+					common.notifyError(err);
+				}
+			} finally {
+				this.pollPending = false;
+			}
+		};
+		schedule();
 	},
 
 	build: function() {
@@ -356,6 +686,8 @@ CP.views.define('flows', {
 		var deviceOptions = [ { value: '', label: '全部设备' } ].concat(devices.map(function(device) {
 			return { value: device.mac, label: (device.name || '未命名') + '（' + device.mac + '）' };
 		}));
+		if (filters.device_mac && !deviceOptions.some(item => item.value === filters.device_mac))
+			deviceOptions.push({ value: filters.device_mac, label: '历史设备（' + filters.device_mac + '）' });
 
 		var upstreamNames = [ 'direct' ].concat(upstreams.map(function(upstream) { return upstream.name; }).filter(function(name) { return !!name; }));
 
@@ -387,9 +719,14 @@ CP.views.define('flows', {
 			});
 		});
 
-		var refreshButton = common.button('刷新', {}, function(ev) {
+		var refreshButton = common.button('刷新', { 'class': 'btn' }, function(ev) {
 			common.press(ev.currentTarget, function() { return self.refresh(); });
 		});
+		this.followButton = common.button('自动刷新', {
+			'class': 'btn', 'aria-pressed': 'false', disabled: this.state.offset > 0,
+			title: this.state.offset ? '回到第一页后可开启' : '定时检查已提交条件的第一页'
+		}, () => this.toggleFollow());
+		this.followHint = E('span', { 'class': 'cp-muted' }, this.state.offset ? '仅首页可自动刷新' : '');
 
 		const resetButton = common.button('重置筛选', { 'class': 'btn' }, function(ev) {
 			common.press(ev.currentTarget, () => self.queryNow(defaultFilters(), 0));
@@ -406,7 +743,7 @@ CP.views.define('flows', {
 			])
 		]);
 		const fields = E('div', { 'class': 'cp-flow-filters', keydown: function(ev) {
-			if (ev.key === 'Enter' && !ev.isComposing && ev.target.tagName === 'INPUT') {
+			if (ev.key === 'Enter' && !ev.isComposing && ev.target.tagName === 'INPUT' && ev.target.name !== 'preset_name') {
 				ev.preventDefault();
 				queryButton.click();
 			}
@@ -417,8 +754,8 @@ CP.views.define('flows', {
 				common.formRow('协议', this.protocolFilter),
 				common.formRow('状态', this.statusFilter)
 			]),
-			advanced,
-			E('div', { 'class': 'cp-actions' }, [ queryButton, resetButton, refreshButton, clearButton ]),
+			E('div', { 'class': 'cp-flow-options' }, [ advanced, presetControls(this) ]),
+			E('div', { 'class': 'cp-actions' }, [ queryButton, resetButton, refreshButton, this.followButton, this.followHint, clearButton ]),
 			E('datalist', { id: 'cp-methods' }, [ 'GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS' ].map(value => E('option', { value }))),
 			E('datalist', { id: 'cp-statuses' }, [
 				E('option', { value: 'failed' }, '失败：4xx、5xx 或记录了错误'),
@@ -430,6 +767,48 @@ CP.views.define('flows', {
 			}))
 		]);
 
+		const snapshot = E('div', { 'class': 'cp-flow-snapshot' });
+		const statsButton = common.button('全部匹配统计', { 'class': 'btn' }, () => common.press(statsButton, async () => {
+			if (this.pendingList)
+				return;
+			const ticket = this.pendingStats = {};
+			statsButton.textContent = '统计中…';
+			try {
+				const stats = await common.call('flow_stats', buildFlowQuery(this.state.filters));
+				if (ticket === this.pendingStats)
+					dom.content(snapshot, [
+						statsPanel(stats, true),
+						E('p', { 'class': 'cp-muted' }, `统计完成：${new Date().toLocaleString()} · 快照不会自动更新`)
+					]);
+			} catch (err) {
+				if (ticket === this.pendingStats)
+					throw err;
+			} finally {
+				statsButton.textContent = '全部匹配统计';
+			}
+		}));
+		this.records = E('div');
+		this.drawRecords();
+		return [
+			E('h2', {}, 'Flows'),
+			E('p', { 'class': 'cp-muted' }, '在已保存的会话中查询。failed 匹配 4xx、5xx 或有错误的记录；error 只匹配有错误的记录。'),
+			common.section('过滤条件', [ fields ]),
+			common.section('记录', [
+				E('div', { 'class': 'cp-actions' }, [ statsButton, E('span', { 'class': 'cp-muted' }, '按已提交的条件跨页汇总，数据较多时请先限定时间。') ]),
+				snapshot, this.records
+			])
+		];
+	},
+
+	drawRecords: function() {
+		const self = this;
+		if (!Array.isArray(this.state.selected))
+			this.state.selected = [];
+		this.compareButton = null;
+		this.clearCompareButton = null;
+		const config = this.store.config || {};
+		const oldChart = this.records.querySelector('.cp-waterfall');
+		const scrollLeft = this.records.querySelector('.cp-flow-table')?.scrollLeft || 0;
 		var flows = this.state.flows;
 		var listNode;
 
@@ -437,6 +816,7 @@ CP.views.define('flows', {
 			listNode = E('p', { 'class': 'cp-muted' }, '没有匹配的 flow。');
 		} else {
 			var header = E('tr', { 'class': 'tr' }, [
+				E('th', { 'class': 'th' }, '对比'),
 				E('th', { 'class': 'th' }, '时间'),
 				E('th', { 'class': 'th' }, '设备'),
 				E('th', { 'class': 'th' }, '协议'),
@@ -451,6 +831,12 @@ CP.views.define('flows', {
 			]);
 
 			var rows = flows.map(function(flow) {
+				const selectBox = common.checkbox(self.state.selected.includes(flow.id), {
+					'class': 'cp-compare-select',
+					'value': flow.id,
+					'aria-label': '选择对比：' + [ flow.method || '—', flow.host || '', flow.path || '', flow.id || '' ].join(' ')
+				});
+				selectBox.addEventListener('change', function() { self.selectCompareFlow(flow, selectBox); });
 				var detailButton = common.button('详情', {}, function(ev) {
 					common.press(ev.currentTarget, function() {
 						return self.loadDetail(flow.id);
@@ -463,6 +849,7 @@ CP.views.define('flows', {
 					statusCell.push(E('div', { 'class': 'cp-warn' }, [ flow.error ]));
 
 				return E('tr', { 'class': 'tr' }, [
+					E('td', { 'class': 'td cp-compare-cell' }, [ selectBox ]),
 					E('td', { 'class': 'td cp-nowrap' }, [ common.formatTime(flow.started_at) ]),
 					E('td', { 'class': 'td' }, [ deviceLabel(config, flow.device_mac) ]),
 					E('td', { 'class': 'td' }, [ PROTOCOL_LABELS[flow.protocol] || flow.protocol || '—' ]),
@@ -494,13 +881,26 @@ CP.views.define('flows', {
 			};
 			sort.addEventListener('change', refreshOrder);
 			refreshOrder();
-			const download = common.button('导出本页统计', { 'class': 'btn', title: '仅导出汇总数字，不含请求内容' }, () => {
+			const download = common.button('导出本页统计', { 'class': 'btn cp-flow-download', title: '仅导出汇总数字，不含请求内容' }, () => {
 				common.downloadText('flow-page-stats.json', JSON.stringify(stats, null, 2), 'application/json');
 			});
+			const compare = common.button('对比所选（' + this.state.selected.length + '/' + COMPARE_LIMIT + '）', {
+				'class': 'btn',
+				'disabled': this.state.selected.length === COMPARE_LIMIT && !this.pendingCompare ? null : 'disabled'
+			}, () => self.compareSelected());
+			const clearCompare = common.button('清除选择', {
+				'class': 'btn',
+				'disabled': this.state.selected.length ? null : 'disabled'
+			}, () => self.clearCompareSelection());
+			this.compareButton = compare;
+			this.clearCompareButton = clearCompare;
 			listNode = [
 				statsPanel(stats),
 				waterfall(flows),
-				E('div', { 'class': 'cp-actions cp-flow-tools' }, [ E('label', { 'for': sort.id }, '本页排序'), sort, download ]),
+				E('div', { 'class': 'cp-actions cp-flow-tools' }, [
+					E('label', { 'for': sort.id }, '本页排序'), sort, download, compare, clearCompare,
+					E('span', { 'class': 'cp-muted cp-compare-hint' }, '勾选两条记录后对比')
+				]),
 				E('div', { 'class': 'cp-table-scroll cp-flow-table', tabindex: '0', role: 'region', 'aria-label': '本页会话列表' }, [
 					E('table', { 'class': 'table' }, [ E('thead', {}, header), body ])
 				])
@@ -524,20 +924,20 @@ CP.views.define('flows', {
 			});
 		});
 
-		return [
-			E('h2', {}, 'Flows'),
-			E('p', { 'class': 'cp-muted' }, '在已保存的会话中查询。failed 匹配 4xx、5xx 或有错误的记录；error 只匹配有错误的记录。'),
-
-			common.section('过滤条件', [ fields ]),
-
-			common.section('记录', [
-				E('div', { 'class': 'cp-actions' },
-					flows.length
-						? [ E('span', {}, [ '显示第 ' + start + '–' + end + ' 条（本页 ' + flows.length + ' 条）' ]), ' ', prevButton, nextButton ]
-						: [ prevButton, nextButton ]),
-				listNode
-			])
-		];
+		dom.content(this.records, [
+			E('div', { 'class': 'cp-actions' }, [
+				flows.length ? E('span', {}, `显示第 ${start}–${end} 条（本页 ${flows.length} 条）`) : null,
+				prevButton, nextButton
+			]),
+			listNode
+		]);
+		const chart = this.records.querySelector('.cp-waterfall');
+		const table = this.records.querySelector('.cp-flow-table');
+		if (chart && oldChart)
+			chart.open = oldChart.open;
+		if (table && scrollLeft)
+			table.scrollLeft = scrollLeft;
+		this.updateCompareControls();
 	},
 
 	readFilters: function() {
@@ -566,6 +966,10 @@ CP.views.define('flows', {
 	},
 
 	queryNow: function(filters, offset) {
+		this.stopFollowing();
+		this.pendingStats = null;
+		this.pendingCompare = null;
+		this.resetCompareSelection();
 		var self = this;
 		var query;
 		try {
@@ -577,18 +981,25 @@ CP.views.define('flows', {
 		return common.call('list_flows', query).then(function(result) {
 			if (ticket !== self.pendingList)
 				return;
+			self.pendingList = null;
 			self.state.filters = filters;
 			self.state.offset = offset;
 			self.state.flows = (result && result.flows) || [];
 			self.state.lastCount = self.state.flows.length;
 			self.draw();
 		}, function(err) {
-			if (ticket === self.pendingList)
+			if (ticket === self.pendingList) {
+				self.pendingList = null;
 				throw common.notifyError(err);
+			}
 		});
 	},
 
 	refresh: function() {
+		this.stopFollowing();
+		this.pendingStats = null;
+		this.pendingCompare = null;
+		this.resetCompareSelection();
 		var self = this;
 		var filters = this.state.filters;
 		var query;
@@ -605,6 +1016,7 @@ CP.views.define('flows', {
 		]).then(function(res) {
 			if (ticket !== self.pendingList)
 				return;
+			self.pendingList = null;
 			self.store.status = res[0];
 			self.store.config = res[1].config;
 			self.store.revision = res[1].revision;
@@ -614,8 +1026,10 @@ CP.views.define('flows', {
 			self.state.lastCount = self.state.flows.length;
 			self.draw();
 		}, function(err) {
-			if (ticket === self.pendingList)
+			if (ticket === self.pendingList) {
+				self.pendingList = null;
 				throw common.notifyError(err);
+			}
 		});
 	},
 
@@ -631,6 +1045,86 @@ CP.views.define('flows', {
 				common.notifyError(err);
 			});
 		});
+	},
+
+	pruneCompareSelection: function(rows) {
+		const kept = this.state.selected.filter(id => rows.some(row => row.id === id));
+		if (kept.length !== this.state.selected.length)
+			this.pendingCompare = null;
+		this.state.selected = kept;
+	},
+
+	selectCompareFlow: function(flow, checkbox) {
+		const selected = this.state.selected;
+		const index = selected.indexOf(flow.id);
+		if (checkbox.checked) {
+			if (index >= 0)
+				return;
+			if (selected.length >= COMPARE_LIMIT) {
+				checkbox.checked = false;
+				common.notify('warning', '最多选择两个请求进行对比');
+				return;
+			}
+			selected.push(flow.id);
+		} else if (index >= 0) {
+			selected.splice(index, 1);
+		} else {
+			return;
+		}
+		this.pendingCompare = null;
+		this.updateCompareControls();
+	},
+
+	updateCompareControls: function() {
+		const count = this.state.selected.length;
+		if (this.compareButton) {
+			this.compareButton.textContent = '对比所选（' + count + '/' + COMPARE_LIMIT + '）';
+			this.compareButton.disabled = count !== COMPARE_LIMIT || !!this.pendingCompare;
+		}
+		if (this.clearCompareButton)
+			this.clearCompareButton.disabled = count === 0;
+	},
+
+	clearCompareSelection: function() {
+		this.resetCompareSelection();
+	},
+
+	resetCompareSelection: function() {
+		this.pendingCompare = null;
+		this.state.selected = [];
+		if (this.records)
+			this.records.querySelectorAll('.cp-compare-select').forEach(box => { box.checked = false; });
+		this.updateCompareControls();
+	},
+
+	compareSelected: async function() {
+		if (this.pendingCompare || this.state.selected.length !== COMPARE_LIMIT)
+			return;
+		const ids = this.state.selected.slice();
+		const ticket = this.pendingCompare = {};
+		this.updateCompareControls();
+		try {
+			const results = await Promise.all(ids.map(id => common.call('get_flow', { id: id })));
+			if (ticket !== this.pendingCompare || this.state.selected.length !== ids.length ||
+				ids.some(id => !this.state.selected.includes(id)))
+				return;
+			const flows = results.map(result => result && result.flow);
+			if (flows.some(flow => !flow || typeof(flow) !== 'object'))
+				throw new Error('get_flow 响应缺少 flow');
+			this.showComparison(flows[0], flows[1]);
+		} catch (err) {
+			if (ticket === this.pendingCompare)
+				common.notifyError(err);
+		} finally {
+			if (ticket === this.pendingCompare) {
+				this.pendingCompare = null;
+				this.updateCompareControls();
+			}
+		}
+	},
+
+	showComparison: function(a, b) {
+		common.dialog('请求对比', comparisonContent(a, b, this.store.config || {}), [ { label: '关闭', value: null } ]);
 	},
 
 	loadDetail: function(id) {
