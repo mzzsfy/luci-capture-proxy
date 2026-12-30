@@ -171,11 +171,11 @@ Web 凭据规则：
 - `service_start` 无参数。已经运行时不重复启动，返回 `{"result":{"started":true,"already_running":true}}`；没有实例时（`running=false` 且 `active=false`）同步调用 init `start` 并快速返回 `{"result":{"started":true}}`，manager 仍可能在启动中；仍有实例但 manager 未运行时（如仅剩 guard 或等待 procd 重启的实例），由后台先清理再启动，返回 `{"result":{"started":true,"pending":true}}`。它不调用 `enable`，不会设置开机自启。对应 ACL 写权限。
 - `service_stop` 无参数。没有任何实例时（`running=false` 且 `active=false`）幂等返回 `{"result":{"stopped":true,"already_stopped":true}}`；仍有实例时在后台启动 init 停止流程并立即返回 `{"result":{"stopping":true}}`，其中也包括清理等待 procd 重启的实例并取消其待重启状态。调用方必须轮询 `service_status`，直到 `running` 与 `active` 都为 `false`；manager 与 guard 的清理都在该后台流程中完成。对应 ACL 写权限。
 - rpcd 对 exec 插件有执行时限，停止等待可能超过该时限，因此 `service_start` 的残留清理与 `service_stop` 都不在插件进程内同步等待；无实例的正常启动直接调用 init `start`。LuCI 基础设置页为启停请求设置显式 RPC 超时，并以覆盖 init 的 manager 停止等待、guard 清理等待与 procd `term_timeout` 的状态轮询窗口等待；自动测试校验该窗口大于这些 init 常量之和。
-- 同一时间仅应执行一个启停操作：页面在操作期间禁用开关，直接调用 rpcd 的客户端应轮询到终态后再发起下一次操作。停止尚未完成时调用 `service_start` 可能因 manager 仍运行而返回 `already_running`，但停止流程会继续，不能据此认定服务会保持运行。
+- 同一时间仅应执行一个启停操作：LuCI 页面在操作期间禁用启停与保存，并同时阻止方法入口重复触发；直接调用 rpcd 的客户端应轮询到终态后再发起下一次操作。停止尚未完成时调用 `service_start` 可能因 manager 仍运行而返回 `already_running`，但停止流程会继续，不能据此认定服务会保持运行。
 - 失败响应沿用 `{"error":{"code","message"}}`，可能为 `service_unavailable`（init 脚本不可用、procd 状态查询失败或 JSON 解析失败）或 `service_start_failed`（无实例时启动失败）。后台清理、后台停止或 `pending` 路径后台启动的失败不通过该响应返回，页面在状态轮询失败或超时后显示错误。这些方法不返回日志或配置。
-- `service_start` 的普通与 `pending` 返回、`service_stop` 的 `stopping` 返回只表示 init 启动/停止请求已被接受或后台任务已安排；manager 或 guard 仍可能在处理中或随后失败。基础设置页在启动后轮询状态与 `get_basic`，管理接口就绪后才显示表单；停止后独立 Web、MCP 与捕获均不可用。
+- `service_start` 的普通与 `pending` 返回、`service_stop` 的 `stopping` 返回只表示 init 启动/停止请求已被接受或后台任务已安排；manager 或 guard 仍可能在处理中或随后失败。基础设置页在启动后轮询状态与 `get_basic`，管理接口就绪后才显示表单；停止后独立 Web、MCP 与捕获均不可用。页面的“重启服务”由停止和启动两个方法顺序组成，不新增重启 RPC；运行态服务区常驻该动作并需确认，保存结果中的重启动作复用同一流程；保存成功后会列出立即生效项和待重启项，Web 监听变化时先确认再重启，重启完成后重新读取配置。
 
-安装脚本不调用包管理器的默认 postinst helper，避免它自动 `enable` 并 `start` 服务；安装或升级时先停止旧服务，再执行 `disable` 清除已有 rc.d 自启链接，随后清理 LuCI 缓存并重载 rpcd。服务开关与安装流程都不写开机自启，设备重启后服务保持关闭。
+安装脚本不调用包管理器的默认 postinst helper，避免它自动 `enable` 并 `start` 服务；安装或升级时先停止旧服务，再执行 `disable` 清除已有 rc.d 自启链接，随后清理 LuCI 缓存并重载 rpcd。页面上的启停操作与安装流程都不写开机自启，设备重启后服务保持关闭。
 
 ### `list_flows`
 

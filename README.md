@@ -23,17 +23,17 @@ opkg install /tmp/luci-capture-proxy_0.1.0-r1_x86_64.ipk
 
 安装不会启动服务，也不会添加开机自启；升级时还会停止旧服务并移除已有自启链接。安装会清理 LuCI 索引缓存并重载 rpcd。默认配置不捕获任何流量，也不会生成任何选中设备。
 
-需要使用时，打开 LuCI“服务 → 抓包代理”页面中的“运行服务”开关，或执行 `/etc/init.d/capture-proxy start`。服务默认不启动，每次路由器重启后保持关闭；开关只控制当前运行，不设置开机自启，重复操作不会持久化。
+需要使用时，在 LuCI“服务 → 抓包代理”页面点击“启动服务”，或执行 `/etc/init.d/capture-proxy start`。服务默认不启动，每次路由器重启后保持关闭；页面上的启动、停止和重启只控制当前运行，不设置开机自启。查看或刷新状态不会启动服务。
 
 首次使用步骤：
 
-1. **打开服务开关并检查启动日志。** 若默认 LAN 接口 `br-lan` 不存在或没有 IPv4 地址，manager 会在管理接口就绪前启动失败，LuCI 页面会提示启动未就绪。此时关闭开关，离线编辑 `/etc/capture-proxy/config.json`，将 `network.lan_interface` 改为实际具有 IPv4 地址的 LAN 接口名，再重新打开开关。也可用 `logread` 查看启动错误。
+1. **点击“启动服务”并检查启动日志。** 若默认 LAN 接口 `br-lan` 不存在或没有 IPv4 地址，manager 会在管理接口就绪前启动失败，LuCI 页面会提示启动未就绪。此时点击“停止服务”清理残留，离线编辑 `/etc/capture-proxy/config.json`，将 `network.lan_interface` 改为实际具有 IPv4 地址的 LAN 接口名，再点击“启动服务”。也可用 `logread` 查看启动错误。
 2. **确认登录凭据。** 初次启动即使失败，也可能已经保存密码哈希；有哈希时重启不会重新生成或打印密码。服务就绪后页面会自动加载基础设置；若日志丢失或忘记密码，在此重置 Web 管理员密码。修改用户名或密码会使所有 Web 会话立即失效。
 3. 服务就绪后，在 LuCI“服务 → 抓包代理”页面点击“打开独立 Web”，用首次日志中的凭据或重置后的凭据登录。LuCI 根据 `get_basic.web_status.bound_listen` 和当前 LuCI 主机生成入口；Web 未运行、实际监听地址无效，或仅监听回环而 LuCI 主机不是回环时，页面显示原因而不提供链接。控制台默认监听所有接口，使用 HTTP 明文，务必将访问限制在可信网络内。
 4. 在独立 Web 设置页的“网络”区块确认 LAN 接口，在“设备”页添加获授权的终端 MAC 和策略域名；按需在“上游与路由”页配置上游代理与域名路由，在“设置”页调整 DNS、捕获端口、资源限制、Flows、插件默认值等业务选项。
 5. 从已登录的独立 Web“概览”或“设置”页下载 CA 根证书，或打开页面上的“扫码下载 CA 根证书”，用手机扫描短时二维码下载。二维码链接只用于下载根证书，手机需能访问当前控制台使用的 LAN 地址；链接到期、重新生成二维码、退出登录、Web 凭据变更或重启 manager 后失效。下载后通过可信渠道分发给相关客户端，安装并设为受信根。iOS 还需在证书信任设置中手动开启完全信任；Android 7 及以上默认不信任用户 CA，需要应用自身配置或其他前提。
 6. 确认客户端已信任 CA 后，回到 LuCI“服务 → 抓包代理”页面启用全局捕获并保存。
-7. 在“Flows”页确认请求记录，在“诊断”页模拟某次连接的分类和路由结果。需要让内网 AI 分析已捕获请求时，在独立 Web 设置页的“MCP 只读分析”区块启用 MCP，设置监听地址与访问令牌并保存；启用状态或监听地址变更后按页面提示重启服务，可关闭再打开 LuCI 服务开关。默认只监听本机回环；局域网 AI 直连需显式改为路由器 LAN IP 或通配 IPv4 地址，并自行限制防火墙来源。设置页内提供可复制的接入教程，完整步骤与排错见 [MCP 客户端接入教程](docs/mcp-client-setup.md)。
+7. 在“Flows”页确认请求记录，在“诊断”页模拟某次连接的分类和路由结果。需要让内网 AI 分析已捕获请求时，在独立 Web 设置页的“MCP 只读分析”区块启用 MCP，设置监听地址与访问令牌并保存；启用状态或监听地址变更后按页面提示重启服务，在 LuCI 基础设置页的服务状态区确认“重启服务”，或执行 `/etc/init.d/capture-proxy restart`。默认只监听本机回环；局域网 AI 直连需显式改为路由器 LAN IP 或通配 IPv4 地址，并自行限制防火墙来源。设置页内提供可复制的接入教程，完整步骤与排错见 [MCP 客户端接入教程](docs/mcp-client-setup.md)。
 
 如路由器没有安装 `luci-base`、`rpcd`，IPK 的依赖会要求补装。IPK 依赖：`luci-base`、`rpcd`、`kmod-nft-core`、`kmod-nft-nat`、`nftables-json`、`ca-bundle`。
 
@@ -45,7 +45,7 @@ opkg install /tmp/luci-capture-proxy_0.1.0-r1_x86_64.ipk
 opkg remove luci-capture-proxy
 ```
 
-`prerm` 会先停止 manager/guard。卸载不删除 `/etc/capture-proxy` 中的配置、fake 映射和 CA，便于保留或重新安装。设备重启后默认仍为关闭，不会因之前打开过开关而自启。
+`prerm` 会先停止 manager/guard。卸载不删除 `/etc/capture-proxy` 中的配置、fake 映射和 CA，便于保留或重新安装。设备重启后默认仍为关闭，不会因之前启动过服务而自启。
 
 ## 功能范围
 
@@ -57,7 +57,7 @@ opkg remove luci-capture-proxy
 - flows 记录头、状态、耗时、字节数，以及受上限约束的请求/响应正文样本；编入协议内容插件时，按方向与消息/事件记录 WebSocket、SSE 结构化内容，数据、记录与元数据均受宿主上限约束。管理 RPC 的 `list_flows` 支持按设备、Host、上游、时间、方法、协议、状态和关键词组合过滤。
 - nft 自有表 `inet capture_proxy` 统一管理重定向、QUIC 拒绝和 lease 保持；guard 在 manager 崩溃后清理自有表和 `route_localnet`。
 - 捕获端口和 UDP 443 自动排除 LAN 接口的 IPv4 子网、路由器全部本机 IPv4 地址，以及独立 Web“设置 → 网络”中填写的 `network.exclude_cidrs`。接口地址变化时自动重算，读取失败保留上一份排除项；DNS 规则不受这个排除集合影响。
-- 服务生命周期：安装与升级不自动启动，默认关闭且设备重启后保持关闭；LuCI 基础设置页提供服务状态与启停开关，停用时独立 Web、MCP、捕获和管理接口都不存在。rpcd 包装脚本自身不执行 Go CLI：`service_status` 直接查询 procd 实例状态（`active` 按实例条目存在性计算，包含等待重启的实例），停止期间仍可轮询且不启动 Go；`service_start` 由 init 启动 manager（Go），`service_stop` 停止 manager 与 guard。正常启动同步调用 init，停止与残留清理在后台执行；页面启动等待 manager 就绪，停止轮询到 manager 与 guard 实例清理完成，避免受 rpcd exec 插件执行时限影响。
+- 服务生命周期：安装与升级不自动启动，默认关闭且设备重启后保持关闭；LuCI 基础设置页提供服务状态与显式启动、停止、重启操作，停用时独立 Web、MCP、捕获和管理接口都不存在。rpcd 包装脚本自身不执行 Go CLI：`service_status` 直接查询 procd 实例状态（`active` 按实例条目存在性计算，包含等待重启的实例），停止期间仍可轮询且不启动 Go；`service_start` 由 init 启动 manager（Go），`service_stop` 停止 manager 与 guard。正常启动同步调用 init，停止与残留清理在后台执行；页面启动等待 manager 就绪，停止轮询到 manager 与 guard 实例清理完成，避免受 rpcd exec 插件执行时限影响。
 - 管理面入口：本机 Unix socket 提供完整 JSON RPC；manager 托管的独立 Web 控制台通过登录会话 Cookie 与 CSRF 调用完整管理 RPC；rpcd/LuCI 只暴露 `get_basic`/`apply_basic` 基础设置以及服务状态/启停方法。
 - 只读 MCP 端点：`flows`（列表、详情与统计）、`status`、`devices`、`clients`、`plugins`、`diagnose` 六个只读分析工具；独立 Bearer 令牌，令牌只写不读；与抓包核心解耦，MCP 绑定失败不阻止抓包启动。
 - Go 编译期插件：TLS 修复插件 AIA 补链（`plugin_tls_aia`）、eMudhra 安全基线（`plugin_tls_emudhra`）；协议内容插件 WebSocket 内容解析（`plugin_protocol_ws`）、SSE 事件解析（`plugin_protocol_sse`）。协议内容插件编入后自动生效，没有设备级开关；转发字节不被改写。
@@ -85,7 +85,7 @@ go test -race -p 1 -tags "plugin_tls_aia plugin_tls_emudhra plugin_protocol_ws p
 sh scripts/build-ipk.sh
 ```
 
-`scripts/test.sh` 默认用官方 build tags 运行 `go test`、`go vet` 和 `node scripts/test-ui.mjs`；Go 包串行执行，避免多个测试包同时探测/绑定本机端口造成偶发占用；`GO_TAGS=""` 运行无插件构建的测试。`scripts/test-ui.mjs` 是零外部依赖的 Node 静态与模拟测试，覆盖独立 Web 运行时与视图（登录门禁、会话、页面路由与既有业务页面回归）、LuCI 基础设置页与服务开关、rpcd 基础设置/服务启停白名单、ACL 读写分离、安装脚本不自启、单页菜单和静态资源检查；需从仓库根目录运行。
+`scripts/test.sh` 默认用官方 build tags 运行 `go test`、`go vet` 和 `node scripts/test-ui.mjs`；Go 包串行执行，避免多个测试包同时探测/绑定本机端口造成偶发占用；`GO_TAGS=""` 运行无插件构建的测试。`scripts/test-ui.mjs` 是零外部依赖的 Node 静态与模拟测试，覆盖独立 Web 运行时与视图（登录门禁、会话、页面路由与既有业务页面回归）、LuCI 基础设置页的显式启停、保存与重启交互、rpcd 基础设置/服务启停白名单、ACL 读写分离、安装脚本不自启、单页菜单和静态资源检查；需从仓库根目录运行。
 
 真实内核 nft 测试（Linux，需 `nft` 命令与 `NET_ADMIN` 能力）：
 
@@ -147,7 +147,7 @@ capture-proxy rpc get_flow_content '{"id":"f-..."}'
 
 详情拆分和 `proxy.sni_read_limit`、`flows.body_sample_max` 的配置上限沿用旧版 ubus 单条消息的体积预算；`proxy.sni_read_limit` 也约束 MITM 上游响应头。当前 rpcd/ubus 不提供 flow 查询，以上管理 RPC 仅通过本机 Unix socket 或已认证的独立 Web `/api/rpc` 调用。
 
-LuCI 只保留一个“基础设置”页面，菜单入口位于“服务 → 抓包代理”；rpcd 包装与 ACL 暴露基础设置 `get_basic`/`apply_basic` 和只读 `service_status`、写入 `service_start`/`service_stop`。页面负责服务启停、捕获总开关、Web 监听地址、管理员用户名与可选的新密码，不能修改设备、上游、插件、路由、MCP 等业务配置；服务关闭时页面不读取基础设置，也不会触发 Go 启动。正常启动直接调用 init `start`；停止和残留清理由 rpcd 包装在后台执行。页面启动等待 manager 就绪，停止轮询到实例清理完成。旧业务视图和旧 rpcd 方法已移除。完整管理方法、响应包与错误码见 [docs/management-api.md](docs/management-api.md)。
+LuCI 只保留一个“基础设置”页面，菜单入口位于“服务 → 抓包代理”；rpcd 包装与 ACL 暴露基础设置 `get_basic`/`apply_basic` 和只读 `service_status`、写入 `service_start`/`service_stop`。页面负责服务启停、捕获总开关、Web 监听地址、管理员用户名与可选的新密码，不能修改设备、上游、插件、路由、MCP 等业务配置；服务关闭时页面不读取基础设置，也不会触发 Go 启动。运行态服务区常驻“重启服务”；页面用持久状态说明启动、停止、重启及保存结果，停止与重启需二次确认，启动直接发起并显示进度；保存后区分立即生效项和需要重启的 Web 监听，版本冲突时保留草稿并提供重新加载或确认覆盖。正常启动直接调用 init `start`；停止和残留清理由 rpcd 包装在后台执行。页面启动等待 manager 就绪，停止轮询到实例清理完成；重启按先停止、再启动的顺序复用现有服务方法。旧业务视图和旧 rpcd 方法已移除。完整管理方法、响应包与错误码见 [docs/management-api.md](docs/management-api.md)。
 
 `limits.flow_queue_size` 只在 manager 启动时生效；运行时保存该字段不会改变已创建队列的容量，修改后需要重启 manager。flows 的 `retention` 支持运行时更新。
 
@@ -170,7 +170,7 @@ MCP 是独立于管理 RPC 的可选只读 HTTP 端点，配置键为 `mcp.enabl
 
 当 MCP 运行监听已与配置一致时，令牌轮换在 `apply_config` 成功后立即影响鉴权；停用 MCP 立即拒绝请求，但启用状态或监听地址变更需要重启 manager 才能重建/释放监听。启用 MCP 时不能清空令牌，须先停用并保存。`status.mcp` 返回运行时监听、最近错误与 `restart_required`，独立 Web 设置页同步展示。MCP 监听绑定失败只记录日志，不阻止抓包核心启动。独立 Web 设置页经已认证的 `/api/rpc`、LuCI 基础设置经 rpcd 的 `apply_basic` 读写配置，MCP 本身不提供管理写操作。
 
-在支持 Streamable HTTP 的 AI 客户端中新增 MCP 服务器。URL 形状为 `http://<路由器 LAN IPv4>:<端口>/mcp`，端口取 `mcp.listen`；主机必须填 AI 所在机器可达的路由器 LAN IPv4（例如占位地址 `192.0.2.10`），不能填监听通配地址 `0.0.0.0`；只有 AI 与路由器同机时才用 `127.0.0.1`。服务关闭时独立 Web 与 MCP 都不存在，先在 LuCI“服务 → 抓包代理”页面或命令行手动启动服务。重启 manager 可关闭再打开 LuCI 服务开关，或执行 `/etc/init.d/capture-proxy restart`；重启会清空 Web 会话，已有证书二维码链接也会失效。
+在支持 Streamable HTTP 的 AI 客户端中新增 MCP 服务器。URL 形状为 `http://<路由器 LAN IPv4>:<端口>/mcp`，端口取 `mcp.listen`；主机必须填 AI 所在机器可达的路由器 LAN IPv4（例如占位地址 `192.0.2.10`），不能填监听通配地址 `0.0.0.0`；只有 AI 与路由器同机时才用 `127.0.0.1`。服务关闭时独立 Web 与 MCP 都不存在，先在 LuCI“服务 → 抓包代理”页面或命令行手动启动服务。重启 manager 可在 LuCI 基础设置页的服务状态区确认“重启服务”，或执行 `/etc/init.d/capture-proxy restart`；重启会清空 Web 会话，已有证书二维码链接也会失效。
 
 认证使用 `Authorization: Bearer <令牌>`。客户端若提供“Bearer 令牌”字段，只填原始令牌；若改用自定义请求头，才填完整的 `Authorization: Bearer <令牌>`，两种方式不要同时使用，也不要重复添加前缀。DSH 连接器（Connectors）中，在“插件”页的“连接器”标签添加 MCP 服务器（若未显示，先在“实验性插件”下启用“连接器”），连接方式选择 URL，认证选择“Bearer 令牌”并填原始令牌；只有认证选择“无”时才添加完整请求头。保存后用“测试连接”确认工具数为 6。具体地址、端口和令牌不要写入共享脚本或文档。
 
@@ -183,7 +183,7 @@ MCP 是独立于管理 RPC 的可选只读 HTTP 端点，配置键为 `mcp.enabl
 
 ## 安全与隐私
 
-- 默认不启动服务、不启用捕获、不配置设备；安装不会自动开启全局开关或开机自启，设备重启后保持关闭。
+- 默认不启动服务、不启用捕获、不配置设备；安装不会自动启用全局捕获或开机自启，设备重启后保持关闭。
 - 管理 RPC 入口为：本机 Unix socket（目录 `0700`、socket `0600`，仅 root）、独立 Web 的已认证 `POST /api/rpc`（会话 Cookie + CSRF，HTTP 明文）与 rpcd/LuCI 的 `get_basic`/`apply_basic` 及服务状态/启停白名单；完整业务方法只经前两者。MCP 是单独启用的只读 HTTP 端点，不提供管理 RPC；默认只监听回环，局域网直连需显式修改并自行设置防火墙来源限制。
 - Web 管理员密码只以 bcrypt 哈希保存在配置 `web` 中。配置与基础设置接口用 `password_set` 表示密码设置状态，不回显哈希或明文。启动时若没有哈希才生成随机密码，仅在本次启动日志打印一次，没有默认明文密码。Web 控制台为 HTTP 明文，默认监听所有接口，不得暴露到不可信网络；修改管理员用户名或密码会使所有 Web 会话失效。
 - 上游密码与 MCP 令牌都只写不读；配置和 CA 私钥目录仅 root 可访问。二者均以明文保存在 `/etc/capture-proxy/config.json`（`0600`），依赖文件权限保护，备份时应按敏感文件处理。
@@ -197,24 +197,29 @@ MCP 是独立于管理 RPC 的可选只读 HTTP 端点，配置键为 `mcp.enabl
 
 独立 Web 与 LuCI 基础设置的验证范围：
 
-- Go 1.23（Linux 容器）下四个官方 tags 的全仓 `go test -race -p 1` 与 `go vet` 通过。
-- `node scripts/test-ui.mjs` 覆盖独立 Web 登录门禁、会话失效、模态框、七个业务页、自动刷新与暂停、跨标签页常用筛选、跨页统计、请求对比及弹窗乱序、证书扫码入口与回环/异常响应处理、MCP 教程地址推导与复制回退、LuCI 基础设置保存与版本冲突，以及菜单层级（仅在服务下注册抓包代理入口）、rpcd 和 ACL 白名单；本轮新增 LuCI 服务开关（关闭、启动等待与重试、异步停止、失败、只读）、服务启停异步控制与状态轮询、状态查询按实例条目存在性计算 `active` 与 JSON 解析失败、等待窗口覆盖 init 停止与 procd 强制终止预算、服务关闭时不读取基础设置、postinst 默认关闭与升级清理、MCP 六工具文档、diagnose 验证示例和 DSH 六工具提示断言，182 组全部通过。
-- 有头浏览器验证了独立 Web 登录、错误密码与限流、会话过期后重新登录、退出、七页导航、设备删除确认、键盘焦点、设置保存与窄屏布局；在通配监听的临时 manager 上经 LAN 地址验证了二维码弹窗、二维码内容解码、无 Cookie 证书下载、非安全上下文复制回退、关闭弹窗焦点恢复，以及 MCP 接入教程的地址、示例与窄屏布局。本轮另用有头浏览器实测 LuCI 基础设置：关闭状态只显示开关和“未启动”，无 Go 进程；打开后页面等待管理接口就绪并显示基础设置；关闭后页面轮询至服务停止并显示未启动与停止通知，manager 进程、socket、Web 与 MCP 监听均消失；另启用 MCP 配置后重启容器（模拟设备启动），服务仍保持关闭且不监听 MCP。
+以下保留累计验证记录并区分证据来源：“本轮最终”是本次 LuCI 基础设置交互改造在最终提交前重新执行的验证；“本轮早期构建”是同一改造较早构建的验证，用于覆盖未受后续交互修正影响的路径；未标注的为此前轮次验证。
+
+- 本轮最终：Go 1.23（Linux 容器）下四个官方 tags 的全仓 `go test -p 1`、`go vet` 与 `gofmt` 检查通过；此前还通过过 `go test -race -p 1`。
+- 本轮最终：`node scripts/test-ui.mjs` 覆盖独立 Web 登录门禁、会话失效、模态框、七个业务页、自动刷新与暂停、跨标签页常用筛选、跨页统计、请求对比及弹窗乱序、证书扫码入口与回环/异常响应处理、MCP 教程地址推导与复制回退，以及菜单层级（仅在服务下注册抓包代理入口）、rpcd 和 ACL 白名单。LuCI 基础设置交互覆盖显式启动/停止/重启与确认框、运行态常驻重启、重启异常恢复、残留实例和启停状态轮询、状态等待截止时间、服务关闭时不读取配置、字段校验与只读、未保存修改与离开提示、保存后立即生效和待重启反馈、Web 监听重启流程、版本冲突保留草稿与覆盖确认、刷新确认、保存/读取失败恢复、入口链接推导和重复操作阻止；另有 Go 空白语义对齐、服务状态接口契约、postinst 默认关闭与升级清理、MCP 六工具文档、diagnose 验证示例和 DSH 六工具提示断言，200 组全部通过。
+- 有头浏览器验证了独立 Web 登录、错误密码与限流、会话过期后重新登录、退出、七页导航、设备删除确认、键盘焦点、设置保存与窄屏布局；在通配监听的临时 manager 上经 LAN 地址验证了二维码弹窗、二维码内容解码、无 Cookie 证书下载、非安全上下文复制回退、关闭弹窗焦点恢复，以及 MCP 接入教程的地址、示例与窄屏布局。
+- 本轮早期构建：有头浏览器在 OpenWrt 24.10.8 x86_64 容器中实测 LuCI 基础设置完整流程：安装 IPK 后服务未运行且无 rc.d 自启，停止态只提供启动/刷新且不读取配置；点击“启动服务”后等待就绪并加载基础设置；无效监听保存被字段校验和摘要阻止；保存捕获与凭据后立即生效，旧独立 Web 会话失效且新凭据可登录；保存监听变更后显示待重启，确认重启后重新读取配置且待重启提示消失；刷新状态和确认停止均在页内完成，停止后 manager/guard、独立 Web 监听与 rc.d 无残留；再次启动后持久化的捕获、监听和用户名正确回显，并可再次修改保存。
+- 本轮最终：最终重建的 IPK 重装后再次用有头浏览器复验：健康运行态服务区只有一个常驻“重启服务”，重启确认框可取消且取消不触发操作，确认后等待并显示“服务已重启”并重新读取配置；随后确认停止，页面、`service_status`、进程、监听与 rc.d 均无残留。
 - LuCI 菜单层级：本项目不再注册自建顶层菜单，只在既有 `admin/services` 下注册一个“抓包代理”视图入口（页面为基础设置，视图路径 `capture-proxy/basic`）。有头浏览器在新标签页中确认顶层菜单为 Status、System、Services、Network、Log out，Services（服务）下只有“抓包代理”，链接为 `/cgi-bin/luci/admin/services/capture-proxy`；旧标签页会复用 LuCI 会话菜单缓存，重新打开标签页后加载新菜单。
 - 使用安装包和合成记录，在浏览器中验证了 LuCI 基础设置读取、重置密码、用新凭据登录独立 Web、跨页关键字查询、组合过滤、页内排序、P95、瀑布图、JSON 原文切换及长详情键盘滚动。LuCI 采用原版 Bootstrap 主题；测试容器只为缺失的系统板卡信息提供了模拟 `system.board` 响应，基础设置经真实 rpcd、ubus 和 manager 读写。
 - 在合成会话上验证了 Flows 两条请求对比：实际勾选两条后弹窗展示状态、请求头与 JSON 正文的增删差异，相同的响应头折叠，勾选第三条被拦截，查询会清空选择；360px 视口下页面不横溢且表格可内部滚动。
 - 在 OpenWrt 24.10.0 x86_64 rootfs 中用 opkg 安装 IPK，确认仅安装 LuCI 基础设置页，菜单只在“服务”下注册“抓包代理”单一入口、不产生自定义顶层菜单；安装后服务未启用且未运行，没有 manager 进程、manager socket 或 rc.d 自启链接；强制重装模拟升级时，已有自启链接被清除且服务保持停止。rpcd/ubus 仅注册 `get_basic`、`apply_basic` 以及 `service_status`、`service_start`、`service_stop`，其它方法被拒绝；临时移走 Go 二进制时 `service_status` 仍返回未运行。用首次启动日志中的随机密码登录，验证静态资源与响应头、匿名访问限制、会话和 CSRF 校验，并经已认证 Web `/api/rpc` 调用 `flow_stats` 确认统计字段返回。经 `apply_basic` 重置密码后，旧会话和旧密码失效，新密码可登录，注销后会话失效。
-- 针对 rpcd exec 插件执行时限与实例状态契约：`service_stop` 只在后台安排 init 停止并立即返回 `stopping`；`service_status` 直接查询 procd 实例，避免停止流程持有 init 的 procd 锁时阻塞状态轮询，`active` 按 manager/guard 实例条目是否存在计算，等待 procd 重启的 `running=false` 实例不会误判为已停稳，查询前先校验 JSON；`service_start` 在仍有实例但 manager 未运行时后台清理并返回 `pending`。页面用覆盖 init 停止与 procd 强制终止预算的轮询窗口等待。OpenWrt rootfs 中注入 35 秒停止延时后，`service_stop` RPC 在 0 秒返回，`service_status` 在停止期间持续可读，约 35 秒时 `running=false`、约 36 秒时 `active=false` 且无残留 capture-proxy 进程；有头浏览器从关闭状态经开关启动成功，关闭时保持“停止中”到约第 36 秒才变为“未启动”，无错误通知；恢复 init 后再次经开关启动并正常停止，约 1.5 秒完成轮询。另在 rootfs 中杀死 manager 后，procd 等待自动重启的窗口内 `service_status` 返回 `running=false, active=true`，`service_start` 返回 `pending` 并最终恢复 manager 与 guard；同时杀死 manager 与 guard 后同样得到 `active=true`，`service_stop` 返回 `stopping`，约 15 秒后 `active=false`，再等待超过 procd 重启间隔仍无 capture-proxy 进程与监听。
+- 此前针对 rpcd exec 插件执行时限与实例状态契约：`service_stop` 只在后台安排 init 停止并立即返回 `stopping`；`service_status` 直接查询 procd 实例，避免停止流程持有 init 的 procd 锁时阻塞状态轮询，`active` 按 manager/guard 实例条目是否存在计算，等待 procd 重启的 `running=false` 实例不会误判为已停稳，查询前先校验 JSON；`service_start` 在仍有实例但 manager 未运行时后台清理并返回 `pending`。在 OpenWrt rootfs 中注入 35 秒停止延时后，`service_stop` RPC 在 0 秒返回，`service_status` 在停止期间持续可读，约 35 秒时 `running=false`、约 36 秒时 `active=false` 且无残留 capture-proxy 进程；当时页面的启停交互也已用有头浏览器验证。另在 rootfs 中杀死 manager 后，procd 等待自动重启的窗口内 `service_status` 返回 `running=false, active=true`，`service_start` 返回 `pending` 并最终恢复 manager 与 guard；同时杀死 manager 与 guard 后同样得到 `active=true`，`service_stop` 返回 `stopping`，约 15 秒后 `active=false`，再等待超过 procd 重启间隔仍无 capture-proxy 进程与监听。
+- 本轮最终：基础设置页使用覆盖 init 停止与 procd 强制终止预算的固定截止时间等待，过期后不再发起下一次轮询，单次在途 RPC 仍受 LuCI 超时约束；未重复注入 35 秒延时实验。停止确认、失败恢复与截止时间由 Node 测试覆盖；有头浏览器在本轮早期构建覆盖了正常启停与启动失败恢复，在最终重建后复验了正常启动、重启与停止。
 - 同一 rootfs 中启用捕获并配置设备，验证 manager 启动、四个官方 tag、LAN 网段排除、网关诊断、MAC 规范化、真实 nft 表及 `route_localnet` 的设置和还原、正常停止与 SIGKILL 后 guard 清理。
 - IPK 解包检查：control 字段、control scripts、数据归档条目和权限正确；二进制、init、rpcd 包装为可执行，数据与视图为 `0644`。
-- 重建 IPK 并确认嵌入二进制的 Web 资源包含证书二维码路由与扫码入口、MCP 六工具接入教程及设置页说明；LuCI 基础设置页包含服务开关与 `service_start`/`service_stop` 调用，rpcd 包装与 ACL 包含服务状态/启停方法，二进制、init 与 rpcd 包装在归档中为可执行权限。
+- 本轮最终：重建 IPK 并确认归档内 LuCI 基础设置视图与源码一致且权限正确，页面包含显式启停、重启、保存反馈与版本冲突处理，通过 `service_start`/`service_stop` 控制服务；rpcd 包装与 ACL 包含服务状态/启停方法，二进制、init 与 rpcd 包装在归档中为可执行权限。此前已确认嵌入二进制的 Web 资源包含证书二维码路由与扫码入口、MCP 六工具接入教程及设置页说明。
 
 代理与分析功能的测试覆盖及既有联调记录：
 
 - proxy 测试使用真实本地 TCP/TLS/HTTP/1.1/HTTP/2/WebSocket 服务、本地假 CONNECT/SOCKS5 代理、本地假 DNS 与可控 TLS 校验器，覆盖直通、MITM、fake 映射、上游/回退、AIA 安全、h2、并发与 flow。
 - 协议内容插件测试覆盖 SSE 事件边界、空 `id` 重置、压缩响应跳过、数据/记录上限，WebSocket 7/16/64 位长度、掩码、分片、控制帧、关闭原因、压缩标记与非法帧停止，以及代理侧 HTTP/1.1、HTTP/2 SSE 与真实 WebSocket 隧道接入、宿主全局预算和插件 panic 隔离；MCP 覆盖协议内容文本/二进制视图与共享文本预算，独立 Web 覆盖协议内容详情、错误降级与协议插件目录。
 - 在 OpenWrt 24.10 rootfs 中运行真实 nft 集成测试（含捕获设备、lease 设备、QUIC 拒绝、其他表隔离和幂等清理），全部通过。
-- Node `@modelcontextprotocol/sdk` 1.32.1 真实客户端本轮连接安装态 manager：Bearer 初始化成功；`tools/list` 返回 `flows`、`status`、`devices`、`clients`、`plugins`、`diagnose` 六个工具且全部标注只读、幂等；`status` 未返回 Web/MCP/CA/令牌/密码字段；`clients` 返回容器 ARP 客户端，`plugins` 返回普通与协议插件；`flows list`/`stats` 与 `diagnose` 正常响应，`flows stats` 携带 `offset` 返回工具错误。错误令牌 401 与 GET 405 由 MCP 测试覆盖。
+- Node `@modelcontextprotocol/sdk` 1.32.1 真实客户端在 MCP 接入轮连接安装态 manager：Bearer 初始化成功；`tools/list` 返回 `flows`、`status`、`devices`、`clients`、`plugins`、`diagnose` 六个工具且全部标注只读、幂等；`status` 未返回 Web/MCP/CA/令牌/密码字段；`clients` 返回容器 ARP 客户端，`plugins` 返回普通与协议插件；`flows list`/`stats` 与 `diagnose` 正常响应，`flows stats` 携带 `offset` 返回工具错误。错误令牌 401 与 GET 405 由 MCP 测试覆盖。
 - 额外边界测试覆盖最大允许配置下的 `get_flow` 与 100 条最大文本 `list_flows` 响应体积、运行期接口变化后的排除项刷新与失败保留、跨类型端口复用，以及页面刷新失败时的冲突重载。
 
 未验证或验证范围有限：

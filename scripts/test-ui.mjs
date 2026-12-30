@@ -359,6 +359,18 @@ function luciE(tag, attrs, children) {
 		checked: attrs.checked === 'checked',
 		disabled: !!attrs.disabled,
 		listeners: {},
+		focus: function() {
+			node.focused = true;
+		},
+		setAttribute: function(name, value) {
+			if (value === null || value === undefined)
+				delete attrs[name];
+			else
+				attrs[name] = String(value);
+		},
+		removeAttribute: function(name) {
+			delete attrs[name];
+		},
 		addEventListener: function(type, listener) {
 			node.listeners[type] = listener;
 		},
@@ -418,6 +430,8 @@ function createBasicEnv(options) {
 	const notifications = [];
 	const calls = [];
 	const reloads = [];
+	const modals = [];
+	const modalState = { opened: 0, closed: 0 };
 	const respond = Object.assign({
 		service_status: function() { return { result: { running: true, active: true } }; }
 	}, options.respond || {});
@@ -425,6 +439,10 @@ function createBasicEnv(options) {
 		location: {
 			hostname: options.hostname === undefined ? '192.168.1.1' : options.hostname,
 			reload: function() { reloads.push(1); }
+		},
+		listeners: {},
+		addEventListener: function(type, listener) {
+			(window.listeners[type] = window.listeners[type] || []).push(listener);
 		}
 	};
 	let ui;
@@ -432,12 +450,26 @@ function createBasicEnv(options) {
 		ui = {
 			addNotification: function(title, content, ...rest) {
 				notifications.push({ title: title, text: luciTextOf(content), type: rest[0] });
+			},
+			showModal: function(title, content) {
+				modalState.opened++;
+				modals.push({ title: title, content: content });
+			},
+			hideModal: function() {
+				modalState.closed++;
 			}
 		};
 	} else {
 		ui = {
 			addNotification: function(title, content, timeout, ...classes) {
 				notifications.push({ title: title, text: luciTextOf(content), timeout: timeout, type: classes[0] });
+			},
+			showModal: function(title, content) {
+				modalState.opened++;
+				modals.push({ title: title, content: content });
+			},
+			hideModal: function() {
+				modalState.closed++;
 			}
 		};
 	}
@@ -471,7 +503,9 @@ function createBasicEnv(options) {
 		notifications: notifications,
 		calls: calls,
 		reloads: reloads,
-		window: window
+		window: window,
+		modals: modals,
+		modalState: modalState
 	};
 }
 
@@ -500,20 +534,70 @@ async function renderBasic(env) {
 	return { instance: instance, loaded: loaded };
 }
 
-function buildBasicLink(options) {
-	const env = createBasicEnv({ hostname: options.hostname });
-	const instance = Object.create(env.View);
-	instance.store = {
-		revision: 1,
-		capture_enabled: true,
-		web: { listen: ':9876', username: 'admin', password_set: true },
-		web_status: options.status
-	};
-	const nodes = instance.build();
-	const anchors = luciFindAll(nodes, function(node) {
-		return node.tag === 'a' && luciTextOf(node).indexOf('打开独立 Web') >= 0;
+function basicButton(root, text) {
+	return luciFindAll(root, function(node) {
+		return node.tag === 'button' && luciTextOf(node).trim() === text;
+	})[0];
+}
+
+function modalButton(env, text) {
+	const modal = env.modals[env.modals.length - 1];
+	assert.ok(modal, '应存在模态框');
+	const button = basicButton(modal.content, text);
+	assert.ok(button, '模态框缺少按钮：' + text);
+	return button;
+}
+
+function setBasicField(instance, name, value) {
+	const input = instance[name + 'Input'];
+	assert.ok(input, '缺少字段输入：' + name);
+	input.value = value;
+	assert.equal(typeof(input.listeners.input), 'function', name + ' 应监听 input 事件');
+	input.listeners.input();
+	return input;
+}
+
+function blurBasicField(instance, name) {
+	const input = instance[name + 'Input'];
+	assert.ok(input, '缺少字段输入：' + name);
+	assert.equal(typeof(input.listeners.blur), 'function', name + ' 应监听 blur 事件');
+	input.listeners.blur();
+}
+
+function setBasicCapture(instance, checked) {
+	const input = instance.captureInput;
+	assert.ok(input, '缺少捕获开关');
+	input.checked = checked;
+	assert.equal(typeof(input.listeners.change), 'function', '捕获开关应监听 change 事件');
+	input.listeners.change();
+}
+
+function basicFieldError(root, name) {
+	const node = luciFindAll(root, function(item) {
+		return item.attrs && item.attrs.id === 'cp-basic-' + name + '-error';
+	})[0];
+	assert.ok(node, '缺少字段错误容器：' + name);
+	return luciTextOf(node).trim();
+}
+
+function deferred() {
+	let resolve;
+	let reject;
+	const promise = new Promise(function(res, rej) {
+		resolve = res;
+		reject = rej;
 	});
-	return { env: env, instance: instance, nodes: nodes, anchors: anchors, text: luciTextOf(nodes) };
+	return { promise: promise, resolve: resolve, reject: reject };
+}
+
+async function waitFor(condition, timeoutMs) {
+	const deadline = Date.now() + (timeoutMs || 4000);
+	while (Date.now() < deadline) {
+		if (condition())
+			return;
+		await new Promise(function(resolve) { setTimeout(resolve, 10); });
+	}
+	assert.fail('等待界面状态超时');
 }
 
 // ========== 静态检查 ==========
@@ -4243,7 +4327,7 @@ await test('协议内容为空但已截断仍提示内容不完整', async funct
 
 // ========== LuCI 基础设置页 ==========
 
-await test('LuCI 基础设置加载并渲染开关、凭据状态、运行状态与入口', async function() {
+await test('LuCI 基础设置在运行中展示服务状态、Web 与配置', async function() {
 	const basic = basicFixture();
 	const env = createBasicEnv({ respond: { get_basic: function() { return { result: basic }; } } });
 	const rendered = await renderBasic(env);
@@ -4251,13 +4335,29 @@ await test('LuCI 基础设置加载并渲染开关、凭据状态、运行状态
 	assert.ok(rendered.loaded.basic);
 	for (const action of [ 'handleSave', 'handleSaveApply', 'handleReset' ])
 		assert.equal(instance[action], null, '必须关闭 LuCI 默认操作：' + action);
+	const text = luciTextOf(instance.root);
+	assert.ok(text.indexOf('服务运行中') >= 0);
+	assert.ok(text.indexOf('服务默认不启动，设备重启后保持关闭') >= 0,
+		'应提示服务不会设置开机自启');
+	assert.ok(basicButton(instance.root, '停止服务'));
+	assert.equal(basicButton(instance.root, '启动服务'), undefined);
+	assert.ok(basicButton(instance.root, '刷新状态'));
+	assert.ok(instance.serviceRestartButton, '运行态应始终提供常驻重启入口');
+	assert.equal(instance.serviceRestartButton.disabled, false);
+	assert.equal(luciFindAll(instance.root, function(node) {
+		return node.tag === 'button' && luciTextOf(node) === '重启服务';
+	}).length, 1, '健康运行态应只提供一个主重启入口');
+	assert.equal(instance.serviceInput, undefined, '不得保留旧的服务开关字段');
+	assert.equal(luciFindAll(instance.root, function(node) {
+		return node.attrs && node.attrs.id === 'cp-basic-service';
+	}).length, 0, '不得渲染旧的服务开关');
 	assert.equal(instance.captureInput.checked, true);
 	assert.equal(instance.listenInput.value, ':9876');
 	assert.equal(instance.usernameInput.value, 'admin');
 	assert.equal(instance.passwordInput.value, '', '已存密码不得回显');
-	const text = luciTextOf(instance.root);
+	assert.equal(instance.passwordInput.attrs.type, 'password');
 	assert.ok(text.indexOf('当前状态：已设置') >= 0);
-	assert.ok(text.indexOf('运行中') >= 0);
+	assert.ok(text.indexOf('独立 Web 控制台') >= 0);
 	assert.ok(text.indexOf('0.0.0.0:9876') >= 0, '应显示实际监听地址');
 	assert.ok(text.indexOf('打开独立 Web') >= 0);
 	const link = luciFindAll(instance.root, function(node) {
@@ -4267,48 +4367,51 @@ await test('LuCI 基础设置加载并渲染开关、凭据状态、运行状态
 	assert.equal(link.attrs.href, 'http://192.168.1.1:9876/');
 	assert.equal(link.attrs.target, '_blank');
 	assert.equal(link.attrs.rel, 'noopener noreferrer');
+	assert.equal(basicButton(instance.root, '保存更改').disabled, true, '干净状态保存应禁用');
+	assert.equal(basicButton(instance.root, '撤销修改').disabled, true, '干净状态撤销应禁用');
+	assert.ok(text.indexOf('没有未保存的修改') >= 0);
 	assert.deepEqual(env.calls.map(function(call) { return call.method; }), [ 'service_status', 'get_basic' ]);
-
-	const unsetEnv = createBasicEnv({
-		respond: {
-			get_basic: function() {
-				const value = basicFixture();
-				value.web.password_set = false;
-				return { result: value };
-			}
-		}
-	});
-	const unset = await renderBasic(unsetEnv);
-	assert.ok(luciTextOf(unset.instance.root).indexOf('当前状态：未设置') >= 0);
+	assert.equal(env.notifications.length, 0, '首屏加载不应弹出通知');
 });
 
-await test('LuCI 基础设置 get_basic 失败进入错误态', async function() {
-	const env = createBasicEnv({
-		respond: {
-			get_basic: function() {
+await test('LuCI 基础设置读取失败后在页内重试', async function() {
+	let getCalls = 0;
+	const env = createBasicEnv({ respond: {
+		get_basic: function() {
+			getCalls++;
+			if (getCalls === 1)
 				return { error: { code: 'internal_error', message: '配置读取失败' } };
-			}
+			return { result: basicFixture() };
 		}
-	});
-	const instance = Object.create(env.View);
-	const loaded = await instance.load();
-	assert.ok(loaded.error);
-	assert.equal(loaded.error.code, 'internal_error');
-	const root = instance.render(loaded);
-	const text = luciTextOf(root);
-	assert.ok(text.indexOf('读取基础设置失败：配置读取失败') >= 0);
-	const retry = luciFindAll(root, function(node) {
-		return node.tag === 'button' && luciTextOf(node) === '重新加载';
-	})[0];
-	assert.ok(retry, '错误态应提供重新加载按钮');
+	} });
+	const rendered = await renderBasic(env);
+	const instance = rendered.instance;
+	assert.equal(rendered.loaded.service.running, true);
+	assert.equal(rendered.loaded.basic, null);
+	let text = luciTextOf(instance.root);
+	assert.ok(text.indexOf('服务运行中') >= 0, '配置读取失败时仍应显示真实服务状态');
+	assert.ok(text.indexOf('基础设置读取失败') >= 0);
+	assert.ok(text.indexOf('配置读取失败') >= 0);
+	assert.equal(text.indexOf('internal_error'), -1, '页面不应显示内部错误码');
+	assert.ok(basicButton(instance.root, '停止服务'), '读取配置失败时仍可停止服务');
+	assert.ok(basicButton(instance.root, '刷新状态'));
+	assert.equal(basicButton(instance.root, '保存更改'), undefined);
+	assert.equal(instance.captureInput, undefined, '读取失败不应构建设置表单');
+	assert.equal(luciFindAll(instance.root, function(node) {
+		return node.tag === 'a' && luciTextOf(node).indexOf('打开独立 Web') >= 0;
+	}).length, 0, '读取失败不应显示可能过期的 Web 入口');
+	const retry = basicButton(instance.root, '重试');
+	assert.ok(retry, '读取错误应提供重试按钮');
 	retry.attrs.click();
-	assert.equal(env.reloads.length, 1);
-	assert.ok(env.notifications.some(function(n) {
-		return n.type === 'error' && n.text.indexOf('操作失败：配置读取失败') >= 0;
-	}));
+	await settle(6);
+	assert.equal(getCalls, 2);
+	text = luciTextOf(instance.root);
+	assert.equal(text.indexOf('基础设置读取失败'), -1);
+	assert.equal(instance.listenInput.value, ':9876');
+	assert.equal(env.reloads.length, 0, '页内重试不得整页 reload');
 });
 
-await test('LuCI 服务未启动时不读取基础设置', async function() {
+await test('LuCI 服务已停止时只查询状态并提供启动入口', async function() {
 	let getCalls = 0;
 	const env = createBasicEnv({ respond: {
 		service_status: function() { return { result: { running: false, active: false } }; },
@@ -4321,37 +4424,86 @@ await test('LuCI 服务未启动时不读取基础设置', async function() {
 	assert.equal(rendered.loaded.basic, null);
 	assert.equal(getCalls, 0, '服务关闭时不得启动 Go 读取配置');
 	assert.deepEqual(env.calls.map(function(call) { return call.method; }), [ 'service_status' ]);
-	assert.equal(rendered.instance.serviceInput.checked, false);
 	assert.equal(rendered.instance.captureInput, undefined, '服务关闭时不应构建设置表单');
+	assert.equal(rendered.instance.listenInput, undefined);
 	const text = luciTextOf(rendered.instance.root);
-	assert.ok(text.indexOf('未启动') >= 0);
-	assert.ok(text.indexOf('每次重启后保持关闭') >= 0);
-	assert.ok(text.indexOf('启动服务后在本页加载基础设置') >= 0);
+	assert.ok(text.indexOf('服务已停止') >= 0);
+	assert.ok(text.indexOf('服务默认不启动，设备重启后保持关闭') >= 0);
+	assert.ok(text.indexOf('启动服务后可读取并修改基础设置') >= 0,
+		'应说明配置基础设置的前提');
+	assert.ok(basicButton(rendered.instance.root, '启动服务'));
+	assert.ok(basicButton(rendered.instance.root, '刷新状态'));
+	assert.equal(basicButton(rendered.instance.root, '停止服务'), undefined);
+	assert.equal(basicButton(rendered.instance.root, '保存更改'), undefined);
+	assert.equal(luciFindAll(rendered.instance.root, function(node) {
+		return node.tag === 'h3' && luciTextOf(node) === '独立 Web 控制台';
+	}).length, 0, '停止状态不显示 Web 状态区');
+	assert.equal(env.notifications.length, 0);
 });
 
-await test('LuCI 读取服务状态失败进入错误态', async function() {
+await test('LuCI 服务状态读取失败时可以页内重试', async function() {
+	let calls = 0;
 	const env = createBasicEnv({ respond: {
 		service_status: function() {
-			return { error: { code: 'service_unavailable', message: '服务脚本不可用' } };
+			calls++;
+			if (calls === 1)
+				return { error: { code: 'service_unavailable', message: '服务脚本不可用' } };
+			return { result: { running: false, active: false } };
 		}
 	} });
-	const instance = Object.create(env.View);
-	const loaded = await instance.load();
-	assert.equal(loaded.error.code, 'service_unavailable');
-	assert.equal(loaded.service, null);
-	const root = instance.render(loaded);
-	const text = luciTextOf(root);
-	assert.ok(text.indexOf('读取服务状态失败：服务脚本不可用') >= 0);
-	assert.ok(luciFindAll(root, function(node) {
-		return node.tag === 'button' && luciTextOf(node) === '重新加载';
-	})[0]);
+	const rendered = await renderBasic(env);
+	const instance = rendered.instance;
+	assert.equal(rendered.loaded.service, null);
+	let text = luciTextOf(instance.root);
+	assert.ok(text.indexOf('无法确认服务状态') >= 0);
+	assert.ok(text.indexOf('服务脚本不可用') >= 0);
+	assert.equal(text.indexOf('service_unavailable'), -1, '页面不应显示内部错误码');
+	assert.equal(basicButton(instance.root, '启动服务'), undefined);
+	assert.equal(basicButton(instance.root, '停止服务'), undefined);
+	assert.ok(basicButton(instance.root, '重试'));
+	basicButton(instance.root, '重试').attrs.click();
+	await settle(6);
+	assert.equal(calls, 2);
+	text = luciTextOf(instance.root);
+	assert.ok(text.indexOf('服务已停止') >= 0);
+	assert.equal(env.reloads.length, 0, '状态重试不得整页 reload');
 });
 
-await test('LuCI 服务启动后等待就绪并加载基础设置', async function() {
-	let running = false;
+await test('LuCI 后台实例残留时显示服务未就绪且不读取配置', async function() {
 	let getCalls = 0;
 	const env = createBasicEnv({ respond: {
-		service_status: function() { return { result: { running: running, active: running } }; },
+		service_status: function() { return { result: { running: false, active: true } }; },
+		get_basic: function() {
+			getCalls++;
+			return { result: basicFixture() };
+		}
+	} });
+	const rendered = await renderBasic(env);
+	const instance = rendered.instance;
+	const text = luciTextOf(instance.root);
+	assert.ok(text.indexOf('服务未就绪（后台实例存在）') >= 0);
+	assert.equal(text.indexOf('服务已停止'), -1, '残留实例不得显示为已停止');
+	assert.equal(getCalls, 0, '后台实例未清理时不得读取基础设置');
+	assert.equal(instance.listenInput, undefined);
+	assert.ok(basicButton(instance.root, '启动服务'));
+	assert.ok(basicButton(instance.root, '停止服务'));
+	assert.ok(basicButton(instance.root, '刷新状态'));
+	assert.ok(text.indexOf('清理残留') >= 0, '应说明启动会先清理残留');
+});
+
+await test('LuCI 启动服务时显示进度，就绪后加载基础设置', async function() {
+	let running = false;
+	let getCalls = 0;
+	let held = null;
+	const env = createBasicEnv({ respond: {
+		service_status: function() {
+			if (held) {
+				const pending = held;
+				held = null;
+				return pending.promise;
+			}
+			return { result: { running: running, active: running } };
+		},
 		service_start: function() {
 			running = true;
 			return { result: { started: true } };
@@ -4364,8 +4516,20 @@ await test('LuCI 服务启动后等待就绪并加载基础设置', async functi
 	const rendered = await renderBasic(env);
 	const instance = rendered.instance;
 	assert.equal(instance.serviceRunning, false);
-	await instance.toggleService(true);
-	assert.equal(running, true);
+	const pending = deferred();
+	held = pending;
+	basicButton(instance.root, '启动服务').attrs.click();
+	await settle(3);
+	assert.equal(held, null, '启动后应轮询服务状态');
+	assert.ok(luciTextOf(instance.root).indexOf('正在启动服务…') >= 0);
+	assert.equal(basicButton(instance.root, '启动服务').disabled, true,
+		'启动过程中必须禁用重复启动');
+	assert.equal(luciFindAll(instance.root, function(node) {
+		return node.tag === 'h3' && luciTextOf(node) === '独立 Web 控制台';
+	}).length, 0, '启动过程中不得显示可能过期的 Web 状态');
+	assert.equal(instance.listenInput, undefined, '启动过程中不得显示配置表单');
+	pending.resolve({ result: { running: true, active: true } });
+	await waitFor(function() { return instance.serviceRunning && instance.store && !instance.busy; });
 	assert.equal(instance.serviceRunning, true);
 	assert.ok(instance.store, '启动就绪后应保存基础设置');
 	assert.equal(getCalls, 1);
@@ -4377,14 +4541,24 @@ await test('LuCI 服务启动后等待就绪并加载基础设置', async functi
 	}));
 });
 
-await test('LuCI 服务启动后管理接口短暂未就绪会自动重试', async function() {
+await test('LuCI 清理残留并启动时显示专用进度，管理接口未就绪会自动重试', async function() {
 	let running = false;
+	let active = true;
 	let getCalls = 0;
+	let held = null;
 	const env = createBasicEnv({ respond: {
-		service_status: function() { return { result: { running: running, active: running } }; },
+		service_status: function() {
+			if (held) {
+				const pending = held;
+				held = null;
+				return pending.promise;
+			}
+			return { result: { running: running, active: active } };
+		},
 		service_start: function() {
 			running = true;
-			return { result: { started: true } };
+			active = true;
+			return { result: { started: true, pending: true } };
 		},
 		get_basic: function() {
 			getCalls++;
@@ -4394,46 +4568,26 @@ await test('LuCI 服务启动后管理接口短暂未就绪会自动重试', asy
 		}
 	} });
 	const rendered = await renderBasic(env);
-	await rendered.instance.toggleService(true);
-	assert.equal(getCalls, 2);
-	assert.ok(rendered.instance.store);
-	assert.equal(rendered.instance.serviceRunning, true);
-});
-
-await test('LuCI 关闭服务开关后清除基础设置且不再调用基础设置 RPC', async function() {
-	let running = true;
-	let active = true;
-	let getCalls = 0;
-	const env = createBasicEnv({ respond: {
-		service_status: function() { return { result: { running: running, active: active } }; },
-		get_basic: function() {
-			getCalls++;
-			return { result: basicFixture() };
-		},
-		service_stop: function() {
-			running = false;
-			active = false;
-			return { result: { stopping: true } };
-		}
-	} });
-	const rendered = await renderBasic(env);
 	const instance = rendered.instance;
-	assert.equal(getCalls, 1);
-	instance.serviceInput.checked = false;
-	await instance.serviceInput.listeners.change();
-	assert.equal(running, false);
-	assert.equal(instance.serviceRunning, false);
-	assert.equal(instance.store, null);
-	assert.equal(getCalls, 1, '关闭服务不得再读取基础设置');
-	assert.deepEqual(env.calls.map(function(call) { return call.method; }),
-		[ 'service_status', 'get_basic', 'service_stop', 'service_status' ]);
-	assert.ok(luciTextOf(instance.root).indexOf('服务未启动时') >= 0);
+	assert.ok(luciTextOf(instance.root).indexOf('服务未就绪（后台实例存在）') >= 0);
+	const pending = deferred();
+	held = pending;
+	basicButton(instance.root, '启动服务').attrs.click();
+	await settle(3);
+	assert.equal(held, null);
+	assert.ok(luciTextOf(instance.root).indexOf('正在清理残留并启动服务…') >= 0);
+	assert.equal(basicButton(instance.root, '启动服务').disabled, true);
+	pending.resolve({ result: { running: true, active: true } });
+	await waitFor(function() { return instance.serviceRunning && instance.store && !instance.busy; });
+	assert.equal(getCalls, 2);
+	assert.ok(instance.store);
+	assert.equal(instance.serviceRunning, true);
 	assert.ok(env.notifications.some(function(n) {
-		return n.type === 'info' && n.text.indexOf('服务已停止') >= 0;
+		return n.type === 'info' && n.text.indexOf('服务已启动') >= 0;
 	}));
 });
 
-await test('LuCI 关闭服务后等待 manager 与 guard 都退出', async function() {
+await test('LuCI 停止服务需确认，并等待运行与残留实例全部清理', async function() {
 	let running = true;
 	let active = true;
 	let stopChecks = 0;
@@ -4459,37 +4613,110 @@ await test('LuCI 关闭服务后等待 manager 与 guard 都退出', async funct
 	} });
 	const rendered = await renderBasic(env);
 	const instance = rendered.instance;
-	instance.serviceInput.checked = false;
-	await instance.serviceInput.listeners.change();
+	assert.equal(getCalls, 1);
+	basicButton(instance.root, '停止服务').attrs.click();
+	assert.equal(env.modals.length, 1);
+	assert.ok(luciTextOf(env.modals[0].content).indexOf('停止服务') >= 0);
+	assert.equal(env.calls.filter(function(call) { return call.method === 'service_stop'; }).length, 0,
+		'确认前不得停止服务');
+	modalButton(env, '取消').attrs.click();
+	assert.equal(env.modalState.closed, 1);
+	assert.equal(env.calls.filter(function(call) { return call.method === 'service_stop'; }).length, 0);
+	assert.equal(instance.serviceRunning, true);
+
+	basicButton(instance.root, '停止服务').attrs.click();
+	assert.equal(env.modals.length, 2);
+	modalButton(env, '停止服务').attrs.click();
+	await settle(3);
+	assert.equal(instance.busy, true);
+	assert.ok(luciTextOf(instance.root).indexOf('正在停止服务…') >= 0);
+	assert.equal(basicButton(instance.root, '停止服务').disabled, true,
+		'停止过程中必须禁用重复操作');
+	assert.equal(luciFindAll(instance.root, function(node) {
+		return node.tag === 'h3' && luciTextOf(node) === '独立 Web 控制台';
+	}).length, 0, '停止过程中不得显示可能过期的 Web 状态');
+	assert.equal(instance.listenInput, undefined, '停止过程中不得显示配置表单');
+	await waitFor(function() { return !instance.busy && !instance.serviceRunning && !instance.serviceActive; });
 	assert.equal(running, false);
 	assert.equal(active, false);
 	assert.equal(instance.serviceRunning, false);
 	assert.equal(instance.store, null);
-	assert.equal(getCalls, 1, '等待停止期间不得读取基础设置');
+	assert.equal(getCalls, 1, '停止服务不得再读取基础设置');
 	assert.equal(stopChecks, 3, '必须轮询到残留实例也退出');
 	assert.deepEqual(env.calls.map(function(call) { return call.method; }),
 		[ 'service_status', 'get_basic', 'service_stop', 'service_status', 'service_status' ]);
+	assert.ok(luciTextOf(instance.root).indexOf('服务已停止') >= 0);
+	assert.ok(basicButton(instance.root, '启动服务'));
+	assert.equal(basicButton(instance.root, '停止服务'), undefined);
 	assert.ok(env.notifications.some(function(n) {
 		return n.type === 'info' && n.text.indexOf('服务已停止') >= 0;
 	}));
 });
 
-await test('LuCI 服务启动失败后同步状态并提示错误', async function() {
+await test('LuCI 停止未保存修改的服务时提示丢弃，失败后保留草稿', async function() {
+	let getCalls = 0;
 	const env = createBasicEnv({ respond: {
-		service_status: function() { return { result: { running: false, active: false } }; },
-		service_start: function() {
-			return { error: { code: 'service_start_failed', message: '启动服务失败' } };
+		service_status: function() { return { result: { running: true, active: true } }; },
+		get_basic: function() {
+			getCalls++;
+			return { result: basicFixture() };
+		},
+		service_stop: function() {
+			return { error: { code: 'service_unavailable', message: '停止服务暂不可用' } };
 		}
 	} });
 	const rendered = await renderBasic(env);
 	const instance = rendered.instance;
-	await instance.toggleService(true);
+	setBasicField(instance, 'listen', ':9888');
+	setBasicCapture(instance, false);
+	assert.equal(basicButton(instance.root, '保存更改').disabled, false);
+	basicButton(instance.root, '停止服务').attrs.click();
+	assert.ok(luciTextOf(env.modals[env.modals.length - 1].content).indexOf('未保存') >= 0,
+		'停止会丢弃草稿时必须提示');
+	modalButton(env, '取消').attrs.click();
+	assert.equal(instance.listenInput.value, ':9888');
+	assert.equal(instance.captureInput.checked, false);
+	assert.equal(basicButton(instance.root, '保存更改').disabled, false);
+	assert.equal(instance.serviceRunning, true);
+
+	basicButton(instance.root, '停止服务').attrs.click();
+	modalButton(env, '停止服务').attrs.click();
+	await waitFor(function() { return !instance.busy && !!instance.serviceError; });
+	assert.equal(instance.serviceRunning, true);
+	assert.ok(instance.store);
+	assert.ok(instance.draft, '停止失败后必须保留未保存草稿');
+	assert.ok(luciTextOf(instance.root).indexOf('停止服务失败') >= 0);
+	assert.ok(luciTextOf(instance.root).indexOf('停止服务暂不可用') >= 0);
+	assert.equal(luciTextOf(instance.root).indexOf('service_unavailable'), -1,
+		'页面不应显示内部错误码');
+	assert.equal(instance.listenInput.value, ':9888', '失败后应恢复草稿输入');
+	assert.equal(instance.captureInput.checked, false);
+	assert.equal(basicButton(instance.root, '保存更改').disabled, false);
+	assert.equal(getCalls, 1);
+	assert.deepEqual(env.calls.map(function(call) { return call.method; }),
+		[ 'service_status', 'get_basic', 'service_stop', 'service_status' ]);
+});
+
+await test('LuCI 启动失败后同步状态并显示页内恢复入口', async function() {
+	const env = createBasicEnv({ respond: {
+		service_status: function() { return { result: { running: false, active: false } }; },
+		service_start: function() {
+			return { error: { code: 'service_start_failed', message: '初始化脚本返回错误' } };
+		}
+	} });
+	const rendered = await renderBasic(env);
+	const instance = rendered.instance;
+	basicButton(instance.root, '启动服务').attrs.click();
+	await waitFor(function() { return !instance.busy && !!instance.serviceError; });
 	assert.equal(instance.serviceRunning, false);
-	assert.equal(instance.serviceInput.checked, false);
-	assert.ok(luciTextOf(instance.root).indexOf('启动服务失败：启动服务失败') >= 0);
-	assert.ok(env.notifications.some(function(n) {
-		return n.type === 'error' && n.text.indexOf('启动服务失败') >= 0;
-	}));
+	const text = luciTextOf(instance.root);
+	assert.ok(text.indexOf('启动服务失败') >= 0);
+	assert.ok(text.indexOf('初始化脚本返回错误') >= 0);
+	assert.ok(text.indexOf('系统日志') >= 0, '失败后应指引查看系统日志');
+	assert.equal(text.indexOf('service_start_failed'), -1, '页面不应显示内部错误码');
+	assert.ok(basicButton(instance.root, '启动服务'));
+	assert.ok(basicButton(instance.root, '刷新状态'));
+	assert.equal(env.notifications.length, 0, '失败信息应在操作处就地显示，不以 toast 重复');
 	assert.deepEqual(env.calls.map(function(call) { return call.method; }),
 		[ 'service_status', 'service_start', 'service_status' ]);
 });
@@ -4555,12 +4782,56 @@ await test('LuCI 停止服务超时后恢复原超时并同步状态', async fun
 	await stopping;
 	assert.equal(env.L.env.rpctimeout, 30, '停止结束后必须恢复原超时');
 	assert.equal(rendered.instance.serviceRunning, true);
-	assert.ok(env.notifications.some(function(n) {
-		return n.type === 'error' && n.text.indexOf('服务停止响应超时') >= 0;
-	}));
+	assert.ok(rendered.instance.store);
+	assert.ok(luciTextOf(rendered.instance.root).indexOf('服务停止响应超时') >= 0);
+	assert.equal(env.notifications.length, 0);
 });
 
-await test('LuCI 基础设置保存载荷正确且空密码不回显不修改', async function() {
+await test('LuCI 服务等待使用截止时间，过期后不再继续轮询', async function() {
+	let statusCalls = 0;
+	const downEnv = createBasicEnv({ respond: {
+		service_status: function() {
+			statusCalls++;
+			return { result: { running: false, active: false } };
+		},
+		get_basic: function() { return { result: basicFixture() }; }
+	} });
+	const down = (await renderBasic(downEnv)).instance;
+	const downBefore = statusCalls;
+	await assert.rejects(down.waitForService(10, Date.now() - 1), /等待服务就绪超时/);
+	assert.equal(statusCalls, downBefore + 1, '等待服务截止后不得继续轮询');
+
+	statusCalls = 0;
+	const upEnv = createBasicEnv({ respond: {
+		service_status: function() {
+			statusCalls++;
+			return { result: { running: true, active: true } };
+		},
+		get_basic: function() { return { result: basicFixture() }; }
+	} });
+	const up = (await renderBasic(upEnv)).instance;
+	const upBefore = statusCalls;
+	await assert.rejects(up.waitForServiceStop(10, Date.now() - 1), /等待服务停止超时/);
+	assert.equal(statusCalls, upBefore + 1, '等待停止截止后不得继续轮询');
+
+	let failBasic = false;
+	let basicCalls = 0;
+	const basicEnv = createBasicEnv({ respond: {
+		get_basic: function() {
+			basicCalls++;
+			return failBasic
+				? { error: { code: 'internal_error', message: '配置仍不可读' } }
+				: { result: basicFixture() };
+		}
+	} });
+	const waited = (await renderBasic(basicEnv)).instance;
+	const basicBefore = basicCalls;
+	failBasic = true;
+	await assert.rejects(waited.waitForBasic(10, Date.now() - 1), /配置仍不可读/);
+	assert.equal(basicCalls, basicBefore + 1, '等待配置截止后不得继续轮询');
+});
+
+await test('LuCI 保存基础设置会裁剪输入并区分立即生效项', async function() {
 	const old = basicFixture();
 	const env = createBasicEnv({
 		respond: {
@@ -4578,22 +4849,34 @@ await test('LuCI 基础设置保存载荷正确且空密码不回显不修改', 
 	const rendered = await renderBasic(env);
 	const instance = rendered.instance;
 	assert.equal(instance.passwordInput.value, '');
-	instance.captureInput.checked = false;
-	instance.listenInput.value = ' :9876 ';
-	instance.usernameInput.value = ' admin ';
+	setBasicCapture(instance, false);
+	setBasicField(instance, 'listen', ' :9876 ');
+	setBasicField(instance, 'username', ' admin ');
+	assert.ok(luciTextOf(instance.root).indexOf('有未保存的修改') >= 0);
+	assert.equal(basicButton(instance.root, '保存更改').disabled, false);
+	assert.equal(basicButton(instance.root, '撤销修改').disabled, false);
 	await instance.save();
 	const applyCalls = env.calls.filter(function(call) { return call.method === 'apply_basic'; });
 	assert.equal(applyCalls.length, 1);
 	assert.deepEqual(applyCalls[0].args, [ 1, false, { listen: ':9876', username: 'admin', password: '' } ]);
+	const text = luciTextOf(instance.root);
+	assert.ok(text.indexOf('基础设置已保存') >= 0, '保存结果应持续显示');
+	assert.ok(text.indexOf('全局捕获已关闭，立即生效。') >= 0);
+	assert.equal(text.indexOf('独立 Web 会话已失效'), -1, '未改凭据不应提示会话失效');
+	assert.equal(text.indexOf('需要重启服务'), -1, '未改监听不应提示重启');
+	assert.equal(instance.saveOutcome.type, 'success');
+	assert.equal(instance.saveOutcome.needsRestart, false);
 	const note = env.notifications[env.notifications.length - 1];
 	assert.equal(note.type, 'info');
 	assert.ok(note.text.indexOf('基础设置已保存') >= 0);
-	assert.equal(note.text.indexOf('独立 Web 会话已失效'), -1, '未改凭据不应提示会话失效');
-	assert.equal(note.text.indexOf('需重启'), -1, '未改监听不应提示重启');
+	assert.equal(instance.listenInput.value, ':9876');
+	assert.equal(instance.usernameInput.value, 'admin');
 	assert.equal(instance.passwordInput.value, '', '保存重绘后密码仍不回显');
+	assert.equal(instance.draft, null);
+	assert.equal(basicButton(instance.root, '保存更改').disabled, true);
 });
 
-await test('LuCI 基础设置提交新密码与监听变更并提示重启和会话失效', async function() {
+await test('LuCI 保存监听与密码后提示会话失效和需要重启', async function() {
 	const old = basicFixture();
 	const applyCalls = [];
 	const env = createBasicEnv({
@@ -4607,10 +4890,10 @@ await test('LuCI 基础设置提交新密码与监听变更并提示重启和会
 					web: { listen: web.listen, username: web.username, password_set: true },
 					web_status: {
 						running: true,
-						listen: web.listen,
-						bound_listen: '0.0.0.0:9876',
+						listen: old.web.listen,
+						bound_listen: old.web_status.bound_listen,
 						last_error: '',
-						restart_required: web.listen !== old.web.listen
+						restart_required: true
 					}
 				} };
 			}
@@ -4618,19 +4901,33 @@ await test('LuCI 基础设置提交新密码与监听变更并提示重启和会
 	});
 	const rendered = await renderBasic(env);
 	const instance = rendered.instance;
-	instance.listenInput.value = '0.0.0.0:9999';
-	instance.passwordInput.value = 'new-password-123';
+	setBasicField(instance, 'listen', '0.0.0.0:9999');
+	setBasicField(instance, 'password', 'new-password-123');
 	await instance.save();
 	assert.deepEqual(applyCalls[0], [ 1, true, {
 		listen: '0.0.0.0:9999',
 		username: 'admin',
 		password: 'new-password-123'
 	} ]);
+	const text = luciTextOf(instance.root);
+	assert.ok(text.indexOf('独立 Web 管理员凭据已更新，现有独立 Web 会话已失效。') >= 0);
+	assert.ok(text.indexOf('Web 监听地址需要重启服务后生效。') >= 0);
+	assert.equal(instance.saveOutcome.type, 'warning');
+	assert.equal(instance.saveOutcome.needsRestart, true);
+	assert.ok(text.indexOf('当前实例监听') >= 0 && text.indexOf(':9876') >= 0);
+	assert.ok(text.indexOf('已保存的监听地址') >= 0 && text.indexOf('0.0.0.0:9999') >= 0);
+	assert.ok(luciFindAll(instance.root, function(node) {
+		return node.tag === 'button' && luciTextOf(node) === '重启服务';
+	}).length > 0, '需要重启时应提供重启入口');
+	assert.equal(instance.passwordInput.value, '');
+	assert.equal(instance.store.revision, 2);
+	assert.equal(instance.store.web_status.restart_required, true);
+	assert.equal(env.calls.some(function(call) {
+		return call.method === 'service_stop' || call.method === 'service_start';
+	}), false, '保存后不得自动重启');
 	const note = env.notifications[env.notifications.length - 1];
 	assert.equal(note.type, 'info');
-	assert.ok(note.text.indexOf('独立 Web 会话已失效') >= 0);
-	assert.ok(note.text.indexOf('需重启 manager') >= 0);
-	assert.equal(instance.passwordInput.value, '');
+	assert.ok(note.text.indexOf('基础设置已保存') >= 0);
 });
 
 await test('LuCI 监听恢复为正在生效的地址时撤销重启提示', async function() {
@@ -4642,24 +4939,57 @@ await test('LuCI 监听恢复为正在生效的地址时撤销重启提示', asy
 		apply_basic: () => ({ result: basicFixture({ revision: 2 }) })
 	} });
 	const { instance } = await renderBasic(env);
-	assert.match(luciTextOf(instance.root), /需重启/);
-	instance.listenInput.value = ':9876';
+	assert.match(luciTextOf(instance.root), /需要重启/);
+	setBasicField(instance, 'listen', ':9876');
 	await instance.save();
-	assert.doesNotMatch(env.notifications.at(-1).text, /需重启/);
-	assert.doesNotMatch(luciTextOf(instance.root), /已修改，需重启/);
+	assert.doesNotMatch(luciTextOf(instance.root), /需要重启/);
+	assert.equal(instance.saveOutcome.needsRestart, false);
+	assert.equal(instance.store.web.listen, ':9876');
+	assert.equal(luciFindAll(instance.root, function(node) {
+		return node.tag === 'button' && luciTextOf(node) === '重启服务';
+	}).length, 1, '恢复监听后应只保留运行态常驻重启入口');
 });
 
-await test('LuCI 只读权限下无法提交基础设置', async function() {
+await test('LuCI 只读权限下禁用写操作，仍可查看和刷新', async function() {
 	const env = createBasicEnv({ readOnly: true, respond: { get_basic: () => ({ result: basicFixture() }) } });
 	const { instance } = await renderBasic(env);
+	const text = luciTextOf(instance.root);
+	assert.ok(text.indexOf('只读') >= 0, '只读模式应有说明');
 	assert.ok(instance.saveButton.disabled);
-	assert.ok(instance.serviceInput.disabled, '只读权限下服务开关必须禁用');
+	assert.ok(instance.listenInput.disabled);
+	assert.ok(instance.usernameInput.disabled);
+	assert.ok(instance.passwordInput.disabled);
+	assert.equal(basicButton(instance.root, '停止服务').disabled, true, '只读权限下服务操作必须禁用');
+	assert.equal(instance.serviceRestartButton.disabled, true, '只读权限下服务重启必须禁用');
+	assert.equal(basicButton(instance.root, '保存更改').disabled, true);
+	assert.equal(basicButton(instance.root, '撤销修改').disabled, true);
+	assert.equal(basicButton(instance.root, '刷新状态').disabled, false, '只读仍可刷新状态');
 	await instance.save();
-	await instance.toggleService(true);
-	assert.equal(env.calls.length, 2, '只读权限下不得调用服务启动');
+	await instance.startService();
+	await instance.stopService();
+	assert.equal(env.calls.length, 2, '只读权限下方法入口也不得写入或启停服务');
 });
 
-await test('LuCI 基础设置提交新用户名并提示会话失效', async function() {
+await test('LuCI 停止态只读仍显示只读说明并禁用服务操作', async function() {
+	let getCalls = 0;
+	const env = createBasicEnv({ readOnly: true, respond: {
+		service_status: function() { return { result: { running: false, active: false } }; },
+		get_basic: function() {
+			getCalls++;
+			return { result: basicFixture() };
+		}
+	} });
+	const { instance } = await renderBasic(env);
+	assert.equal(getCalls, 0, '停止态不得读取基础设置');
+	const text = luciTextOf(instance.root);
+	assert.ok(text.indexOf('只读模式') >= 0, '停止态也应显示只读说明');
+	assert.equal(basicButton(instance.root, '启动服务').disabled, true);
+	assert.equal(basicButton(instance.root, '刷新状态').disabled, false);
+	assert.equal(instance.serviceRestartButton, undefined);
+	assert.equal(env.notifications.length, 0);
+});
+
+await test('LuCI 仅修改用户名时提示会话失效但不要求重启', async function() {
 	const old = basicFixture();
 	const applyCalls = [];
 	const env = createBasicEnv({
@@ -4678,15 +5008,16 @@ await test('LuCI 基础设置提交新用户名并提示会话失效', async fun
 	});
 	const rendered = await renderBasic(env);
 	const instance = rendered.instance;
-	instance.usernameInput.value = 'new-admin';
+	setBasicField(instance, 'username', 'new-admin');
 	await instance.save();
 	assert.deepEqual(applyCalls[0], { listen: ':9876', username: 'new-admin', password: '' });
-	const note = env.notifications[env.notifications.length - 1];
-	assert.ok(note.text.indexOf('独立 Web 会话已失效') >= 0);
-	assert.equal(note.text.indexOf('需重启 manager'), -1, '仅用户名变更不应提示重启');
+	const text = luciTextOf(instance.root);
+	assert.ok(text.indexOf('独立 Web 管理员凭据已更新，现有独立 Web 会话已失效。') >= 0);
+	assert.equal(text.indexOf('需要重启服务'), -1, '仅用户名变更不应提示重启');
+	assert.equal(instance.saveOutcome.needsRestart, false);
 });
 
-await test('LuCI 基础设置 revision_conflict 重新加载并提示且不自动重试', async function() {
+await test('LuCI 保存版本冲突时保留草稿并可重新加载最新配置', async function() {
 	const initial = basicFixture();
 	const fresh = {
 		revision: 5,
@@ -4716,26 +5047,40 @@ await test('LuCI 基础设置 revision_conflict 重新加载并提示且不自�
 	});
 	const rendered = await renderBasic(env);
 	const instance = rendered.instance;
-	instance.captureInput.checked = false;
+	setBasicCapture(instance, false);
+	setBasicField(instance, 'listen', ':9999');
 	await instance.save();
 	assert.equal(applyCalls, 1, '冲突后不应自动重试 apply_basic');
 	assert.equal(getCalls, 2, '冲突后应重新 get_basic');
 	assert.deepEqual(env.calls.map(function(call) { return call.method; }),
 		[ 'service_status', 'get_basic', 'apply_basic', 'get_basic' ]);
 	assert.equal(instance.store.revision, 5);
+	assert.equal(instance.listenInput.value, ':9999', '冲突后必须保留用户输入');
+	assert.equal(instance.usernameInput.value, 'admin');
+	assert.equal(instance.captureInput.checked, false);
+	assert.ok(instance.conflict && instance.conflict.latestReady);
+	assert.equal(instance.saveButton.disabled, true, '冲突未解决前保存必须禁用');
+	let text = luciTextOf(instance.root);
+	assert.ok(text.indexOf('配置版本已变化') >= 0);
+	assert.ok(basicButton(instance.root, '重新加载最新配置'));
+	assert.ok(basicButton(instance.root, '覆盖最新配置并重试'));
+	const reload = basicButton(instance.root, '重新加载最新配置');
+	reload.attrs.click();
+	await settle(3);
+	text = luciTextOf(instance.root);
 	assert.equal(instance.listenInput.value, ':10000');
 	assert.equal(instance.usernameInput.value, 'fresh');
-	const warnings = env.notifications.filter(function(n) { return n.type === 'warning'; });
-	assert.equal(warnings.length, 1);
-	assert.ok(warnings[0].text.indexOf('配置版本已变化，已重新加载基础设置') >= 0);
-	assert.equal(env.notifications.some(function(n) { return n.type === 'error'; }), false);
+	assert.equal(instance.conflict, null);
+	assert.equal(instance.draft, null);
+	assert.equal(text.indexOf('配置版本已变化'), -1);
+	assert.equal(basicButton(instance.root, '保存更改').disabled, true);
 	assert.equal(env.calls.some(function(call) {
 		return call.method === 'get_config' || call.method === 'apply_config';
 	}), false, '基础设置页不得调用旧业务方法');
 	assert.equal(instance.busy, false);
 });
 
-await test('LuCI 基础设置入口链接按实际监听与当前 LuCI 主机推导', function() {
+await test('LuCI 基础设置入口链接按实际监听与当前 LuCI 主机推导', async function() {
 	const scenarios = [
 		{ hostname: '192.168.1.1', bound: '0.0.0.0:9876', href: 'http://192.168.1.1:9876/' },
 		{ hostname: '192.168.1.1', bound: ':9876', href: 'http://192.168.1.1:9876/' },
@@ -4743,29 +5088,37 @@ await test('LuCI 基础设置入口链接按实际监听与当前 LuCI 主机推
 		{ hostname: '192.168.1.1', bound: '[2001:db8::1]:9878', href: 'http://[2001:db8::1]:9878/' },
 		{ hostname: '127.0.0.1', bound: '127.0.0.1:9876', href: 'http://127.0.0.1:9876/' }
 	];
-	scenarios.forEach(function(scenario) {
-		const built = buildBasicLink({
+	for (const scenario of scenarios) {
+		const env = createBasicEnv({
 			hostname: scenario.hostname,
-			status: {
-				running: true,
-				listen: scenario.bound,
-				bound_listen: scenario.bound,
-				last_error: '',
-				restart_required: false
+			respond: {
+				get_basic: function() {
+					return { result: basicFixture({ web_status: {
+						running: true,
+						listen: scenario.bound,
+						bound_listen: scenario.bound,
+						last_error: '',
+						restart_required: false
+					} }) };
+				}
 			}
 		});
-		assert.equal(built.anchors.length, 1, scenario.bound + ' 应生成入口链接');
-		assert.equal(built.anchors[0].attrs.href, scenario.href);
-	});
+		const { instance } = await renderBasic(env);
+		const anchors = luciFindAll(instance.root, function(node) {
+			return node.tag === 'a' && luciTextOf(node).indexOf('打开独立 Web') >= 0;
+		});
+		assert.equal(anchors.length, 1, scenario.bound + ' 应生成入口链接');
+		assert.equal(anchors[0].attrs.href, scenario.href);
+	}
 });
 
-await test('LuCI 基础设置无有效入口时展示原因且不渲染链接', function() {
+await test('LuCI Web 控制台不可用时展示原因且不渲染入口', async function() {
 	const scenarios = [
 		{
 			name: '未运行',
 			hostname: '192.168.1.1',
 			status: { running: false, listen: ':9876', bound_listen: '', last_error: '', restart_required: false },
-			reason: 'Web 控制台未运行。'
+			reason: 'Web 控制台尚未就绪'
 		},
 		{
 			name: '启动失败',
@@ -4774,7 +5127,7 @@ await test('LuCI 基础设置无有效入口时展示原因且不渲染链接', 
 				running: false, listen: ':9876', bound_listen: '',
 				last_error: 'listen tcp: address already in use', restart_required: false
 			},
-			reason: 'Web 控制台启动失败：listen tcp: address already in use'
+			reason: 'Web 控制台启动失败'
 		},
 		{
 			name: '无实际监听',
@@ -4810,30 +5163,856 @@ await test('LuCI 基础设置无有效入口时展示原因且不渲染链接', 
 			reason: '无法获取当前 LuCI 主机名，无法生成入口。'
 		}
 	];
-	scenarios.forEach(function(scenario) {
-		const built = buildBasicLink({ hostname: scenario.hostname, status: scenario.status });
-		assert.equal(built.anchors.length, 0, scenario.name + ' 不应生成链接');
-		assert.ok(built.text.indexOf(scenario.reason) >= 0,
-			scenario.name + ' 应展示原因，实际: ' + built.text);
-	});
-});
-
-await test('LuCI 基础设置通知兼容新旧 addNotification 签名', async function() {
-	for (const signature of [ 'modern', 'legacy' ]) {
+	for (const scenario of scenarios) {
 		const env = createBasicEnv({
-			notifySignature: signature,
+			hostname: scenario.hostname,
 			respond: {
 				get_basic: function() {
-					return { error: { code: 'internal_error', message: '读取失败' } };
+					return { result: basicFixture({ web_status: scenario.status }) };
 				}
 			}
 		});
-		const instance = Object.create(env.View);
-		await instance.load();
-		assert.equal(env.notifications.length, 1, signature + ' 通知');
-		assert.equal(env.notifications[0].type, 'error', signature + ' 通知类型');
-		assert.ok(env.notifications[0].text.indexOf('读取失败') >= 0);
+		const { instance } = await renderBasic(env);
+		const anchors = luciFindAll(instance.root, function(node) {
+			return node.tag === 'a' && luciTextOf(node).indexOf('打开独立 Web') >= 0;
+		});
+		const text = luciTextOf(instance.root);
+		assert.equal(anchors.length, 0, scenario.name + ' 不应生成链接');
+		assert.ok(text.indexOf(scenario.reason) >= 0,
+			scenario.name + ' 应展示原因，实际: ' + text);
+		if (scenario.status.last_error)
+			assert.ok(text.indexOf(scenario.status.last_error) >= 0);
 	}
+});
+
+await test('LuCI 基础设置成功通知兼容新旧 addNotification 签名', async function() {
+	for (const signature of [ 'modern', 'legacy' ]) {
+		const old = basicFixture();
+		const env = createBasicEnv({
+			notifySignature: signature,
+			respond: {
+				get_basic: function() { return { result: old }; },
+				apply_basic: function(expected, capture, web) {
+					return { result: {
+						revision: expected + 1,
+						capture_enabled: capture,
+						web: { listen: web.listen, username: web.username, password_set: old.web.password_set },
+						web_status: Object.assign({}, old.web_status)
+					} };
+				}
+			}
+		});
+		const { instance } = await renderBasic(env);
+		assert.equal(env.notifications.length, 0);
+		setBasicCapture(instance, false);
+		await instance.save();
+		assert.equal(env.notifications.length, 1, signature + ' 通知');
+		assert.equal(env.notifications[0].type, 'info', signature + ' 通知类型');
+		assert.ok(env.notifications[0].text.indexOf('基础设置已保存') >= 0);
+	}
+});
+
+await test('LuCI 校验常量与 Go 配置校验保持一致', function() {
+	const go = read('internal/config/web.go');
+	const js = read(BASIC);
+	function goNumber(name) {
+		const match = new RegExp(name + '\\s*=\\s*(\\d+)').exec(go);
+		assert.ok(match, '缺少 Go 常量 ' + name);
+		return Number(match[1]);
+	}
+	function jsNumber(name) {
+		const match = new RegExp(name + '\\s*=\\s*(\\d+)').exec(js);
+		assert.ok(match, '缺少前端常量 ' + name);
+		return Number(match[1]);
+	}
+	assert.equal(jsNumber('WEB_USERNAME_MAX_BYTES'), goNumber('maxWebUsernameBytes'));
+	assert.equal(jsNumber('WEB_PASSWORD_MIN_RUNES'), goNumber('minWebPasswordRunes'));
+	assert.equal(jsNumber('WEB_PASSWORD_MAX_BYTES'), goNumber('maxWebPasswordBytes'));
+	assert.equal(jsNumber('WEB_LISTEN_MAX_PORT'), 65535);
+	assert.match(go, /port > 65535/, 'Go 监听端口上限应与前端一致');
+	assert.match(js, /WEB_LISTEN_MIN_PORT = 0/, '监听端口允许 0');
+});
+
+await test('LuCI 未保存修改可撤销、恢复原值并触发离开提示', async function() {
+	const env = createBasicEnv({ respond: { get_basic: function() { return { result: basicFixture() }; } } });
+	const { instance } = await renderBasic(env);
+	const root = instance.root;
+	assert.equal(env.window.listeners.beforeunload.length, 1);
+	function leave() {
+		const event = {
+			prevented: false,
+			returnValue: 'sentinel',
+			preventDefault: function() { this.prevented = true; }
+		};
+		env.window.listeners.beforeunload[0](event);
+		return { prevented: event.prevented, returnValue: event.returnValue };
+	}
+	assert.equal(leave().prevented, false);
+	setBasicField(instance, 'listen', ':9999');
+	assert.equal(instance.isDirty(), true);
+	assert.ok(luciTextOf(root).indexOf('有未保存的修改') >= 0);
+	assert.equal(basicButton(root, '保存更改').disabled, false);
+	assert.equal(basicButton(root, '撤销修改').disabled, false);
+	const dirtyLeave = leave();
+	assert.equal(dirtyLeave.prevented, true);
+	assert.equal(dirtyLeave.returnValue, '');
+	assert.equal(env.calls.length, 2, '输入未提交时不得发送保存请求');
+
+	setBasicField(instance, 'listen', ':9876');
+	assert.equal(instance.isDirty(), false);
+	assert.ok(luciTextOf(root).indexOf('没有未保存的修改') >= 0);
+	assert.equal(basicButton(root, '保存更改').disabled, true);
+	assert.equal(leave().prevented, false);
+
+	setBasicField(instance, 'listen', ':9999');
+	basicButton(root, '撤销修改').attrs.click();
+	await settle(2);
+	assert.equal(instance.listenInput.value, ':9876');
+	assert.equal(instance.isDirty(), false);
+	assert.equal(instance.draft, null);
+	assert.equal(basicButton(root, '保存更改').disabled, true);
+	assert.equal(env.calls.length, 2, '撤销修改不得发送服务或保存请求');
+});
+
+await test('LuCI 字段校验在失焦与提交时生效并聚焦首个无效项', async function() {
+	const old = basicFixture();
+	const successCalls = [];
+	const env = createBasicEnv({ respond: {
+		get_basic: function() { return { result: old }; },
+		apply_basic: function(expected, capture, web) {
+			successCalls.push([ expected, capture, web ]);
+			return { result: {
+				revision: expected + 1,
+				capture_enabled: capture,
+				web: { listen: web.listen, username: web.username, password_set: true },
+				web_status: Object.assign({}, old.web_status)
+			} };
+		}
+	} });
+	const { instance } = await renderBasic(env);
+	const root = instance.root;
+	function checkListen(value, expected) {
+		setBasicField(instance, 'listen', value);
+		blurBasicField(instance, 'listen');
+		const message = basicFieldError(root, 'listen');
+		if (expected)
+			assert.ok(message.indexOf(expected) >= 0, '监听 ' + value + ' 应提示 ' + expected + '，实际: ' + message);
+		else
+			assert.equal(message, '', '监听 ' + value + ' 不应报错');
+	}
+	checkListen('', '请输入');
+	checkListen(':bad', '端口');
+	checkListen('127.0.0.1:65536', '65535');
+	checkListen('example.com:9876', 'localhost');
+	checkListen('2001:db8::1:9876', 'host:port');
+	checkListen(':9876', '');
+	checkListen('0.0.0.0:0', '');
+	checkListen('localhost:9876', '');
+	checkListen('[2001:db8::1]:9876', '');
+
+	setBasicField(instance, 'username', '');
+	blurBasicField(instance, 'username');
+	assert.ok(basicFieldError(root, 'username').indexOf('请输入') >= 0);
+	setBasicField(instance, 'username', 'a'.repeat(65));
+	blurBasicField(instance, 'username');
+	assert.ok(basicFieldError(root, 'username').indexOf('64') >= 0);
+	setBasicField(instance, 'username', 'bad\u0001');
+	blurBasicField(instance, 'username');
+	assert.ok(basicFieldError(root, 'username').indexOf('控制字符') >= 0);
+	setBasicField(instance, 'username', 'admin');
+	blurBasicField(instance, 'username');
+	assert.equal(basicFieldError(root, 'username'), '');
+
+	setBasicField(instance, 'password', '');
+	blurBasicField(instance, 'password');
+	assert.equal(basicFieldError(root, 'password'), '', '密码可选，留空不应报错');
+	setBasicField(instance, 'password', 'abcdefg');
+	blurBasicField(instance, 'password');
+	assert.ok(basicFieldError(root, 'password').indexOf('8') >= 0);
+	setBasicField(instance, 'password', '        ');
+	blurBasicField(instance, 'password');
+	assert.ok(basicFieldError(root, 'password').indexOf('空白') >= 0);
+	setBasicField(instance, 'password', 'bad\u0001pass');
+	blurBasicField(instance, 'password');
+	assert.ok(basicFieldError(root, 'password').indexOf('控制字符') >= 0);
+	setBasicField(instance, 'password', 'x'.repeat(73));
+	blurBasicField(instance, 'password');
+	assert.ok(basicFieldError(root, 'password').indexOf('72') >= 0);
+	setBasicField(instance, 'password', '\u4f60'.repeat(24));
+	blurBasicField(instance, 'password');
+	assert.equal(basicFieldError(root, 'password'), '', '72 字节的 24 个非 ASCII 字符应合法');
+	setBasicField(instance, 'password', '\u4f60'.repeat(25));
+	blurBasicField(instance, 'password');
+	assert.ok(basicFieldError(root, 'password').indexOf('72') >= 0);
+	setBasicField(instance, 'password', 'new-password-123');
+	blurBasicField(instance, 'password');
+	assert.equal(basicFieldError(root, 'password'), '');
+
+	setBasicField(instance, 'listen', ':9876');
+	setBasicField(instance, 'username', '');
+	setBasicField(instance, 'password', 'short');
+	assert.equal(luciTextOf(root).indexOf('请修正以下字段后再保存'), -1,
+		'失焦错误不应提前生成提交摘要');
+	basicButton(root, '保存更改').attrs.click();
+	await settle(2);
+	assert.equal(successCalls.length, 0, '校验失败不得调用 apply_basic');
+	let text = luciTextOf(root);
+	assert.ok(text.indexOf('请修正以下字段后再保存：管理员用户名、管理员密码。') >= 0);
+	assert.equal(instance.fieldInputs.username.focused, true, '应聚焦首个无效字段');
+	assert.notEqual(instance.fieldInputs.password.focused || false, true);
+
+	setBasicField(instance, 'username', 'admin2');
+	setBasicField(instance, 'password', 'new-password-123');
+	text = luciTextOf(root);
+	assert.equal(text.indexOf('请修正以下字段后再保存'), -1, '修正后提交摘要应消失');
+	await instance.save();
+	assert.equal(successCalls.length, 1);
+	assert.deepEqual(successCalls[0], [ 1, true, {
+		listen: ':9876', username: 'admin2', password: 'new-password-123'
+	} ]);
+});
+
+await test('LuCI 字段空白裁剪遵循 Go TrimSpace 语义', async function() {
+	const old = basicFixture();
+	const applyCalls = [];
+	const env = createBasicEnv({ respond: {
+		get_basic: function() { return { result: old }; },
+		apply_basic: function(expected, capture, web) {
+			applyCalls.push({ expected: expected, capture: capture, web: web });
+			return { result: {
+				revision: expected + 1,
+				capture_enabled: capture,
+				web: { listen: web.listen, username: web.username, password_set: true },
+				web_status: Object.assign({}, old.web_status)
+			} };
+		}
+	} });
+	const { instance } = await renderBasic(env);
+	setBasicField(instance, 'username', '\uFEFFadmin\u0085');
+	setBasicField(instance, 'password', '\uFEFF'.repeat(8));
+	await instance.save();
+	assert.equal(applyCalls.length, 1, '与 Go 一致的空白语义不得阻断保存');
+	assert.equal(applyCalls[0].web.username, '\uFEFFadmin',
+		'BOM 不应被 JS trim 删除，U+0085 应与 Go 一样裁剪');
+	assert.equal(applyCalls[0].web.password, '\uFEFF'.repeat(8),
+		'全 BOM 密码对 Go 不是空白，前端不应提前拒绝');
+});
+
+await test('LuCI 保存中禁用编辑与重复提交，失败保留草稿', async function() {
+	const old = basicFixture();
+	const pending = deferred();
+	let applyCalls = 0;
+	const env = createBasicEnv({ respond: {
+		get_basic: function() { return { result: old }; },
+		apply_basic: function() {
+			applyCalls++;
+			return pending.promise;
+		}
+	} });
+	const { instance } = await renderBasic(env);
+	const root = instance.root;
+	setBasicCapture(instance, false);
+	setBasicField(instance, 'listen', ':9999');
+	basicButton(root, '保存更改').attrs.click();
+	await settle(2);
+	assert.equal(applyCalls, 1);
+	assert.equal(instance.busy, true);
+	assert.equal(instance.activity, 'save');
+	assert.equal(instance.captureInput.disabled, true);
+	assert.equal(instance.listenInput.disabled, true);
+	assert.equal(instance.usernameInput.disabled, true);
+	assert.equal(instance.passwordInput.disabled, true);
+	assert.equal(basicButton(root, '保存更改'), undefined);
+	const saving = basicButton(root, '正在保存…');
+	assert.ok(saving);
+	assert.equal(saving.disabled, true);
+	assert.equal(basicButton(root, '停止服务').disabled, true);
+	assert.equal(basicButton(root, '刷新状态').disabled, true);
+	assert.ok(luciTextOf(root).indexOf('正在保存基础设置') >= 0);
+
+	saving.attrs.click();
+	await instance.save();
+	await settle(2);
+	assert.equal(applyCalls, 1, '保存进行中必须阻止重复提交');
+	const event = {
+		prevented: false,
+		returnValue: 'sentinel',
+		preventDefault: function() { this.prevented = true; }
+	};
+	env.window.listeners.beforeunload[0](event);
+	assert.equal(event.prevented, true, '操作在途时离开页面应提示');
+
+	pending.reject({ error: { code: 'internal_error', message: '保存暂不可用' } });
+	await waitFor(function() { return !instance.busy; });
+	assert.equal(instance.draft !== null, true, '保存失败必须保留草稿');
+	assert.equal(instance.listenInput.value, ':9999');
+	assert.equal(instance.captureInput.checked, false);
+	assert.equal(instance.saveError.title, '保存失败');
+	assert.equal(instance.saveOutcome, null);
+	assert.equal(instance.busy, false);
+	assert.equal(instance.activity, '');
+	let text = luciTextOf(root);
+	assert.ok(text.indexOf('保存失败') >= 0);
+	assert.ok(text.indexOf('保存暂不可用') >= 0);
+	assert.equal(text.indexOf('internal_error'), -1, '页面不应显示内部错误码');
+	assert.equal(instance.captureInput.disabled, false);
+	assert.equal(instance.listenInput.disabled, false);
+	assert.equal(instance.usernameInput.disabled, false);
+	assert.equal(instance.passwordInput.disabled, false);
+	assert.equal(basicButton(root, '保存更改').disabled, false);
+	assert.equal(env.notifications.length, 0, '保存失败应在表单反馈区就地显示');
+
+	setBasicField(instance, 'listen', ':9998');
+	assert.equal(instance.saveError, null);
+	assert.equal(luciTextOf(root).indexOf('保存暂不可用'), -1);
+});
+
+await test('LuCI 刷新状态读取最新配置，有草稿时确认丢弃', async function() {
+	let current = basicFixture();
+	let held = null;
+	const env = createBasicEnv({ respond: {
+		service_status: function() {
+			if (held) {
+				const pending = held;
+				held = null;
+				return pending.promise;
+			}
+			return { result: { running: true, active: true } };
+		},
+		get_basic: function() { return { result: current }; }
+	} });
+	const { instance } = await renderBasic(env);
+	const root = instance.root;
+	current = basicFixture({
+		capture_enabled: false,
+		web: { listen: ':10001', username: 'ops', password_set: false },
+		web_status: {
+			running: true, listen: ':10001', bound_listen: '0.0.0.0:10001',
+			last_error: '', restart_required: false
+		}
+	});
+	const pendingRefresh = deferred();
+	held = pendingRefresh;
+	basicButton(root, '刷新状态').attrs.click();
+	await settle(2);
+	assert.equal(instance.busy, true);
+	assert.equal(instance.activity, 'refresh');
+	assert.ok(luciTextOf(root).indexOf('正在刷新状态…') >= 0);
+	assert.equal(instance.listenInput, undefined, '刷新中不得显示旧表单');
+	assert.equal(env.modals.length, 0, '没有草稿时刷新不应弹确认');
+	const leaveEvent = {
+		prevented: false,
+		returnValue: 'sentinel',
+		preventDefault: function() { this.prevented = true; }
+	};
+	env.window.listeners.beforeunload[0](leaveEvent);
+	assert.equal(leaveEvent.prevented, true, '刷新在途时离开页面应提示');
+	pendingRefresh.resolve({ result: { running: true, active: true } });
+	await waitFor(function() { return !instance.busy && instance.store === current; });
+	assert.equal(instance.captureInput.checked, false);
+	assert.equal(instance.listenInput.value, ':10001');
+	assert.equal(instance.usernameInput.value, 'ops');
+	assert.equal(env.reloads.length, 0);
+	assert.ok(env.notifications.some(function(n) {
+		return n.type === 'info' && n.text.indexOf('状态已刷新') >= 0;
+	}));
+	assert.equal(env.calls.filter(function(call) { return call.method === 'service_status'; }).length, 2);
+	assert.equal(env.calls.filter(function(call) { return call.method === 'get_basic'; }).length, 2);
+
+	const callsBeforeDirty = env.calls.length;
+	setBasicField(instance, 'username', 'dirty-user');
+	assert.equal(instance.isDirty(), true);
+	basicButton(root, '刷新状态').attrs.click();
+	await settle(2);
+	assert.equal(env.modals.length, 1);
+	assert.ok(luciTextOf(env.modals[0].content).indexOf('丢弃') >= 0);
+	assert.equal(env.calls.length, callsBeforeDirty, '确认前不得发送刷新请求');
+	modalButton(env, '取消').attrs.click();
+	await settle(2);
+	assert.equal(instance.usernameInput.value, 'dirty-user');
+	assert.equal(env.calls.length, callsBeforeDirty);
+	assert.equal(instance.busy, false);
+
+	basicButton(root, '刷新状态').attrs.click();
+	await settle(2);
+	assert.equal(env.modals.length, 2);
+	modalButton(env, '丢弃修改并刷新').attrs.click();
+	await waitFor(function() {
+		return !instance.busy && instance.usernameInput && instance.usernameInput.value === 'ops';
+	});
+	assert.equal(instance.draft, null);
+	assert.equal(instance.isDirty(), false);
+	assert.equal(instance.store, current);
+	assert.equal(env.calls.length, callsBeforeDirty + 2);
+	assert.equal(luciTextOf(root).indexOf('正在刷新状态') === -1, true);
+});
+
+await test('LuCI 重启服务需确认，有草稿时禁用，完成后重读配置', async function() {
+	let running = true;
+	let active = true;
+	let stopChecks = 0;
+	let startedAgain = false;
+	const before = basicFixture();
+	before.web = { listen: ':9876', username: 'admin', password_set: true };
+	before.web_status = {
+		running: true,
+		listen: ':9998',
+		bound_listen: '0.0.0.0:9998',
+		last_error: '',
+		restart_required: true
+	};
+	const after = basicFixture();
+	const env = createBasicEnv({ respond: {
+		get_basic: function() {
+			return { result: startedAgain ? after : before };
+		},
+		service_status: function() {
+			if (stopChecks > 0) {
+				stopChecks++;
+				if (stopChecks >= 3)
+					active = false;
+			}
+			return { result: { running: running, active: active } };
+		},
+		service_stop: function() {
+			running = false;
+			active = true;
+			stopChecks = 1;
+			return { result: { stopping: true } };
+		},
+		service_start: function() {
+			running = true;
+			active = true;
+			stopChecks = 0;
+			startedAgain = true;
+			return { result: { started: true } };
+		}
+	} });
+	const { instance } = await renderBasic(env);
+	const root = instance.root;
+	assert.ok(luciTextOf(root).indexOf('需要重启') >= 0);
+	assert.ok(instance.serviceRestartButton);
+	assert.equal(instance.serviceRestartButton.disabled, false);
+	setBasicField(instance, 'listen', ':9999');
+	assert.equal(instance.serviceRestartButton.disabled, true);
+	assert.ok(luciTextOf(instance.serviceRestartHint).indexOf('请先保存或撤销未保存的修改') >= 0);
+	const callsBefore = env.calls.length;
+	instance.serviceRestartButton.attrs.click();
+	await settle(2);
+	assert.equal(env.modals.length, 0, '有未保存修改时不得打开重启确认');
+	assert.equal(env.calls.length, callsBefore);
+	setBasicField(instance, 'listen', ':9876');
+	assert.equal(instance.isDirty(), false);
+	assert.equal(instance.serviceRestartButton.disabled, false);
+	assert.equal(luciTextOf(instance.serviceRestartHint), '');
+	assert.equal(basicButton(root, '保存更改').disabled, true);
+	instance.serviceRestartButton.attrs.click();
+	await settle(2);
+	assert.equal(env.modals.length, 1);
+	assert.equal(env.modals[0].title, '重启服务？');
+	assert.ok(luciTextOf(env.modals[0].content).indexOf('中断') >= 0);
+	assert.equal(env.calls.filter(function(call) { return call.method === 'service_stop'; }).length, 0,
+		'确认前不得停止或重启服务');
+	modalButton(env, '立即重启').attrs.click();
+	await waitFor(function() { return !instance.busy && instance.store === after; }, 8000);
+	assert.deepEqual(env.calls.map(function(call) { return call.method; }), [
+		'service_status', 'get_basic', 'service_stop', 'service_status',
+		'service_status', 'service_start', 'service_status', 'get_basic'
+	]);
+	assert.equal(instance.serviceRunning, true);
+	assert.equal(instance.serviceActive, true);
+	assert.equal(instance.busy, false);
+	assert.equal(instance.activity, '');
+	assert.equal(instance.store.web_status.restart_required, false);
+	assert.equal(luciTextOf(root).indexOf('需要重启'), -1);
+	assert.equal(luciFindAll(root, function(node) {
+		return node.tag === 'button' && luciTextOf(node) === '重启服务';
+	}).length, 1, '重启完成后应保留运行态重启入口');
+	assert.equal(instance.serviceRestartButton.disabled, false);
+	assert.ok(env.notifications.some(function(n) {
+		return n.type === 'info' && n.text.indexOf('服务已重启') >= 0;
+	}));
+});
+
+await test('LuCI 健康运行态常驻重启入口可打开确认并取消', async function() {
+	const env = createBasicEnv({ respond: {
+		get_basic: function() { return { result: basicFixture() }; }
+	} });
+	const { instance } = await renderBasic(env);
+	assert.equal(instance.store.web_status.restart_required, false);
+	assert.ok(instance.serviceRestartButton, '健康运行态必须提供常驻重启入口');
+	assert.equal(instance.serviceRestartButton.disabled, false);
+	const callsBefore = env.calls.length;
+	instance.serviceRestartButton.attrs.click();
+	await settle(2);
+	assert.equal(env.modals.length, 1);
+	assert.equal(env.modals[0].title, '重启服务？');
+	const content = luciTextOf(env.modals[0].content);
+	assert.ok(content.indexOf('独立 Web') >= 0 && content.indexOf('重新读取配置') >= 0);
+	modalButton(env, '取消').attrs.click();
+	await settle(2);
+	assert.equal(env.calls.length, callsBefore, '取消重启不得触发服务操作');
+	assert.equal(instance.busy, false);
+	assert.equal(instance.activity, '');
+});
+
+await test('LuCI 重启停止阶段报错但已停稳时自动继续启动', async function() {
+	let stopped = false;
+	let started = false;
+	const before = basicFixture();
+	const after = basicFixture({ revision: 2 });
+	const env = createBasicEnv({ respond: {
+		get_basic: function() { return { result: started ? after : before }; },
+		service_status: function() {
+			if (started)
+				return { result: { running: true, active: true } };
+			if (stopped)
+				return { result: { running: false, active: false } };
+			return { result: { running: true, active: true } };
+		},
+		service_stop: function() {
+			stopped = true;
+			return { error: { code: 'service_unavailable', message: '停止响应失败' } };
+		},
+		service_start: function() {
+			started = true;
+			return { result: { started: true } };
+		}
+	} });
+	const { instance } = await renderBasic(env);
+	await instance.restartService();
+	assert.equal(instance.serviceRunning, true);
+	assert.equal(instance.serviceError, null);
+	assert.equal(instance.store, after);
+	assert.equal(instance.busy, false);
+	assert.deepEqual(env.calls.map(function(call) { return call.method; }), [
+		'service_status', 'get_basic', 'service_stop', 'service_status',
+		'service_start', 'service_status', 'get_basic'
+	]);
+	assert.ok(env.notifications.some(function(n) {
+		return n.type === 'info' && n.text.indexOf('服务已重启') >= 0;
+	}));
+});
+
+await test('LuCI 重启启动阶段报错但服务已运行时重读配置', async function() {
+	let current = 'running';
+	let stopChecks = 0;
+	const before = basicFixture();
+	const after = basicFixture({ revision: 2 });
+	const env = createBasicEnv({ respond: {
+		get_basic: function() { return { result: current === 'restarting' ? after : before }; },
+		service_status: function() {
+			if (current === 'stopping' && ++stopChecks >= 2)
+				current = 'stopped';
+			return { result: {
+				running: current === 'running' || current === 'restarting',
+				active: current !== 'stopped'
+			} };
+		},
+		service_stop: function() {
+			current = 'stopping';
+			stopChecks = 0;
+			return { result: { stopping: true } };
+		},
+		service_start: function() {
+			current = 'restarting';
+			return { error: { code: 'service_start_failed', message: '启动响应失败' } };
+		}
+	} });
+	const { instance } = await renderBasic(env);
+	await instance.restartService();
+	assert.equal(instance.serviceRunning, true);
+	assert.equal(instance.serviceError, null);
+	assert.equal(instance.store, after);
+	assert.equal(instance.busy, false);
+	assert.deepEqual(env.calls.map(function(call) { return call.method; }), [
+		'service_status', 'get_basic', 'service_stop', 'service_status',
+		'service_status', 'service_start', 'service_status', 'get_basic'
+	]);
+	assert.ok(env.notifications.some(function(n) {
+		return n.type === 'info' && n.text.indexOf('服务已重启') >= 0;
+	}));
+});
+
+await test('LuCI 冲突后读取最新配置失败可保留草稿重试', async function() {
+	const initial = basicFixture();
+	const fresh = {
+		revision: 5,
+		capture_enabled: false,
+		web: { listen: ':10000', username: 'fresh', password_set: false },
+		web_status: {
+			running: true, listen: ':10000', bound_listen: '0.0.0.0:10000',
+			last_error: '', restart_required: false
+		}
+	};
+	let getCalls = 0;
+	let applyCalls = 0;
+	const env = createBasicEnv({ respond: {
+		get_basic: function() {
+			getCalls++;
+			if (getCalls === 1)
+				return { result: initial };
+			if (getCalls === 2)
+				return { error: { code: 'internal_error', message: '读取最新配置失败' } };
+			return { result: fresh };
+		},
+		apply_basic: function() {
+			applyCalls++;
+			return { error: { code: 'revision_conflict', message: '配置版本已变化' } };
+		}
+	} });
+	const { instance } = await renderBasic(env);
+	const root = instance.root;
+	setBasicCapture(instance, false);
+	setBasicField(instance, 'listen', ':9999');
+	await instance.save();
+	assert.equal(applyCalls, 1, '冲突后不应自动重试 apply_basic');
+	assert.equal(getCalls, 2);
+	assert.equal(instance.busy, false);
+	assert.ok(instance.conflict);
+	assert.equal(instance.conflict.latestReady, false);
+	assert.ok(instance.conflict.error);
+	assert.equal(instance.listenInput.value, ':9999');
+	assert.equal(instance.captureInput.checked, false);
+	assert.equal(instance.usernameInput.value, 'admin');
+	assert.equal(instance.saveButton.disabled, true);
+	let text = luciTextOf(root);
+	assert.ok(text.indexOf('配置版本已变化') >= 0);
+	assert.ok(text.indexOf('读取最新配置失败') >= 0);
+	assert.equal(text.indexOf('internal_error'), -1);
+	assert.ok(basicButton(root, '重试读取最新配置'));
+	basicButton(root, '重试读取最新配置').attrs.click();
+	await waitFor(function() {
+		return !instance.busy && instance.conflict && instance.conflict.latestReady;
+	});
+	assert.equal(getCalls, 3);
+	assert.equal(applyCalls, 1, '重新读取最新配置不得自动保存');
+	assert.equal(instance.listenInput.value, ':9999');
+	assert.equal(instance.usernameInput.value, 'admin');
+	assert.equal(instance.store.revision, 5);
+	text = luciTextOf(root);
+	assert.ok(text.indexOf('配置版本已变化') >= 0);
+	assert.ok(basicButton(root, '重新加载最新配置'));
+	assert.ok(basicButton(root, '覆盖最新配置并重试'));
+	assert.equal(env.calls.some(function(call) {
+		return call.method === 'get_config' || call.method === 'apply_config';
+	}), false, '基础设置页不得调用旧业务方法');
+});
+
+await test('LuCI 覆盖最新配置需再次确认并使用当前草稿与最新版本号', async function() {
+	const initial = basicFixture();
+	const fresh = {
+		revision: 5,
+		capture_enabled: false,
+		web: { listen: ':10000', username: 'fresh', password_set: false },
+		web_status: {
+			running: true, listen: ':10000', bound_listen: '0.0.0.0:10000',
+			last_error: '', restart_required: false
+		}
+	};
+	let getCalls = 0;
+	let applyCalls = 0;
+	const applied = [];
+	const env = createBasicEnv({ respond: {
+		get_basic: function() {
+			getCalls++;
+			return { result: getCalls === 1 ? initial : fresh };
+		},
+		apply_basic: function(expected, capture, web) {
+			applyCalls++;
+			if (applyCalls === 1)
+				return { error: { code: 'revision_conflict', message: '配置版本已变化' } };
+			applied.push([ expected, capture, web ]);
+			return { result: {
+				revision: expected + 1,
+				capture_enabled: capture,
+				web: { listen: web.listen, username: web.username, password_set: fresh.web.password_set },
+				web_status: {
+					running: true, listen: ':10000', bound_listen: '0.0.0.0:10000',
+					last_error: '', restart_required: true
+				}
+			} };
+		}
+	} });
+	const { instance } = await renderBasic(env);
+	const root = instance.root;
+	setBasicCapture(instance, false);
+	setBasicField(instance, 'listen', ':9999');
+	await instance.save();
+	assert.equal(applyCalls, 1);
+	assert.equal(getCalls, 2);
+	assert.ok(instance.conflict && instance.conflict.latestReady);
+	setBasicField(instance, 'username', 'ops2');
+	assert.equal(instance.saveButton.disabled, true);
+	assert.equal(instance.isDirty(), true, '冲突期间仍可编辑草稿');
+	basicButton(root, '覆盖最新配置并重试').attrs.click();
+	await settle(2);
+	assert.equal(env.modals.length, 1);
+	assert.ok(luciTextOf(env.modals[0].content).indexOf('覆盖') >= 0);
+	assert.equal(applyCalls, 1, '确认前不得覆盖提交');
+	modalButton(env, '取消').attrs.click();
+	await settle(2);
+	assert.equal(applyCalls, 1);
+	assert.equal(instance.usernameInput.value, 'ops2');
+	assert.equal(instance.listenInput.value, ':9999');
+	basicButton(root, '覆盖最新配置并重试').attrs.click();
+	await settle(2);
+	assert.equal(env.modals.length, 2);
+	modalButton(env, '覆盖并重试').attrs.click();
+	await waitFor(function() { return applyCalls === 2 && !instance.busy; });
+	assert.deepEqual(applied[0], [ 5, false, {
+		listen: ':9999', username: 'ops2', password: ''
+	} ]);
+	assert.equal(getCalls, 2, '覆盖提交不应再次读取配置');
+	assert.equal(instance.conflict, null);
+	assert.equal(instance.store.revision, 6);
+	assert.equal(instance.usernameInput.value, 'ops2');
+	assert.equal(instance.listenInput.value, ':9999');
+	assert.equal(luciTextOf(root).indexOf('配置版本已变化'), -1);
+});
+
+await test('LuCI 未设置密码时提示留空不设置，设置后无需重启', async function() {
+	const initial = basicFixture();
+	initial.web = { listen: ':9876', username: 'admin', password_set: false };
+	let passwordSet = false;
+	const applyCalls = [];
+	const env = createBasicEnv({ respond: {
+		get_basic: function() { return { result: initial }; },
+		apply_basic: function(expected, capture, web) {
+			applyCalls.push([ expected, capture, web ]);
+			if (web.password !== '')
+				passwordSet = true;
+			return { result: {
+				revision: expected + 1,
+				capture_enabled: capture,
+				web: { listen: web.listen, username: web.username, password_set: passwordSet },
+				web_status: {
+					running: true, listen: ':9876', bound_listen: '0.0.0.0:9876',
+					last_error: '', restart_required: false
+				}
+			} };
+		}
+	} });
+	const { instance } = await renderBasic(env);
+	const root = instance.root;
+	let text = luciTextOf(root);
+	assert.ok(text.indexOf('尚未设置管理员密码') >= 0);
+	assert.ok(text.indexOf('留空保存不会设置密码') >= 0);
+	setBasicCapture(instance, false);
+	await instance.save();
+	assert.equal(applyCalls.length, 1);
+	assert.deepEqual(applyCalls[0], [ 1, false, {
+		listen: ':9876', username: 'admin', password: ''
+	} ]);
+	assert.equal(instance.store.web.password_set, false);
+	assert.equal(instance.saveOutcome.needsRestart, false);
+	assert.equal(instance.saveOutcome.items.some(function(item) {
+		return item.indexOf('独立 Web 管理员凭据') >= 0;
+	}), false, '留空密码不得宣称凭据已更新');
+	assert.equal(instance.passwordInput.value, '');
+	text = luciTextOf(root);
+	assert.ok(text.indexOf('尚未设置管理员密码') >= 0);
+	assert.ok(text.indexOf('基础设置已保存') >= 0);
+	setBasicField(instance, 'password', 'new-password-123');
+	await instance.save();
+	assert.equal(applyCalls.length, 2);
+	assert.deepEqual(applyCalls[1], [ 2, false, {
+		listen: ':9876', username: 'admin', password: 'new-password-123'
+	} ]);
+	assert.equal(instance.store.web.password_set, true);
+	assert.equal(instance.saveOutcome.needsRestart, false);
+	assert.equal(instance.saveOutcome.items.some(function(item) {
+		return item.indexOf('独立 Web 管理员凭据') >= 0;
+	}), true);
+	assert.equal(instance.passwordInput.value, '', '保存后密码仍不回显');
+	text = luciTextOf(root);
+	assert.equal(text.indexOf('尚未设置管理员密码'), -1);
+	assert.ok(text.indexOf('当前状态：已设置') >= 0);
+	assert.ok(text.indexOf('独立 Web 管理员凭据已更新，现有独立 Web 会话已失效。') >= 0);
+});
+
+await test('LuCI 启停请求报错但实际已达成目标时按实际状态恢复', async function() {
+	let startRequested = false;
+	const startEnv = createBasicEnv({ respond: {
+		service_status: function() {
+			return { result: startRequested
+				? { running: true, active: true }
+				: { running: false, active: false } };
+		},
+		service_start: function() {
+			startRequested = true;
+			return { error: { code: 'service_start_failed', message: '启动响应失败' } };
+		},
+		get_basic: function() { return { result: basicFixture() }; }
+	} });
+	const startRendered = await renderBasic(startEnv);
+	await startRendered.instance.startService();
+	assert.equal(startRendered.instance.serviceRunning, true);
+	assert.equal(startRendered.instance.serviceError, null);
+	assert.equal(startRendered.instance.busy, false);
+	assert.ok(startRendered.instance.store);
+	assert.deepEqual(startEnv.calls.map(function(call) { return call.method; }), [
+		'service_status', 'service_start', 'service_status', 'get_basic'
+	]);
+	assert.ok(startEnv.notifications.some(function(n) {
+		return n.type === 'info' && n.text.indexOf('服务已启动') >= 0;
+	}));
+
+	let stopRequested = false;
+	const stopEnv = createBasicEnv({ respond: {
+		service_status: function() {
+			return { result: stopRequested
+				? { running: false, active: false }
+				: { running: true, active: true } };
+		},
+		service_stop: function() {
+			stopRequested = true;
+			return { error: { code: 'service_unavailable', message: '停止响应失败' } };
+		}
+	} });
+	const stopRendered = await renderBasic(stopEnv);
+	await stopRendered.instance.stopService();
+	assert.equal(stopRendered.instance.serviceRunning, false);
+	assert.equal(stopRendered.instance.serviceActive, false);
+	assert.equal(stopRendered.instance.store, null);
+	assert.equal(stopRendered.instance.serviceError, null);
+	assert.equal(stopRendered.instance.busy, false);
+	assert.deepEqual(stopEnv.calls.map(function(call) { return call.method; }), [
+		'service_status', 'get_basic', 'service_stop', 'service_status'
+	]);
+	assert.ok(stopEnv.notifications.some(function(n) {
+		return n.type === 'info' && n.text.indexOf('服务已停止') >= 0;
+	}));
+});
+
+await test('LuCI 服务操作后状态无法同步时显示未知并可重试', async function() {
+	let failStatus = false;
+	const env = createBasicEnv({ respond: {
+		service_status: function() {
+			if (failStatus)
+				return { error: { code: 'service_unavailable', message: '状态不可读' } };
+			return { result: { running: false, active: false } };
+		},
+		service_start: function() {
+			failStatus = true;
+			return { error: { code: 'service_start_failed', message: '启动响应失败' } };
+		}
+	} });
+	const { instance } = await renderBasic(env);
+	await instance.startService();
+	assert.equal(instance.serviceKnown, false);
+	assert.equal(instance.busy, false);
+	assert.equal(instance.serviceError.title, '无法确认服务状态');
+	assert.ok(instance.serviceError.message.indexOf('启动响应失败') >= 0);
+	assert.ok(instance.serviceError.message.indexOf('状态不可读') >= 0);
+	assert.ok(instance.serviceError.message.indexOf('当前服务状态未知') >= 0);
+	const text = luciTextOf(instance.root);
+	assert.ok(text.indexOf('无法确认服务状态') >= 0);
+	assert.equal(text.indexOf('service_unavailable'), -1);
+	assert.equal(basicButton(instance.root, '启动服务'), undefined);
+	assert.equal(basicButton(instance.root, '停止服务'), undefined);
+	assert.ok(basicButton(instance.root, '重试'));
+	assert.equal(env.notifications.length, 0, '服务错误应在页内显示');
 });
 
 await test('文档：扫码证书下载与 MCP 接入教程覆盖操作步骤和安全边界', function() {
@@ -4866,13 +6045,25 @@ await test('文档：扫码证书下载与 MCP 接入教程覆盖操作步骤和
 	assert.ok(readme.indexOf('六个只读工具') >= 0, 'README 应列出六个 MCP 工具');
 	assert.ok(readme.indexOf('service_status') >= 0 && readme.indexOf('service_start') >= 0,
 		'README 应说明 LuCI 服务启停能力');
+	assert.ok(readme.indexOf('点击“启动服务”') >= 0 && readme.indexOf('确认“重启服务”') >= 0,
+		'README 应描述显式启动与重启流程');
+	assert.equal(readme.indexOf('“运行服务”开关'), -1, 'README 不应保留旧开关描述');
 	assert.ok(setup.indexOf('六个只读工具') >= 0 && setup.indexOf('diagnose') >= 0,
 		'MCP 教程应列出分析工具并说明先启动服务');
+	assert.ok(setup.indexOf('点击“启动服务”') >= 0 && setup.indexOf('确认“重启服务”') >= 0,
+		'MCP 教程应描述显式启动与重启流程');
+	assert.equal(setup.indexOf('“运行服务”开关'), -1, 'MCP 教程不应保留旧开关描述');
 	assert.ok(api.indexOf('GET /api/certificate/<token>') >= 0 &&
 		api.indexOf('不包含证书正文') >= 0);
 	assert.ok(api.indexOf('服务状态与启停') >= 0 && api.indexOf('### 4.3 分析工具') >= 0);
+	assert.ok(api.indexOf('重启服务') >= 0, '管理接口文档应说明页面重启由停止和启动组成');
+	assert.ok(api.indexOf('确认再重启') >= 0 || api.indexOf('先确认再重启') >= 0,
+		'管理接口文档应说明重启前确认');
 	assert.ok(design.indexOf('WEB-16') >= 0 && design.indexOf('WEB-17') >= 0 &&
-		design.indexOf('WEB-18') >= 0);
+		design.indexOf('WEB-18') >= 0 && design.indexOf('WEB-19') >= 0 &&
+		design.indexOf('WEB-20') >= 0 && design.indexOf('WEB-21') >= 0 &&
+		design.indexOf('WEB-22') >= 0 && design.indexOf('WEB-23') >= 0 &&
+		design.indexOf('WEB-24') >= 0, '设计文档应包含基础设置完整交互场景');
 });
 
 if (failed) {
