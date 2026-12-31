@@ -16,6 +16,7 @@ var RPC_SPEC = {
 	ca_cert: [],
 	diagnose: [ 'device_mac', 'destination_ip', 'port', 'sni', 'host', 'method', 'alpn', 'ech' ],
 	test_upstream: [ 'upstream_id', 'target_host', 'target_port' ],
+	preview_request_rules: [ 'request_modification', 'method', 'url', 'headers', 'body', 'device_mac' ],
 	list_clients: []
 };
 

@@ -16,7 +16,7 @@ import (
 func (s *connSession) serveRaw(p plan) {
 	cfg := s.admission.Config
 	decision := cfg.SelectRoute(s.deviceMAC, p.host)
-	upstreamConn, _, err := s.dialRawForTarget(s.ctx, decision, p.host, int(s.dest.Port()))
+	upstreamConn, _, err := s.dialRawForTarget(s.ctx, decision, p.host, int(s.dest.Port()), false)
 	if err != nil {
 		s.server.metrics.Inc(metrics.UpstreamFailure)
 		return
@@ -70,7 +70,7 @@ func (s *connSession) serveMITMTLS(p plan) {
 func (s *connSession) serveTLSBridge(clientTLS net.Conn, p plan, sniffed []byte) {
 	cfg := s.admission.Config
 	decision := cfg.SelectRoute(s.deviceMAC, s.host)
-	raw, used, err := s.dialRawForTarget(s.ctx, decision, s.host, int(s.dest.Port()))
+	raw, used, err := s.dialRawForTarget(s.ctx, decision, s.host, int(s.dest.Port()), false)
 	if err != nil {
 		s.server.metrics.Inc(metrics.UpstreamFailure)
 		return

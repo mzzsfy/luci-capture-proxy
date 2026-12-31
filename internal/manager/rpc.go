@@ -215,6 +215,12 @@ func (m *Manager) dispatchRPC(ctx context.Context, request rpcRequest) (any, err
 			return nil, err
 		}
 		return m.ApplyConfig(params.ExpectedRevision, params.Config, params.RiskAcknowledged)
+	case "preview_request_rules":
+		var params PreviewRequestRulesParams
+		if err := decodeParams(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return m.PreviewRequestRules(params)
 	case "list_flows", "flow_stats":
 		var query flow.Query
 		if err := decodeParams(request.Params, &query); err != nil {

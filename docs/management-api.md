@@ -83,7 +83,7 @@ HTTP 状态码用于粗粒度区分，调用方应以 `error.code` 为准。映�
 {"revision": 1, "config": {}}
 ```
 
-`config` 是脱敏副本。上游 `password` 字段不返回（`omitempty`，按空处理）；`password_set=true` 表示服务端仍保存着旧密码。MCP 的 `token` 同样不返回；`token_set=true` 表示服务端仍保存着旧令牌。Web 管理员密码保存在 `web` 配置的 bcrypt 哈希字段中；`web.password_hash` 不返回，`web.password_set=true` 表示已设置管理员密码，`web.listen` 与 `web.username` 正常返回。eMudhra 的 leaf SPKI `pin_sha256` 是公开校验值，不脱敏并随配置返回。插件数据是只读文件，不在此处返回。
+`config` 是脱敏副本。上游 `password` 字段不返回（`omitempty`，按空处理）；`password_set=true` 表示服务端仍保存着旧密码。MCP 的 `token` 同样不返回；`token_set=true` 表示服务端仍保存着旧令牌。Web 管理员密码保存在 `web` 配置的 bcrypt 哈希字段中；`web.password_hash` 不返回，`web.password_set=true` 表示已设置管理员密码，`web.listen` 与 `web.username` 正常返回。eMudhra 的 leaf SPKI `pin_sha256` 是公开校验值，不脱敏并随配置返回。`request_modification` 完整返回总开关与规则（包含匹配和动作值），属于敏感管理配置；字段与边界见[请求修改](request-rewrite.md)。插件数据是只读文件，不在此处返回。
 
 ### `apply_config`
 
@@ -130,6 +130,69 @@ Web 凭据规则：
 
 - `apply_config` 提交非空且与当前不同的 `web.password_hash` 会被拒绝（`invalid_config`），当前哈希保持不变；提交 `web.password_set=true` 但当前没有密码哈希同样被拒绝。Web 密码只能通过 `apply_basic` 的新密码字段设置或重置。
 - `apply_config` 可更新 `web.listen` 与 `web.username`。只改用户名时密码不变，所有 Web 会话立即失效。监听地址变化在重启 manager 后才生效；`status.web.restart_required` 仅在已有实例且其监听配置与保存值不同时为 `true`。绑定失败时应结合 `running` 与 `last_error` 排查，修复后仍需重启。
+
+### `preview_request_rules`
+
+在内存中按候选请求修改规则执行一次预览，不访问网络、不修改配置、不写入 Flow。参数：
+
+```json
+{
+  "request_modification": {
+    "enabled": false,
+    "rules": [
+      {
+        "id": "orders",
+        "name": "改写订单",
+        "enabled": true,
+        "match": { "host": "example.com", "methods": ["POST"] },
+        "action": { "method": "PUT", "path": "/api/changed" }
+      }
+    ]
+  },
+  "method": "POST",
+  "url": "https://example.com/api/orders?source=client",
+  "headers": {"Content-Type": ["application/json"]},
+  "body": "{\"name\":\"client\"}",
+  "device_mac": "AA:BB:CC:DD:EE:01"
+}
+```
+
+- `request_modification` 是候选规则集，校验规则与 `apply_config` 相同；未提交时按空规则预览。
+- `url` 必须是带主机的 `http` 或 `https` 地址；`method` 省略时使用 `GET`。
+- `headers` 是名称到字符串数组的映射；名称和值必须能通过 HTTP 字段校验，`Host`、`Content-Length`、`Transfer-Encoding` 会被丢弃。
+- `device_mac` 可省略；提交时按配置 MAC 规则归一化，非法值返回 `bad_request`。
+- 总开关被忽略，单条规则的 `enabled` 仍生效。执行结果包含 `applied`、`no_change` 或 `skipped`，未匹配的规则不列出。
+
+响应：
+
+```json
+{
+  "modified": true,
+  "body_modified": false,
+  "effective_host": "example.com",
+  "rules": [{"id": "orders", "name": "改写订单", "outcome": "applied"}],
+  "original": {
+    "method": "POST",
+    "url": "https://example.com/api/orders?source=client",
+    "host": "example.com",
+    "headers": {"Content-Type": ["application/json"]},
+    "body": "{\"name\":\"client\"}",
+    "body_bytes": 17
+  },
+  "forwarded": {
+    "method": "PUT",
+    "url": "https://example.com/api/changed",
+    "host": "example.com",
+    "headers": {"Content-Type": ["application/json"]},
+    "body": "{\"name\":\"client\"}",
+    "body_bytes": 17
+  }
+}
+```
+
+- `original` 与 `forwarded` 的正文最多展示 `previewBodyLimit`（128 KiB），截断时设置 `body_truncated=true`；规则执行本身的正文上限见[请求修改](request-rewrite.md)。
+- 规则校验失败返回 `invalid_config`；URL、方法、头、MAC 或执行输入非法返回 `bad_request`。预览不要求先保存配置，也不改变运行中的规则程序。
+- 预览不读取旧 Flow，也不产生可用于后续查询的 Flow 记录；仅用于页面测试和人工核对。
 
 ### `get_basic`
 
@@ -222,7 +285,7 @@ Web 凭据规则：
 
 `flows` 的每个元素是轻量列表视图，只包含：
 
-`id`、`device_mac`、`protocol`、`host_source`、`host`、`method`、`path`、`status`、`duration_ms`、`request_bytes`、`response_bytes`、`upstream`、可选的 `upstream_kind`、`started_at`、`completed_at`、`error`。
+`id`、`device_mac`、`protocol`、`host_source`、`host`、`method`、`path`、`status`、`duration_ms`、`request_bytes`、`response_bytes`、`upstream`、可选的 `upstream_kind`、可选的 `rewritten`、`started_at`、`completed_at`、`error`。
 
 `upstream_kind` 按请求使用的连接区分 `direct`（包括代理失败后回退直连）和 `proxy`（使用代理）。旧记录或没有取得连接的请求可能缺少此字段；缺失不等于直连。`upstream` 保持原值，按名称过滤仍是精确匹配，`upstream: "direct"` 也会匹配名称恰好为 `direct` 的代理。需要区分时同时检查出站类型，不能从名称、当前配置或 `route_id` 推断历史连接。
 
@@ -256,7 +319,8 @@ Web 凭据规则：
 
 - `id` 为空或只含空白字符时返回 `bad_request`（HTTP 400）。
 - Flow 不存在时返回 `not_found`（HTTP 404）；不对 ID 格式做额外限制。
-- `flow` 包含列表视图字段，以及 `route_id`、`request_headers`、`response_headers`、`request_body_sample`、`response_body_sample` 与可选的 `protocol_content_truncated`。请求头、响应头是名称到字符串数组的映射；请求与响应样本是 base64 字符串。未记录时这四个字段均可能为 `null`，空映射与空字节串则分别为 `{}` 和 `""`。为控制单条响应体积，`get_flow` 不返回 `protocol_content` 数组。
+- `flow` 包含列表视图字段，以及 `route_id`、`request_headers`、`response_headers`、`request_body_sample`、`response_body_sample`、可选的 `protocol_content_truncated`、可选的 `rewritten` 与 `request_rewrite`。请求头、响应头是名称到字符串数组的映射；请求与响应样本是 base64 字符串。未记录时这四个字段均可能为 `null`，空映射与空字节串则分别为 `{}` 和 `""`。为控制单条响应体积，`get_flow` 不返回 `protocol_content` 数组。
+- `request_rewrite` 保存规则结果和请求修改前快照：`rules`（`id`、`name`、`outcome`、可选的 `message`）、可选的 `original`（`host`、`method`、`path`、`request_headers`、可选的 `request_body_sample`、`request_body_bytes`）与可选的 `body_modified`。`original` 只在存在净修改时出现，原始正文样本只在正文被修改时记录；实际转发的请求仍在常规 Flow 请求字段中。旧 Flow 缺少这些字段时按未改写处理，详见[请求修改](request-rewrite.md)。
 - `error` 在写入 flow 存储时按错误摘要上限截断；其他字段保持完整值。
 - 头部与样本的规模受 `proxy.sni_read_limit` 与 `flows.body_sample_max` 约束；前者同时限制 MITM 上游响应头。上限见 [旧版数据面配置表](capture-plugin-design.md)。这些限制沿用历史 ubus 单条消息体积预算，当前 rpcd/ubus 不提供 flow 查询。
 - 从列表取得 ID 后，若记录已过期清理或被清空，读取详情也会返回 `not_found`。

@@ -138,7 +138,7 @@ func TestUpstreamRoute_ConcurrentPoolKeepsActualConnection(t *testing.T) {
 		if err != nil {
 			return err.Error()
 		}
-		resp, info, err := session.roundTrip(req, decision, testPolicyHost, int(origin.Port()))
+		resp, info, err := session.roundTrip(req, decision, testPolicyHost, int(origin.Port()), false)
 		if err != nil {
 			return err.Error()
 		}

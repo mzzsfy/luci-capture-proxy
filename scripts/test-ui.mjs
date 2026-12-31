@@ -27,7 +27,7 @@ const WEB_DIR = 'internal/web/assets';
 const OLD_LUCI_VIEWS = [ 'common', 'overview', 'devices', 'flows', 'upstreams', 'plugins', 'settings', 'diagnose' ];
 const BUSINESS_METHODS = [
 	'status', 'get_config', 'apply_config', 'list_flows', 'flow_stats', 'get_flow', 'get_flow_content',
-	'clear_flows', 'ca_cert', 'diagnose', 'test_upstream', 'list_clients'
+	'clear_flows', 'ca_cert', 'diagnose', 'test_upstream', 'preview_request_rules', 'list_clients'
 ];
 
 let passed = 0;
@@ -808,7 +808,7 @@ await test('独立 Web HTML 资源路径与加载顺序正确且无内联脚本'
 	assert.ok(routeStart >= 0 && routeEnd > routeStart, 'app.js 路由列表解析失败');
 	const routeNames = Array.from(appSource.slice(routeStart, routeEnd).matchAll(/name:\s*'([a-z0-9_-]+)'/g))
 		.map(function(match) { return match[1]; });
-	assert.equal(routeNames.length, 7);
+	assert.equal(routeNames.length, 8);
 	const expected = [ '/assets/runtime.js', '/assets/views/common.js' ]
 		.concat(routeNames.map(function(name) { return '/assets/views/' + name + '.js'; }))
 		.concat([ '/assets/app.js' ]);
@@ -911,6 +911,7 @@ await test('独立 Web RPC_SPEC 保留业务方法并可由 manager 分发', fun
 		ca_cert: [],
 		diagnose: goStructJSONFields(read('internal/manager/diagnose.go'), 'DiagnoseRequest'),
 		test_upstream: goStructJSONFields(read('internal/manager/operations.go'), 'TestUpstreamRequest'),
+		preview_request_rules: goStructJSONFields(read('internal/manager/rewrite_preview.go'), 'PreviewRequestRulesParams'),
 		list_clients: []
 	};
 	BUSINESS_METHODS.forEach(function(method) {
@@ -4683,6 +4684,313 @@ await test('FLOW-06 直接点击详情后自动刷新继续并恢复触发按钮
 	click(findButtonByText(root, '暂停刷新'));
 	env.timers.runAll();
 	await settle();
+});
+
+// ========== 请求修改管理页 ==========
+
+function makeRewriteConfig() {
+	return {
+		revision: 1,
+		devices: [],
+		upstreams: [],
+		request_modification: {
+			enabled: true,
+			rules: [
+				{
+					id: 'rule-a', name: '改写订单', enabled: true,
+					match: { host: 'example.com', methods: [ 'POST' ], path: { mode: 'prefix', value: '/api/' } },
+					action: { method: 'PUT', path: '/api/changed', query: [ { op: 'set', name: 'q', value: '1' } ] }
+				},
+				{
+					id: 'rule-b', name: '停用规则', enabled: false,
+					match: {},
+					action: { headers: [ { op: 'remove', name: 'X-Remove' } ] }
+				}
+			]
+		}
+	};
+}
+
+function createRewriteEnv(config, handlers) {
+	let current = config;
+	const env = createViewEnv({
+		view: 'rewrites',
+		respond: rpcRespond(Object.assign({
+			get_config: function() { return { result: { revision: current.revision, config: current } }; },
+			apply_config: function(params) {
+				current = Object.assign({}, params.config, { revision: params.expected_revision + 1 });
+				return { result: { revision: current.revision, config: current } };
+			}
+		}, handlers || {}))
+	});
+	return { env: env, current: function() { return current; } };
+}
+
+async function rewritePage(config, handlers) {
+	const created = createRewriteEnv(config, handlers);
+	const view = makeView(created.env, 'rewrites');
+	const data = await view.load();
+	view.render(data);
+	created.env.document.body.appendChild(view.root);
+	return { env: created.env, view: view, root: view.root, current: created.current };
+}
+
+function clickButtonText(root, text, index) {
+	const button = findElements(root, el => el.localName === 'button' && textOf(el).trim() === text)[index || 0];
+	assert.ok(button, '缺少按钮：' + text);
+	click(button);
+	return button;
+}
+
+await test('请求修改页展示规则、支持新增编辑并保存应用', async function() {
+	const page = await rewritePage(makeRewriteConfig());
+	const { env, view, root } = page;
+	assert.ok(root.classList.contains('cp-rewrites-page'));
+	const initial = textOf(root);
+	assert.match(initial, /改写订单/);
+	assert.match(initial, /停用规则/);
+	assert.match(initial, /全部请求/);
+	assert.match(initial, /规则按列表从上到下依次执行/);
+	assert.match(initial, /测试预览/);
+
+	clickButtonText(root, '添加规则');
+	await settle();
+	assert.ok(view.editor, '点击添加应打开规则编辑器');
+	view.editorFields.idInput.value = 'rule-ui';
+	view.editorFields.nameInput.value = '界面新增规则';
+	view.editorFields.hostInput.value = 'api.example.com';
+	view.editorFields.methodsInput.value = 'post, put';
+	view.editorFields.actionMethod.value = 'patch';
+	view.editorFields.actionPath.value = '/v2/items';
+	clickButtonText(root, '添加查询条件');
+	await settle();
+	view.editorFields.matchQueryRows[0].name.value = 'debug';
+	view.editorFields.matchQueryRows[0].mode.value = 'exists';
+	clickButtonText(root, '添加查询动作');
+	await settle();
+	view.editorFields.queryRows[0].op.value = 'remove';
+	view.editorFields.queryRows[0].name.value = 'debug';
+	clickButtonText(root, '添加请求头动作');
+	await settle();
+	view.editorFields.headerRows[0].op.value = 'set';
+	view.editorFields.headerRows[0].name.value = 'X-UI';
+	view.editorFields.headerRows[0].value.value = 'yes';
+	view.editorFields.bodyMode.value = 'json_merge';
+	dispatch(view.editorFields.bodyMode, 'change');
+	await settle();
+	view.editorFields.bodyValue.value = '{"enabled":true,"remove":null}';
+	clickButtonText(root, '应用到草稿');
+	await settle(3);
+	assert.equal(view.editor, null);
+	assert.equal(view.draft.request_modification.rules.length, 3);
+	const added = view.draft.request_modification.rules[2];
+	assert.equal(added.id, 'rule-ui');
+	assert.deepEqual(added.match.methods, [ 'POST', 'PUT' ]);
+	assert.equal(added.match.query[0].mode, 'exists');
+	assert.equal(added.action.query[0].op, 'remove');
+	assert.equal(added.action.headers[0].name, 'X-UI');
+	assert.equal(added.action.body.mode, 'json_merge');
+	assert.match(textOf(root), /有未保存的修改/);
+	assert.equal(view.hasUnsavedChanges(), true);
+
+	clickButtonText(root, '保存并应用');
+	await settle(4);
+	const applied = rpcCalls(env, 'apply_config');
+	assert.equal(applied.length, 1);
+	assert.equal(applied[0].body.params.expected_revision, 1);
+	assert.equal(applied[0].body.params.config.request_modification.rules.length, 3);
+	assert.equal(page.current().revision, 2);
+	assert.match(textOf(root), /配置已同步/);
+	assert.equal(view.hasUnsavedChanges(), false);
+
+	view.draft.request_modification.enabled = false;
+	let prevented = false;
+	env.window.dispatch('beforeunload', {
+		preventDefault: function() { prevented = true; },
+		returnValue: undefined
+	});
+	assert.equal(prevented, true, '有未保存修改时离开页面应触发浏览器提示');
+});
+
+await test('请求修改页支持排序、复制、启停、删除与未保存刷新确认', async function() {
+	const page = await rewritePage(makeRewriteConfig());
+	const { env, view, root } = page;
+	const modals = stubModal(env, true);
+
+	clickButtonText(root, '下移', 0);
+	await settle();
+	assert.deepEqual(view.draft.request_modification.rules.map(rule => rule.id), [ 'rule-b', 'rule-a' ]);
+	clickButtonText(root, '启用', 0);
+	await settle();
+	assert.equal(view.draft.request_modification.rules[0].enabled, true, '停用规则应可一键启用');
+
+	clickButtonText(root, '复制', 1);
+	await settle();
+	assert.deepEqual(view.draft.request_modification.rules.map(rule => rule.id), [ 'rule-b', 'rule-a', 'rule-a-copy' ]);
+	assert.equal(view.draft.request_modification.rules[2].enabled, false, '复制的规则默认停用');
+	assert.match(textOf(root), /rule-a-copy/);
+
+	clickButtonText(root, '删除', 2);
+	await settle(3);
+	assert.ok(modals.length >= 1, '删除前应确认');
+	assert.deepEqual(view.draft.request_modification.rules.map(rule => rule.id), [ 'rule-b', 'rule-a' ]);
+
+	clickButtonText(root, '刷新');
+	await settle(3);
+	assert.equal(modals.length, 2, '有未保存修改时刷新应先确认');
+	assert.match(textOf(root), /配置已同步/);
+	assert.equal(rpcCalls(env, 'get_config').length, 2);
+});
+
+await test('请求修改预览只读、展示差异并拦截本地非法输入', async function() {
+	let previewParams = null;
+	const result = {
+		modified: true,
+		body_modified: true,
+		effective_host: 'other.example.com',
+		rules: [ { id: 'rule-a', name: '改写订单', outcome: 'applied', message: '' } ],
+		original: {
+			method: 'POST', url: 'https://example.com/api?drop=1', host: 'example.com',
+			headers: { 'X-Old': [ 'a', 'b' ] }, body: '{"name":"client"}', body_bytes: 16,
+			body_truncated: false
+		},
+		forwarded: {
+			method: 'PUT', url: 'https://other.example.com/api?q=1', host: 'other.example.com',
+			headers: { 'X-Old': [ 'a', 'b' ], 'X-New': [ '1' ] }, body: '{"name":"server"}', body_bytes: 16,
+			body_truncated: false
+		}
+	};
+	const page = await rewritePage(makeRewriteConfig(), {
+		preview_request_rules: function(params) {
+			previewParams = params;
+			return { result: result };
+		}
+	});
+	const { env, view, root } = page;
+	view.previewInputs = {
+		method: 'POST',
+		url: 'https://example.com/api?drop=1',
+		headers: 'X-Old: a\nX-Old: b',
+		body: '{"name":"client"}',
+		device_mac: '02:11:22:33:44:55'
+	};
+	view.draw();
+	clickButtonText(root, '测试规则');
+	await settle(3);
+	assert.ok(previewParams, '应调用只读预览 RPC');
+	assert.equal(previewParams.method, 'POST');
+	assert.equal(previewParams.url, 'https://example.com/api?drop=1');
+	assert.deepEqual(previewParams.headers, { 'X-Old': [ 'a', 'b' ] });
+	assert.equal(previewParams.body, '{"name":"client"}');
+	assert.equal(previewParams.device_mac, '02:11:22:33:44:55');
+	assert.equal(previewParams.request_modification.enabled, true);
+	assert.equal(previewParams.request_modification.rules.length, 2);
+	const rendered = textOf(root);
+	assert.match(rendered, /存在净修改/);
+	assert.match(rendered, /正文已修改/);
+	assert.match(rendered, /原始请求/);
+	assert.match(rendered, /转发请求/);
+	assert.match(rendered, /other\.example\.com/);
+	assert.match(rendered, /已应用/);
+	assert.ok(root.querySelector('.cp-rewrite-changed'), '差异字段应标记');
+	const previewCalls = rpcCalls(env, 'preview_request_rules').length;
+
+	view.previewInputs.url = 'ftp://example.com/a';
+	view.draw();
+	clickButtonText(root, '测试规则');
+	await settle(3);
+	assert.equal(rpcCalls(env, 'preview_request_rules').length, previewCalls, '本地非法 URL 不应请求服务端');
+	assert.match(textOf(root), /URL 必须是带主机的 http 或 https 地址/);
+
+	view.previewInputs.url = 'https://example.com/';
+	view.previewInputs.headers = 'Bad Header: value';
+	view.draw();
+	clickButtonText(root, '测试规则');
+	await settle(3);
+	assert.equal(rpcCalls(env, 'preview_request_rules').length, previewCalls, '非法请求头名称不应请求服务端');
+	assert.match(textOf(root), /请求头名称非法/);
+});
+
+await test('请求修改页面支持编辑器取消且不改变草稿', async function() {
+	const page = await rewritePage(makeRewriteConfig());
+	const { root, view } = page;
+	clickButtonText(root, '编辑', 0);
+	await settle();
+	assert.ok(view.editor);
+	view.editorFields.nameInput.value = '不应保存的名称';
+	clickButtonText(root, '取消');
+	await settle();
+	assert.equal(view.editor, null);
+	assert.equal(view.hasUnsavedChanges(), false);
+	assert.match(textOf(root), /改写订单/);
+	assert.doesNotMatch(textOf(root), /不应保存的名称/);
+});
+
+await test('Flow 列表与详情展示请求改写状态、规则结果和前后差异', async function() {
+	const flow = {
+		...makeLightFlow('rewrite-flow'),
+		method: 'PUT',
+		host: 'other.example.com',
+		path: '/api/changed?q=1',
+		status: 200,
+		rewritten: true,
+		request_headers: { 'X-New': [ '1' ], 'X-Old': [ 'b' ] },
+		response_headers: {},
+		request_body_sample: Buffer.from('{"name":"server"}').toString('base64'),
+		response_body_sample: '',
+		request_rewrite: {
+			body_modified: true,
+			rules: [
+				{ id: 'rule-a', name: '改写订单', outcome: 'applied' },
+				{ id: 'rule-b', name: '受保护正文', outcome: 'skipped', message: '带 Trailer 的请求不支持正文修改' }
+			],
+			original: {
+				host: 'example.com', method: 'POST', path: '/api?drop=1',
+				request_headers: { 'X-Old': [ 'a', 'b' ] },
+				request_body_sample: Buffer.from('{"name":"client"}').toString('base64'),
+				request_body_bytes: 16
+			}
+		}
+	};
+	const env = createViewEnv({
+		view: 'flows',
+		respond: rpcRespond({
+			get_flow: function() { return { result: { flow: flow } }; },
+			get_flow_content: function() { return { result: { protocol_content: [], protocol_content_truncated: false } }; }
+		})
+	});
+	const view = makeView(env, 'flows');
+	const root = view.render({ status: {}, config: {}, flows: [ flow ] });
+	env.document.body.appendChild(root);
+	assert.match(textOf(root.querySelector('[data-flow-id="rewrite-flow"]')), /已改写/);
+	click(findDetailButtons(root)[0]);
+	await settle(3);
+	assert.match(textOf(view.detailPanels.overview), /请求修改/);
+	assert.match(textOf(view.detailPanels.overview), /已改写/);
+	assert.match(textOf(view.detailPanels.overview), /已应用/);
+	assert.match(textOf(view.detailPanels.overview), /已跳过/);
+	assert.match(textOf(view.detailPanels.overview), /带 Trailer 的请求不支持正文修改/);
+	const requestText = textOf(view.detailPanels.request);
+	assert.match(requestText, /请求修改差异/);
+	assert.match(requestText, /请求行/);
+	assert.match(requestText, /请求头/);
+	assert.match(requestText, /请求正文/);
+	assert.match(requestText, /example\.com/);
+	assert.match(requestText, /other\.example\.com/);
+	assert.match(requestText, /client/);
+	assert.match(requestText, /server/);
+	assert.ok(view.detailPanels.request.querySelector('.cp-diff-section'), '应使用现有差异组件展示改写差异');
+});
+
+await test('独立 Web 路由导航对未保存页面提供离开守卫', function() {
+	const source = read(WEB_DIR + '/app.js');
+	assert.match(source, /function canLeaveCurrentView\(\)/);
+	assert.match(source, /hasUnsavedChanges\(\)/);
+	assert.match(source, /window\.confirm\('当前页面有未保存的修改，确定离开吗？'\)/);
+	assert.match(source, /destroy\(\)/);
+	const css = read(WEB_DIR + '/app.css');
+	assert.match(css, /\.cp-rewrite-compare\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s+minmax\(0,\s*1fr\)/);
+	assert.match(css, /@media \(max-width: 720px\)\s*\{[\s\S]*\.cp-rewrite-compare\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
 });
 
 // ========== LuCI 基础设置页 ==========

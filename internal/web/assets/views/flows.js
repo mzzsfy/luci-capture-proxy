@@ -942,10 +942,59 @@ function detailHeadersBlock(title, headers, copyLabel) {
 }
 
 function detailRequestPanel(flow) {
-	return [
+	const rewrite = flow.request_rewrite;
+	const original = rewrite && rewrite.original;
+	const nodes = [];
+	if (rewrite && original) {
+		const beforeLine = 'Host: ' + (original.host || '—') + '\n' + (original.method || '—') + ' ' + (original.path || '—');
+		const afterLine = 'Host: ' + (flow.host || '—') + '\n' + (flow.method || '—') + ' ' + (flow.path || '—');
+		nodes.push(E('div', { 'class': 'cp-detail-section cp-rewrite-diff' }, [
+			detailSectionHead('请求修改差异'),
+			E('p', { 'class': 'cp-muted' }, '差异基于实际转发请求与修改前快照；正文差异仅使用采样内容，可能已截断。'),
+			diffSectionNode(diffSection('请求行', beforeLine, afterLine)),
+			diffSectionNode(diffSection('请求头', headerText(original.request_headers), headerText(flow.request_headers))),
+			rewrite.body_modified
+				? diffSectionNode(sampleDiff('请求正文', original.request_body_sample, flow.request_body_sample))
+				: E('p', { 'class': 'cp-muted' }, '请求正文未修改。')
+		]));
+	}
+	return nodes.concat([
 		detailHeadersBlock('请求头', flow.request_headers, '复制请求头'),
 		sampleBlock('请求正文样本', flow.request_body_sample)
-	];
+	]);
+}
+
+function requestRewriteOutcomeBadge(outcome) {
+	const labels = { applied: '已应用', no_change: '无变化', skipped: '已跳过' };
+	const tone = outcome === 'applied' ? 'ok' : outcome === 'skipped' ? 'warn' : 'neutral';
+	return common.badge(labels[outcome] || outcome || '—', tone);
+}
+
+function requestRewriteRulesNode(rewrite) {
+	const rules = (rewrite && rewrite.rules) || [];
+	if (!rules.length)
+		return E('p', { 'class': 'cp-muted' }, '没有记录规则结果。');
+	return E('div', { 'class': 'cp-table-scroll' }, [
+		E('table', { 'class': 'table cp-rewrite-results' }, [
+			E('thead', {}, [
+				E('tr', { 'class': 'tr' }, [
+					E('th', { 'class': 'th' }, '规则'),
+					E('th', { 'class': 'th' }, '结果'),
+					E('th', { 'class': 'th' }, '说明')
+				])
+			]),
+			E('tbody', {}, rules.map(function(rule) {
+				return E('tr', { 'class': 'tr' }, [
+					E('td', { 'class': 'td' }, [
+						E('div', {}, [ rule.name || '（未命名）' ]),
+						E('div', { 'class': 'cp-code cp-muted' }, [ rule.id || '—' ])
+					]),
+					E('td', { 'class': 'td' }, [ requestRewriteOutcomeBadge(rule.outcome) ]),
+					E('td', { 'class': 'td' }, [ rule.message || '—' ])
+				]);
+			}))
+		])
+	]);
 }
 
 function detailResponsePanel(flow) {
@@ -956,6 +1005,10 @@ function detailResponsePanel(flow) {
 }
 
 function detailOverviewPanel(flow, config) {
+	const rewrite = flow.request_rewrite;
+	const rewriteStatus = rewrite
+		? (flow.rewritten ? '已改写' : '规则已执行，无净修改')
+		: (flow.rewritten ? '已改写' : '未命中');
 	const basic = common.kvTable([
 		[ 'Flow ID', E('span', { 'class': 'cp-code' }, [ flow.id || '—' ]) ],
 		[ '开始时间', common.formatTime(flow.started_at) ],
@@ -972,6 +1025,7 @@ function detailOverviewPanel(flow, config) {
 		[ '响应字节', common.formatBytes(flow.response_bytes) ],
 		[ '上游', upstreamLabel(flow) ],
 		[ '路由', flow.route_id || '—' ],
+		[ '请求修改', rewriteStatus ],
 		[ '错误', flow.error ? E('span', { 'class': 'cp-warn' }, [ flow.error ]) : '—' ]
 	]);
 	const nodes = [ E('h4', { 'class': 'cp-sr-only' }, '基本信息') ];
@@ -982,6 +1036,12 @@ function detailOverviewPanel(flow, config) {
 		]));
 	}
 	nodes.push(E('div', { 'class': 'cp-detail-kv' }, [ basic ]));
+	if (rewrite) {
+		nodes.push(E('div', { 'class': 'cp-detail-section' }, [
+			detailSectionHead('请求修改规则'),
+			requestRewriteRulesNode(rewrite)
+		]));
+	}
 	return nodes;
 }
 
@@ -1474,7 +1534,11 @@ CP.views.define('flows', {
 					E('div', { 'class': 'cp-flow-request-meta' }, [
 						E('span', { title: '协议：' + protocols }, protocols),
 						E('span', { title: 'Host 来源：' + hostSource }, hostSource),
-						E('span', { title: '设备：' + deviceFull }, device)
+						E('span', { title: '设备：' + deviceFull }, device),
+						flow.rewritten ? E('span', {
+							'class': 'cp-rewrite-flag',
+							title: '上游收到的请求与客户端原始请求存在差异'
+						}, '已改写') : null
 					]),
 					compact
 				]),

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/mzzsfy/luci-capture-proxy/internal/domain"
+	"github.com/mzzsfy/luci-capture-proxy/internal/rewrite"
 )
 
 var interfacePattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,64}$`)
@@ -44,6 +45,9 @@ func (c Config) Validate() error {
 		return err
 	}
 	if err := validateRoutes(c); err != nil {
+		return err
+	}
+	if err := rewrite.Validate(c.RequestModification); err != nil {
 		return err
 	}
 	if c.Flows.BodySampleMax < 0 {

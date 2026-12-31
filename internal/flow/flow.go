@@ -98,6 +98,35 @@ type Flow struct {
 	ProtocolContent    []ProtocolContent `json:"protocol_content,omitempty"`
 	// ProtocolContentTruncated 表示协议内容因数据预算或记录上限未完整记录。
 	ProtocolContentTruncated bool `json:"protocol_content_truncated,omitempty"`
+	// Rewritten 表示发给上游的请求与客户端原始请求存在净差异。
+	Rewritten bool `json:"rewritten,omitempty"`
+	// RequestRewrite 记录命中的规则和原始请求快照，仅在规则命中或请求被修改时存在。
+	RequestRewrite *RequestRewrite `json:"request_rewrite,omitempty"`
+}
+
+// RequestRewriteRule 是单条规则的执行结果。
+type RequestRewriteRule struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Outcome string `json:"outcome"`
+	Message string `json:"message,omitempty"`
+}
+
+// OriginalRequest 是修改前的请求快照；实际转发内容保存在 Flow 的请求字段中。
+type OriginalRequest struct {
+	Host              string      `json:"host"`
+	Method            string      `json:"method"`
+	Path              string      `json:"path"`
+	RequestHeaders    http.Header `json:"request_headers"`
+	RequestBodySample []byte      `json:"request_body_sample,omitempty"`
+	RequestBodyBytes  int64       `json:"request_body_bytes,omitempty"`
+}
+
+// RequestRewrite 保存规则结果和原始请求差异，避免为未修改请求复制快照。
+type RequestRewrite struct {
+	Rules        []RequestRewriteRule `json:"rules,omitempty"`
+	Original     *OriginalRequest     `json:"original,omitempty"`
+	BodyModified bool                 `json:"body_modified,omitempty"`
 }
 
 // Summary 是 flow 列表的轻量视图，不包含头部与正文采样。
@@ -118,6 +147,7 @@ type Summary struct {
 	StartedAt     time.Time  `json:"started_at"`
 	CompletedAt   time.Time  `json:"completed_at"`
 	Error         string     `json:"error"`
+	Rewritten     bool       `json:"rewritten,omitempty"`
 }
 
 // Query 是 flow 查询条件；零值过滤器不参与过滤。

@@ -55,6 +55,9 @@ opkg remove luci-capture-proxy
 - HTTP/1.1、HTTP/2（ALPN h2）、WebSocket（ws/wss），HTTP/2 按 stream 记录 flow。
 - 上游代理支持 HTTP、HTTPS、SOCKS5；按域名路由，支持设备作用域、优先级和 `fallback_direct`。代理失败默认不回退直连；开启 `fallback_direct` 时仅允许在连接代理、代理 TLS、CONNECT/SOCKS5 握手或建立目标隧道的阶段回退一次。
 - flows 记录头、状态、耗时、字节数，以及受上限约束的请求/响应正文样本；编入协议内容插件时，按方向与消息/事件记录 WebSocket、SSE 结构化内容，数据、记录与元数据均受宿主上限约束。管理 RPC 的 `list_flows` 支持按设备、Host、上游、时间、方法、协议、状态和关键词组合过滤。
+- SSE、WebSocket 与流式 HTTP：HTTP/1.1、HTTP/2 响应和已升级的 WebSocket 连接均按可用块增量转发；SSE 事件不等待上游结束即可到达客户端，响应写入客户端并刷新后才进行插件解析；客户端断开、上下文取消、空闲超时或任一侧关闭都会结束连接并释放资源，复制缓冲按需复用。流式请求正文不整包缓存。
+- 请求修改：在 MITM 解密后、向上游选路前，对命中策略的 HTTP/1.1/HTTP/2 请求按有序规则修改方法、Host、路径、查询、头、Cookie 与文本/JSON/表单正文。独立 Web 提供规则编辑、排序、复制、启停、删除、未保存保护和只读测试预览；Host 修改会重算路由、保留端口，直连重定位仅使用 IPv4。WebSocket 握手与响应不改写，规则与边界见 [请求修改](docs/request-rewrite.md)。
+- 请求体按需读取：统一 Content-Type 媒体类型策略区分文本、JSON、XML、表单、multipart、二进制、SSE 与未知类型，处理大小写、charset、boundary、缺失、重复和格式异常；正文动作在类型不兼容、已知超过上限、压缩、Trailer 或流式类型时跳过读取，JSON/表单解析结果与补丁在请求内复用。显式正文条件仍按原始字节读取，不能借声明类型绕过安全检查。
 - nft 自有表 `inet capture_proxy` 统一管理重定向、QUIC 拒绝和 lease 保持；guard 在 manager 崩溃后清理自有表和 `route_localnet`。
 - 捕获端口和 UDP 443 自动排除 LAN 接口的 IPv4 子网、路由器全部本机 IPv4 地址，以及独立 Web“设置 → 网络”中填写的 `network.exclude_cidrs`。接口地址变化时自动重算，读取失败保留上一份排除项；DNS 规则不受这个排除集合影响。
 - 服务生命周期：安装与升级不自动启动，默认关闭且设备重启后保持关闭；LuCI 基础设置页提供服务状态与显式启动、停止、重启操作，停用时独立 Web、MCP、捕获和管理接口都不存在。rpcd 包装脚本自身不执行 Go CLI：`service_status` 直接查询 procd 实例状态（`active` 按实例条目存在性计算，包含等待重启的实例），停止期间仍可轮询且不启动 Go；`service_start` 由 init 启动 manager（Go），`service_stop` 停止 manager 与 guard。正常启动同步调用 init，停止与残留清理在后台执行；页面启动等待 manager 就绪，停止轮询到 manager 与 guard 实例清理完成，避免受 rpcd exec 插件执行时限影响。
@@ -67,7 +70,8 @@ opkg remove luci-capture-proxy
 - IPv6 捕获、IPv6 QUIC 拒绝；
 - h2c、HTTP/2 Extended CONNECT（WebSocket over h2）；
 - 非 `proxy.capture_ports` 端口；
-- 协议内容改写、协议消息重放与压缩负载自动解压；协议内容插件只读解析，不改变转发字节；
+- 响应修改、协议内容改写、协议消息重放与压缩负载自动解压；请求修改只改请求且不解压，协议内容插件仍只读解析，不改变转发字节；
+- 正文不做 XML 树解析/编辑、字符集转码、二进制或压缩正文改写；流式正文不执行正文动作，显式正文条件读取仍受修改上限约束；
 - QUIC/HTTP/3 解析，客户端发 ECH 时解密或降级；
 - 运行时加载 Go 插件、脚本插件、JS 插件；
 - MCP 写操作、脚本执行、配置/证书管理、resources、prompts 与 stdio 传输；MCP 不按设备或域名分权；
@@ -82,10 +86,21 @@ opkg remove luci-capture-proxy
 sh scripts/test.sh
 GO_TAGS="" sh scripts/test.sh
 go test -race -p 1 -tags "plugin_tls_aia plugin_tls_emudhra plugin_protocol_ws plugin_protocol_sse" ./...
+go test ./internal/rewrite -run '^$' -bench 'Benchmark(JSONMergeChainCore|ApplyJSONMergeChain|LargeBodySkipDecision|ApplyLargeBodySkipped)' -benchmem
 sh scripts/build-ipk.sh
+sh scripts/verify-ipk.sh
+npm ci
+npx playwright install --with-deps chromium
+node scripts/test-web-e2e.mjs
 ```
 
-`scripts/test.sh` 默认用官方 build tags 运行 `go test`、`go vet` 和 `node scripts/test-ui.mjs`；Go 包串行执行，避免多个测试包同时探测/绑定本机端口造成偶发占用；`GO_TAGS=""` 运行无插件构建的测试。`scripts/test-ui.mjs` 是零外部依赖的 Node 静态与模拟测试，覆盖独立 Web 运行时与视图（登录门禁、会话、页面路由与既有业务页面回归）、Flows 工作区与内联检查器交互、LuCI 基础设置页的概览/配置布局、就地反馈、响应式样式、显式启停、保存与重启交互、rpcd 基础设置/服务启停白名单、ACL 读写分离、安装脚本不自启、单页菜单和静态资源检查；需从仓库根目录运行。
+`scripts/test.sh` 默认用官方 build tags 运行 `go test`、`go vet` 和 `node scripts/test-ui.mjs`；Go 包串行执行，避免多个测试包同时探测/绑定本机端口造成偶发占用；`GO_TAGS=""` 运行无插件构建的测试。Go 测试覆盖 `internal/httpmedia` 的媒体类型与读取计划、请求修改的 Content-Type 跳过和解析复用、HTTP/1.1/HTTP/2 SSE 首事件实时到达与客户端断开取消、WebSocket 双向/空闲超时/非 101 响应，以及既有代理、管理面和插件测试；基准比较逐规则反序列化与缓存复用、读取大正文与按 Content-Length 跳过。`scripts/test-ui.mjs` 是零外部依赖的 Node 静态与模拟测试，覆盖独立 Web 运行时与视图（登录门禁、会话、页面路由与业务页面回归）、请求修改页的编辑/排序/复制/启停/保存/未保存保护/预览差异、Flows 工作区与内联检查器交互（含改写详情与请求差异）、LuCI 基础设置页的概览/配置布局、就地反馈、响应式样式、显式启停、保存与重启交互、rpcd 基础设置/服务启停白名单、ACL 读写分离、安装脚本不自启、单页菜单和静态资源检查；需从仓库根目录运行。`scripts/test-web-e2e.mjs` 使用 Playwright Chromium、仓库内真实静态资源和合成 RPC 宿主，验证桌面/移动端请求修改页、预览、Flows 改写详情与截图，不代表真实 OpenWrt 或真实数据面流量。
+
+本机已有 Chrome 且不希望通过 Playwright 下载浏览器时，可用 `PLAYWRIGHT_CHANNEL=chrome node scripts/test-web-e2e.mjs` 复用本机 Chrome；CI 使用 `npx playwright install --with-deps chromium` 安装的 Chromium。
+
+GitHub Actions 工作流在 push 到 `main`、pull request 与手动触发时运行，权限仅 `contents: read`，同一 ref 的新运行会取消旧运行。任务包括 `go-quality`（gofmt、模块校验与 `go mod tidy -diff`、默认与插件 tags 的 `go vet`）、`go-test`（插件 tags 与无 tags 的覆盖率测试）、`go-race`（四官方 tags 的 race）、`web-test`（JS 语法与零依赖 UI 测试）、`web-browser`（Playwright 真实 Chromium 回归并上传截图）、`ipk`（构建、校验并上传 IPK 与 SHA-256）与 `security`（`govulncheck` 扫描默认和插件构建）。Actions 固定到经核对的提交哈希；依赖更新由 Dependabot 配置跟踪。
+
+依赖安全由 `security` 任务和 Dependabot 共同覆盖：`govulncheck` 对默认及插件构建执行符号级扫描；Dependabot 每周检查 Go 模块、npm 开发依赖与 GitHub Actions。当前已将 MCP Go SDK、`x/net`、`x/text`、`x/crypto`、`x/sys` 升级到修复版本，扫描结果无已知漏洞。
 
 真实内核 nft 测试（Linux，需 `nft` 命令与 `NET_ADMIN` 能力）：
 
@@ -102,7 +117,7 @@ go build -trimpath -buildvcs=false \
   -o capture-proxy ./cmd/capture-proxy
 ```
 
-`sh scripts/build-ipk.sh` 同样默认四个 tag；`GO_TAGS=""` 可构建不带官方插件的二进制。IPK 脚本用 `CGO_ENABLED=0`、`GOOS=linux`、`GOARCH=amd64` 交叉编译，产物为静态 ELF。可通过 `VERSION`、`RELEASE`、`SOURCE_DATE_EPOCH` 覆盖包版本和可复现时间。
+`sh scripts/build-ipk.sh` 同样默认四个 tag；`GO_TAGS=""` 可构建不带官方插件的二进制。IPK 脚本用 `CGO_ENABLED=0`、`GOOS=linux`、`GOARCH=amd64` 交叉编译，产物为静态 ELF。可通过 `VERSION`、`RELEASE`、`SOURCE_DATE_EPOCH` 覆盖包版本和可复现时间。`scripts/verify-ipk.sh` 在 Linux 上复核校验和、control 元数据与依赖、归档条目和权限、二进制为静态 x86-64 ELF、版本号、关键嵌入资源标记及 shell 脚本语法；`internal/web` 的测试逐字节核对嵌入资源与 `internal/web/assets` 源码一致。
 
 ## 运行路径
 
@@ -147,6 +162,8 @@ capture-proxy rpc get_flow_content '{"id":"f-..."}'
 
 勾选同页两条记录，点“对比所选”查看基本信息、请求/响应头和正文样本的增删。对比包含耗时，不比较 ID、开始或完成时间，也不调用 `get_flow_content`。若两份可格式化的 JSON 对象或数组仅在字符串外的空白不同，对比会标明格式化后无差异并按原文比较。详见[使用示例与桌面抓包工具对比](docs/flow-analysis.md)。
 
+在 **请求修改** 页可以编辑请求修改规则集：修改先进入页面草稿，点击“保存并应用”才提交完整配置；支持规则排序、启用/停用、复制、删除确认与未保存改动离开确认。规则编辑器覆盖设备、Host、方法、路径、查询、头和正文匹配，以及方法、Host、路径、查询、头、Cookie 和 replace / JSON Merge Patch / 表单正文动作；“测试规则”调用只读 `preview_request_rules`，展示原始与转发请求、规则结果和差异高亮，不访问网络、不写 Flow。Flows 列表与详情会标识已改写记录并展示规则结果及请求差异。规则语法、动作顺序、正文限制、Host 重路由和预览边界见[请求修改](docs/request-rewrite.md)。
+
 详情拆分和 `proxy.sni_read_limit`、`flows.body_sample_max` 的配置上限沿用旧版 ubus 单条消息的体积预算；`proxy.sni_read_limit` 也约束 MITM 上游响应头。当前 rpcd/ubus 不提供 flow 查询，以上管理 RPC 仅通过本机 Unix socket 或已认证的独立 Web `/api/rpc` 调用。
 
 LuCI 只保留一个“基础设置”页面，菜单入口位于“服务 → 抓包代理”；rpcd 包装与 ACL 暴露基础设置 `get_basic`/`apply_basic` 和只读 `service_status`、写入 `service_start`/`service_stop`。页面负责服务启停、捕获总开关、Web 监听地址、管理员用户名与可选的新密码，不能修改设备、上游、插件、路由、MCP 等业务配置；服务关闭时页面不读取基础设置，也不会触发 Go 启动。运行态服务块常驻“重启服务”；页面将服务与独立 Web 状态合并为概览面板（仅一个服务块时占满整行），配置在单一面板内按“全局捕获”“独立 Web 管理员”分组，字段以文字标签区分立即生效与需重启，完整约束默认折叠；保存、冲突和失败反馈位于配置底部操作行上方，不再以全局通知重复提示成功。停止与重启需二次确认，启动直接发起并显示进度；服务操作期间不显示可能过期的值，已读取失败后进入刷新也保持配置占位，保存后区分立即生效项和需要重启的 Web 监听，版本冲突时保留草稿并提供重新加载或确认覆盖。服务操作和刷新完成后焦点回到服务块。正常启动直接调用 init `start`；停止和残留清理由 rpcd 包装在后台执行。页面启动等待 manager 就绪，停止轮询到实例清理完成；重启按先停止、再启动的顺序复用现有服务方法。旧业务视图和旧 rpcd 方法已移除。完整管理方法、响应包与错误码见 [docs/management-api.md](docs/management-api.md)。
@@ -157,7 +174,7 @@ LuCI 只保留一个“基础设置”页面，菜单入口位于“服务 → �
 
 manager 启动时在抓包核心与 Unix socket 管理 RPC 之后启动内嵌的独立 Web 服务。修改 `web.listen` 后需重启 manager 生效。绑定失败不阻止抓包核心启动，`status.web` 会显示 `running=false` 与 `last_error`；即使 `restart_required=false`，排除绑定错误后也要重启 manager。控制台为 HTTP 明文，默认监听所有接口，仅应在可信网络内使用。LuCI 基础设置页根据 `get_basic.web_status.bound_listen` 中的实际地址和端口生成入口，通配监听时用当前 LuCI 主机名替换通配地址。
 
-- 页面：登录后提供概览、设备、上游与路由、Flows、插件、诊断与设置。设置页承载网络、DNS、代理/捕获端口、资源限制、Flows、插件默认值与 MCP；捕获总开关与 Web 凭据只在 LuCI 基础设置中修改。未登录时只显示登录页，所有管理数据都经认证 API 读取。
+- 页面：登录后提供概览、设备、上游与路由、Flows、请求修改、插件、诊断与设置。设置页承载网络、DNS、代理/捕获端口、资源限制、Flows、插件默认值与 MCP；捕获总开关与 Web 凭据只在 LuCI 基础设置中修改。未登录时只显示登录页，所有管理数据都经认证 API 读取。
 - 登录与会话：首次启动无密码哈希时生成随机管理员密码，仅在本次启动日志打印一次，配置只保存 bcrypt 哈希，没有默认明文密码；之后可在 LuCI 基础设置中修改或重置。管理员用户名或密码变化会使所有 Web 会话立即失效；会话只保存在 manager 内存，重启即全部失效。登录失败按远端地址限流，达到上限后返回 429 与 `Retry-After`，用户名错误与密码错误返回同一错误且耗时相近。
 - API：`GET /` 与 `GET /assets/*` 提供应用壳与内嵌静态资源，无需登录且无目录列表；`GET /api/session` 查询会话；`POST /api/login` 登录；`POST /api/logout` 退出；`POST /api/rpc` 在会话 Cookie 与 `X-CSRF-Token` 校验后调用完整管理 RPC。认证错误使用 JSON 错误包。会话 Cookie 使用 `HttpOnly`、`SameSite=Strict`、`Path=/`，因 HTTP 不设置 `Secure`。接口不返回 CORS 允许头，依赖同源页面与 CSRF 令牌；响应带 CSP、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer` 与 `Cache-Control: no-store`。完整接口与错误码见管理接口文档。
 - 证书：已登录的概览或设置页经 `/api/rpc` 调用 `ca_cert` 下载 CA 根证书，也可点击“扫码下载 CA 根证书”，由 `POST /api/certificate/qr` 生成短时下载链接与二维码。手机扫描后用 `GET /api/certificate/<token>` 下载 PEM，该请求不依赖 Cookie/CSRF，但只返回 CA 根证书，不提供任何管理方法；无效、过期、重新申请、退出登录、Web 凭据变更或重启 manager 后的链接统一返回 404。二维码响应包含带下载凭证的短时地址，不包含证书正文；服务端日志不记录凭证或证书正文。本机 root 可通过 Unix socket 执行 `capture-proxy rpc ca_cert` 读取证书 PEM 与指纹。rpcd 不提供该方法，也没有无凭证的匿名下载端点。
@@ -192,6 +209,7 @@ MCP 是独立于管理 RPC 的可选只读 HTTP 端点，配置键为 `mcp.enabl
 - MCP 令牌缺失、错误或访问已关闭时统一 401；令牌可读取全部已捕获 flow 的头部与正文样本，以及设备、DHCP/ARP 客户端、插件指标、服务概览与诊断结果，没有按设备/域名分权。MCP 无 TLS，Bearer 令牌在 HTTP 明文传输，只应在可信内网使用；泄漏后应立即轮换令牌，或停用 MCP 并按需清除令牌，`status.mcp` 提示是否需要重启释放监听。
 - MCP 分析工具不原样回传内部错误：插件初始化失败使用固定公开原因并把原始错误写入服务日志，`status` 的 nft 错误字段只返回固定摘要，`clients` 读取错误不包含内部路径。
 - flows 正文样本默认上限 64 KiB，同时按该数值提供独立的协议内容总数据预算；协议内容记录数受 `plugin.MaxCaptureRecords` 限制，WebSocket 双向各分得约一半数据与记录预算。样本、协议内容与保留期受配置校验约束，协议内容与正文样本处于同一隐私边界；请按隐私要求调整或清空。只记录策略命中且进入 MITM 的请求。
+- 请求修改配置包含匹配与动作值，由 `get_config` 完整返回；规则可修改认证头、Cookie 与请求正文，也会把净修改的原始请求快照写入 Flow。启用前应按敏感数据评估配置访问、Flow 样本额度与保留期。规则只接受受控字段，禁止修改 `Host`（由专用 `host` 动作处理）、长度/传输/连接/编码等代理管理头；正文动作在压缩正文、Trailer、已知超过 1 MiB、类型不兼容、流式类型或字符集不支持时跳过并保持原样转发，显式正文条件在压缩或超过上限时跳过，校验错误不包含请求头或正文值。XML 仅作为文本类型参与替换，不提供结构化编辑；预览接口不访问网络、不改配置、不写 Flow。
 - 不改变系统根证书库；客户端必须主动信任本插件 CA。CA 仅本地生成，私钥不通过 RPC/UI 返回；CA 根证书只在已认证的独立 Web 控制台或本机 Unix socket 取得，或通过登录后签发的短时下载链接经手机下载。下载链接仅返回 CA 根证书，到期、重新生成、退出登录、凭据变更或重启 manager 后失效，不提供无凭证的开放下载端点。
 - eMudhra 默认拒绝是安全基线；关闭操作需要风险确认，概览页通过 `status.risks` 持续显示风险状态，配置应用和启动加载风险配置时记录 warning 日志。
 
@@ -199,7 +217,20 @@ MCP 是独立于管理 RPC 的可选只读 HTTP 端点，配置键为 `mcp.enabl
 
 独立 Web（含 Flows 抓包页）与 LuCI 基础设置的验证范围：
 
-以下保留累计验证记录并区分证据来源：“当前轮”指 Flows 抓包页界面与交互重构；“本轮”与“上一轮”指此前 LuCI 基础设置轮次，其记录作为历史对照，不表示当前页面保留其中的提示文案或交互细节；未标注的为此前轮次验证。
+以下保留累计验证记录并区分证据来源：“本轮（SSE 与按需请求解析）”为当前功能与工具的验证；“此前（CI、Go 升级与请求修改）”为上一次功能验证；其后的“当前轮”指 Flows 抓包页界面与交互重构，“本轮”与“上一轮”指更早的 LuCI 基础设置轮次。以上历史记录仅作对照，不表示当前页面保留其中的提示文案或交互细节；未标注的为更早轮次验证。
+
+- 本轮（SSE 与按需请求解析）最终：Go 1.27.5（Linux 容器）下 `go mod verify`、`go mod tidy -diff`、默认与四个官方 tags 的 `go vet`、无 tags 与四个 tags 的全仓 `go test -p 1 -count=1 ./...`、四个 tags 的 `go test -race -p 1 -count=1 ./...` 以及默认与四个 tags 的 `go build ./...` 全部通过；受版本控制及未跟踪 Go 文件的 `gofmt -l` 无输出，`git diff --check` 通过。
+- 本轮最终：`govulncheck v1.11.0`（以 Go 1.27.5 运行）对默认构建和四个官方 tags 构建均报告 `No vulnerabilities found`。
+- 本轮最终：`node scripts/test-ui.mjs` 222 组检查全部通过；Playwright 使用本机已安装 Chrome（`PLAYWRIGHT_CHANNEL=chrome`，未下载浏览器）与合成 RPC 宿主复跑通过，覆盖现有请求修改与 Flows 页面回归。本轮后端优化未新增页面交互，浏览器结果不代表真实 OpenWrt 或真实流量。
+- 本轮最终：新增 Go 测试覆盖 HTTP/1.1/HTTP/2 SSE 首事件先于上游完成到达、客户端断开取消源站、按 Content-Type 按需读取、JSON/表单缓存复用和预编译补丁。Linux 容器基准显示 JSON 合并核心旧实现约 962613 ns/op、6396 allocs/op，缓存并预编译补丁后约 359263 ns/op、2212 allocs/op；大正文跳过决策旧读取约 443550 ns/op、2236242 B/op，按 Content-Length 跳过约 4.328 ns/op、0 B/op。这些是本机微基准，不是真实网络吞吐或长连接压力测试。
+- 本轮最终：`scripts/build-ipk.sh` 重建 `dist/luci-capture-proxy_0.1.0-r1_x86_64.ipk`，SHA-256 为 `74cd664b9a3608b9c560ffee4d8301805defcbf9326ecde38188d09f4a8d9b07`。`scripts/verify-ipk.sh` 在 Linux 容器中通过，覆盖 SHA-256、外层与数据归档、control 元数据与依赖、权限、版本、嵌入资源和脚本语法；该容器未能安装 `file`（`apt-get update` 卡住），验证时用通过 `readelf` 等价判断静态 ELF 的临时包装命令代替 `file`，因此“静态 x86-64 ELF”的判定依据是 `readelf` 而非 `file` 本体。
+- 本轮范围限制：未在真实 OpenWrt、真实流量、真实长连接网络环境或 GitHub Actions 实际运行验证；GitHub Actions 工作流仅通过此前的本地 `actionlint` 与等价命令检查。
+
+- 此前（CI、Go 升级与请求修改）最终：Go 1.27.5（Linux 容器）下 `go mod verify`、`go mod tidy -diff`、默认与四个官方 tags 的 `go vet`、默认与四个 tags 的全仓 `go test -p 1 -count=1 ./...`、四个 tags 的 `go test -race -p 1 -count=1 ./...` 以及默认与四个 tags 的 `go build ./...` 全部通过；受版本控制及未跟踪 Go 文件的 `gofmt -l` 无输出，`git diff --check` 通过。
+- 此前最终：`govulncheck v1.11.0` 对默认构建和四个官方 tags 构建均报告 `No vulnerabilities found`；`go.mod` 与 `go.sum` 已升级到 Go 1.27.5 及修复后的 MCP/Go 依赖。
+- 此前最终：`node scripts/test-ui.mjs` 的 222 组检查全部通过，包含请求修改页的编辑、排序、复制、启停、删除确认、未保存保护、只读预览差异，以及 Flows 改写摘要、规则结果与请求差异展示。`scripts/build-ipk.sh` 已重建 IPK，`scripts/verify-ipk.sh` 在安装 `file` 的 Linux 容器中验证通过，覆盖 SHA-256、外层与数据归档、control 元数据与依赖、文件权限、静态 x86-64 ELF、版本、关键嵌入资源和脚本语法。
+- 此前最终：Playwright 使用本机已安装 Chrome（`PLAYWRIGHT_CHANNEL=chrome`，未下载 Playwright 浏览器）和仓库静态资源，在合成 RPC 宿主的桌面 1440×1000、移动 390×844 视口验证请求修改页、预览差异、Flows 改写详情与请求差异，未出现控制台错误、页面错误、失败请求、4xx/5xx 或页面横向溢出；截图见 `scripts/test-web-e2e.mjs` 的 `.work/e2e` 输出。另以 MCP `dev-browser` 对同一静态页面与合成宿主做了有头人工查看。这些浏览器验证不代表真实 OpenWrt、真实数据面流量、真实上游故障或 GitHub Actions 运行结果。
+- 此前范围限制：GitHub Actions 工作流仅通过本地 `actionlint` 和等价命令验证，未提交或推送到 GitHub 实际运行；未在真实 OpenWrt 设备或 OpenWrt rootfs 中安装、启动该轮 IPK，也未发送真实网络流量。
 
 - 当前轮：`node scripts/test-ui.mjs` 全部 216 组通过，覆盖 Flows 工作区结构与列定义（含对比勾选列与 7 个数据或操作列）、行点击与“详情”打开、勾选/按钮不误触、同一详情不重复请求、标签默认概览与方向键/Home/End 切换、复制请求头与正文样本并反馈、无样本不显示复制按钮、详情读取失败告警与重试、焦点在筛选输入框时 Esc 不关闭而空白焦点可关闭、详情读取在途时打开对比或清空确认不残留加载态、窄屏焦点移入与关闭后回滚/回焦（响应式样式由浏览器验收覆盖）、查询移除当前记录后自动关闭并清除行标记（自动刷新保留当前详情）、自动刷新新行高亮并保留草稿/滚动位置/当前详情、直接点击详情后自动刷新继续并恢复触发按钮焦点、矮视口回退静态样式检查；既有查询、排序、统计、瀑布图、常用筛选、对比、清空、导出与 LuCI 基础设置测试全部保持通过。
 - 当前轮最终：Go 1.23（Linux 容器）下四个官方 tags 的全仓 `go test -p 1 -count=1 ./...`、`go vet` 与受版本控制 Go 文件的 `gofmt -l` 检查全部通过。
@@ -255,9 +286,12 @@ internal/                  配置、DNS、CA、TLS、插件、代理、上游、
 root/                      init、rpcd、ACL、menu、LuCI 基础设置视图、插件数据
 packaging/                 IPK control scripts
 scripts/build-ipk.sh       静态 Linux 二进制与 IPK 构建
+scripts/verify-ipk.sh      IPK 元数据、权限、二进制与嵌入资源验证
 scripts/test.sh            默认 build tag 的 Go/vet 与 UI 测试入口
 scripts/test-ui.mjs        UI 静态与模拟测试
-docs/                      设计文档与管理 API
+scripts/test-web-e2e.mjs   Playwright 真实 Chromium 与合成宿主回归
+docs/                      设计文档、请求修改、管理 API 与接入教程
+.github/workflows/ci.yml   GitHub Actions 持续集成
 ```
 
 ## 许可证

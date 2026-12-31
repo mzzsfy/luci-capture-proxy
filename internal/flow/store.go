@@ -162,8 +162,30 @@ func (s *Store) prepare(flow Flow) Flow {
 	flow.RequestBodySample = cloneBytes(flow.RequestBodySample)
 	flow.ResponseBodySample = cloneBytes(flow.ResponseBodySample)
 	flow.ProtocolContent = cloneProtocolContent(flow.ProtocolContent)
+	flow.RequestRewrite = cloneRequestRewrite(flow.RequestRewrite)
 	flow.Error = truncateUTF8(flow.Error, MaxErrorBytes)
 	return flow
+}
+
+func cloneRequestRewrite(value *RequestRewrite) *RequestRewrite {
+	if value == nil {
+		return nil
+	}
+	out := &RequestRewrite{
+		Rules:        make([]RequestRewriteRule, len(value.Rules)),
+		BodyModified: value.BodyModified,
+	}
+	copy(out.Rules, value.Rules)
+	for i := range out.Rules {
+		out.Rules[i].Message = truncateUTF8(out.Rules[i].Message, MaxErrorBytes)
+	}
+	if value.Original != nil {
+		original := *value.Original
+		original.RequestHeaders = cloneHeader(value.Original.RequestHeaders)
+		original.RequestBodySample = cloneBytes(value.Original.RequestBodySample)
+		out.Original = &original
+	}
+	return out
 }
 
 func truncateUTF8(value string, maxBytes int) string {

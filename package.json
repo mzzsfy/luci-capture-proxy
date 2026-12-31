@@ -1,0 +1,10 @@
+{
+  "name": "luci-capture-proxy-web-tests",
+  "private": true,
+  "scripts": {
+    "test:web-e2e": "node scripts/test-web-e2e.mjs"
+  },
+  "devDependencies": {
+    "playwright": "1.66.1"
+  }
+}

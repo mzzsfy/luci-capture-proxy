@@ -2,10 +2,10 @@
 package protocolsse
 
 import (
-	"mime"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/mzzsfy/luci-capture-proxy/internal/httpmedia"
 	"github.com/mzzsfy/luci-capture-proxy/internal/plugin"
 )
 
@@ -13,7 +13,6 @@ const (
 	pluginID      = "protocol_sse"
 	pluginVersion = "1.0.0"
 
-	sseMediaType      = "text/event-stream"
 	encodingIdentity  = "identity"
 	utf8BOM           = "\xEF\xBB\xBF"
 	recordKindEvent   = "event"
@@ -67,12 +66,8 @@ func (Plugin) OpenStream(meta plugin.CaptureMeta, limits plugin.CaptureLimits) p
 	if limits.MaxDataBytes < 0 || limits.MaxRecords <= 0 {
 		return nil
 	}
-	contentTypes := meta.ResponseHeaders.Values("Content-Type")
-	if len(contentTypes) != 1 {
-		return nil
-	}
-	mediaType, _, err := mime.ParseMediaType(contentTypes[0])
-	if err != nil || !strings.EqualFold(mediaType, sseMediaType) {
+	media := httpmedia.FromHeader(meta.ResponseHeaders)
+	if !media.Valid() || media.Kind != httpmedia.KindEventStream {
 		return nil
 	}
 	if !identityEncodingsOnly(meta.ResponseHeaders.Values("Content-Encoding")) {

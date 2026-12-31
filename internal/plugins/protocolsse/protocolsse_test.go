@@ -429,6 +429,14 @@ func TestOpenStream_Matching(t *testing.T) {
 			want:   false,
 		},
 		{
+			name: "重复媒体类型头",
+			mutate: func(meta *plugin.CaptureMeta) {
+				meta.ResponseHeaders.Add("Content-Type", "text/event-stream")
+			},
+			limits: testLimits(),
+			want:   false,
+		},
+		{
 			name: "非 HTTP 响应流",
 			mutate: func(meta *plugin.CaptureMeta) {
 				meta.Kind = plugin.CaptureStreamWebSocketServerToClient

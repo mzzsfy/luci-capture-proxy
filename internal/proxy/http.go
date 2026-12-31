@@ -23,9 +23,14 @@ import (
 	"github.com/mzzsfy/luci-capture-proxy/internal/domain"
 	"github.com/mzzsfy/luci-capture-proxy/internal/flow"
 	"github.com/mzzsfy/luci-capture-proxy/internal/metrics"
+	"github.com/mzzsfy/luci-capture-proxy/internal/rewrite"
 )
 
 const httpCopyBufferSize = 32 << 10
+
+type httpCopyBuffer [httpCopyBufferSize]byte
+
+var httpCopyBuffers = sync.Pool{New: func() any { return new(httpCopyBuffer) }}
 
 type flowDraft struct {
 	protocol       flow.Protocol
@@ -39,19 +44,13 @@ type flowDraft struct {
 	requestBytes   int64
 	upstream       upstreamInfo
 	capture        *protocolCapture
+	rewritten      bool
+	requestRewrite *flow.RequestRewrite
 }
 
 func (s *connSession) newFlowDraft(r *http.Request, host string, protocol flow.Protocol, decision config.RouteDecision) *flowDraft {
-	path := r.URL.RequestURI()
-	if path == "" {
-		path = "/"
-	}
-	headers := r.Header.Clone()
-	if headers == nil {
-		headers = make(http.Header)
-	}
-	headers.Del("Proxy-Authorization")
-	headers.Del("Proxy-Connection")
+	path := requestPath(r)
+	headers := recordableRequestHeaders(r.Header)
 	draft := &flowDraft{
 		protocol:       protocol,
 		host:           host,
@@ -63,6 +62,24 @@ func (s *connSession) newFlowDraft(r *http.Request, host string, protocol flow.P
 	}
 	draft.capture = s.newProtocolCapture()
 	return draft
+}
+
+func requestPath(r *http.Request) string {
+	path := r.URL.RequestURI()
+	if path == "" {
+		return "/"
+	}
+	return path
+}
+
+func recordableRequestHeaders(headers http.Header) http.Header {
+	out := headers.Clone()
+	if out == nil {
+		out = make(http.Header)
+	}
+	out.Del("Proxy-Authorization")
+	out.Del("Proxy-Connection")
+	return out
 }
 
 func (s *connSession) finishFlow(
@@ -106,6 +123,8 @@ func (s *connSession) finishFlow(
 		Error:                    errText,
 		ProtocolContent:          protocolContent,
 		ProtocolContentTruncated: protocolContentTruncated,
+		Rewritten:                draft.rewritten,
+		RequestRewrite:           draft.requestRewrite,
 	}
 	if record.DurationMS < 0 {
 		record.DurationMS = 0
@@ -187,23 +206,45 @@ func (s *connSession) handleRequest(
 	}
 	cfg := s.admission.Config
 	policy := cfg.MatchPolicy(s.deviceMAC, host)
-	decision := cfg.SelectRoute(s.deviceMAC, host)
-
+	sampleLimit := cfg.FlowSettings().BodySampleMax
 	if protocol == flow.ProtocolHTTP1 && isWebSocketRequest(r) {
+		decision := cfg.SelectRoute(s.deviceMAC, host)
 		s.handleWebSocket(w, r, host, policy, decision, httpConn)
 		return
 	}
 
-	sampleLimit := cfg.FlowSettings().BodySampleMax
-	var draft *flowDraft
+	req := r
+	effectiveHost := host
+	rewritten := false
+	var rewriteRecord *flow.RequestRewrite
 	if policy {
-		draft = s.newFlowDraft(r, host, protocol, decision)
+		modified, outcome, err := cfg.RequestRewrite().Apply(r, s.deviceMAC)
+		if err != nil {
+			http.Error(w, "request body unreadable", http.StatusBadRequest)
+			return
+		}
+		req = modified
+		if outcome.EffectiveHost != "" {
+			effectiveHost = outcome.EffectiveHost
+		}
+		rewritten = outcome.Modified
+		if s.server.opts.Flows != nil && (outcome.Modified || len(outcome.Rules) > 0) {
+			rewriteRecord = newRequestRewriteRecord(r, host, outcome, sampleLimit)
+		}
 	}
-	out, requestBody := s.buildOutRequest(r, host, policy, sampleLimit)
+	decision := cfg.SelectRoute(s.deviceMAC, effectiveHost)
+
+	var draft *flowDraft
+	if policy && s.server.opts.Flows != nil {
+		draft = s.newFlowDraft(req, effectiveHost, protocol, decision)
+		draft.rewritten = rewritten
+		draft.requestRewrite = rewriteRecord
+	}
+	out, requestBody := s.buildOutRequest(req, effectiveHost, draft != nil, sampleLimit)
 	if draft != nil {
 		draft.requestBody = requestBody
 	}
-	response, used, err := s.roundTrip(out, decision, host, int(s.dest.Port()))
+	response, used, err := s.roundTrip(out, decision, effectiveHost, int(s.dest.Port()), effectiveHost != host)
 	if draft != nil {
 		draft.upstream = used
 	}
@@ -226,7 +267,7 @@ func (s *connSession) handleRequest(
 		return
 	}
 	capture := s.openResponseCapture(draft, response)
-	transfer := copyHTTPResponse(w, response, policy, sampleLimit, capture)
+	transfer := copyHTTPResponse(w, response, draft != nil, sampleLimit, capture)
 	if transfer.err != nil {
 		if draft != nil {
 			s.finishFlow(draft, response.StatusCode, response.Header, transfer.bytes, transfer.sample, transfer.err.Error())
@@ -238,16 +279,53 @@ func (s *connSession) handleRequest(
 	}
 }
 
+func newRequestRewriteRecord(
+	original *http.Request,
+	originalHost string,
+	outcome rewrite.Result,
+	sampleLimit int,
+) *flow.RequestRewrite {
+	record := &flow.RequestRewrite{BodyModified: outcome.BodyModified}
+	for _, result := range outcome.Rules {
+		record.Rules = append(record.Rules, flow.RequestRewriteRule{
+			ID: result.ID, Name: result.Name, Outcome: result.Outcome, Message: result.Message,
+		})
+	}
+	if outcome.Modified {
+		record.Original = &flow.OriginalRequest{
+			Host:           originalHost,
+			Method:         original.Method,
+			Path:           requestPath(original),
+			RequestHeaders: recordableRequestHeaders(original.Header),
+		}
+		if outcome.BodyModified {
+			record.Original.RequestBodySample = truncateSample(outcome.OriginalBody, sampleLimit)
+			record.Original.RequestBodyBytes = int64(len(outcome.OriginalBody))
+		}
+	}
+	return record
+}
+
+func truncateSample(data []byte, limit int) []byte {
+	if len(data) == 0 || limit <= 0 {
+		return nil
+	}
+	if len(data) > limit {
+		data = data[:limit]
+	}
+	return append([]byte(nil), data...)
+}
+
 func (s *connSession) buildOutRequest(
 	r *http.Request,
 	host string,
-	policy bool,
+	measure bool,
 	sampleLimit int,
 ) (*http.Request, *httpBodyReader) {
 	var requestBody *httpBodyReader
 	var body io.ReadCloser = http.NoBody
 	if r.Body != nil && r.Body != http.NoBody {
-		if policy {
+		if measure {
 			requestBody = newHTTPBodyReader(r.Body, sampleLimit)
 			body = requestBody
 		} else {
@@ -378,12 +456,12 @@ func copyHTTPResponse(
 		counter = newHTTPBodyReader(response.Body, sampleLimit)
 		body = counter
 	}
-	buffer := make([]byte, httpCopyBufferSize)
+	buffer := httpCopyBuffers.Get().(*httpCopyBuffer)
+	defer httpCopyBuffers.Put(buffer)
 	transfer := responseTransfer{}
 	for {
-		n, readErr := body.Read(buffer)
+		n, readErr := body.Read(buffer[:])
 		if n > 0 {
-			capture.Write(buffer[:n])
 			if _, writeErr := w.Write(buffer[:n]); writeErr != nil {
 				transfer.err = fmt.Errorf("写入客户端响应失败: %w", writeErr)
 				break
@@ -391,6 +469,7 @@ func copyHTTPResponse(
 			if flusher, ok := w.(http.Flusher); ok {
 				flusher.Flush()
 			}
+			capture.Write(buffer[:n])
 		}
 		if readErr == io.EOF {
 			break
@@ -434,7 +513,7 @@ func (s *connSession) handleWebSocket(
 	limits := cfg.Limits()
 	sampleLimit := cfg.FlowSettings().BodySampleMax
 	var draft *flowDraft
-	if policy {
+	if policy && s.server.opts.Flows != nil {
 		draft = s.newFlowDraft(r, host, flow.ProtocolWebSocket, decision)
 	}
 	fail := func(status int, message string, cause error) {
@@ -451,7 +530,7 @@ func (s *connSession) handleWebSocket(
 
 	setupCtx, cancelSetup := context.WithTimeout(r.Context(), time.Duration(limits.DialTimeout))
 	defer cancelSetup()
-	raw, used, err := s.dialRawForTarget(setupCtx, decision, host, int(s.dest.Port()))
+	raw, used, err := s.dialRawForTarget(setupCtx, decision, host, int(s.dest.Port()), false)
 	if err != nil {
 		if draft != nil {
 			draft.upstream.name = defaultUpstreamName(decision)
@@ -494,7 +573,7 @@ func (s *connSession) handleWebSocket(
 	}
 	if response.StatusCode != http.StatusSwitchingProtocols {
 		capture := s.openResponseCapture(draft, response)
-		transfer := copyHTTPResponse(w, response, policy, sampleLimit, capture)
+		transfer := copyHTTPResponse(w, response, draft != nil, sampleLimit, capture)
 		_ = response.Body.Close()
 		if draft != nil {
 			errorText := ""
@@ -688,10 +767,11 @@ func copyWebSocketDirection(
 	clientToUpstream bool,
 	results chan<- wsCopyResult,
 ) {
-	buffer := make([]byte, httpCopyBufferSize)
+	buffer := httpCopyBuffers.Get().(*httpCopyBuffer)
+	defer httpCopyBuffers.Put(buffer)
 	var written int64
 	for {
-		n, readErr := source.Read(buffer)
+		n, readErr := source.Read(buffer[:])
 		if n > 0 {
 			count, writeErr := destination.Write(buffer[:n])
 			written += int64(count)

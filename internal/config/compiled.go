@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/mzzsfy/luci-capture-proxy/internal/domain"
+	"github.com/mzzsfy/luci-capture-proxy/internal/rewrite"
 )
 
 type RouteDecision struct {
@@ -38,6 +39,7 @@ type Compiled struct {
 	upstreams    map[string]Upstream
 	globalRoutes []compiledRoute
 	deviceRoutes map[string][]compiledRoute
+	rewrite      *rewrite.Program
 }
 
 func Compile(cfg Config) (*Compiled, error) {
@@ -96,6 +98,11 @@ func Compile(cfg Config) (*Compiled, error) {
 	for mac := range out.deviceRoutes {
 		sortRoutes(out.deviceRoutes[mac])
 	}
+	program, err := rewrite.Compile(cloned.RequestModification)
+	if err != nil {
+		return nil, err
+	}
+	out.rewrite = program
 	return out, nil
 }
 
@@ -135,6 +142,16 @@ func (c *Compiled) Limits() Limits {
 
 func (c *Compiled) FlowSettings() Flows {
 	return c.cfg.Flows
+}
+
+// RequestRewrite 返回当前配置对应的只读请求修改程序。
+func (c *Compiled) RequestRewrite() *rewrite.Program {
+	return c.rewrite
+}
+
+// RequestModification 返回请求修改配置的副本。
+func (c *Compiled) RequestModification() rewrite.RequestModification {
+	return c.cfg.RequestModification.Clone()
 }
 
 func (c *Compiled) FakePrefix() netip.Prefix {

@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/netip"
 	"strconv"
 	"time"
 
@@ -25,6 +26,7 @@ type transportKey struct {
 	host       string
 	port       int
 	scheme     string
+	rerouted   bool
 }
 
 type transportEntry struct {
@@ -32,6 +34,7 @@ type transportEntry struct {
 	decision  config.RouteDecision
 	host      string
 	port      int
+	rerouted  bool
 	transport *http.Transport
 }
 
@@ -68,7 +71,7 @@ func (e egress) info() upstreamInfo {
 	return upstreamInfo{name: e.name, kind: kind}
 }
 
-func (s *connSession) transportFor(decision config.RouteDecision, host string, port int) *transportEntry {
+func (s *connSession) transportFor(decision config.RouteDecision, host string, port int, rerouted bool) *transportEntry {
 	key := transportKey{
 		routeID:    decision.RouteID,
 		upstreamID: decision.UpstreamID,
@@ -76,6 +79,7 @@ func (s *connSession) transportFor(decision config.RouteDecision, host string, p
 		host:       host,
 		port:       port,
 		scheme:     s.scheme,
+		rerouted:   rerouted,
 	}
 	s.transportMu.Lock()
 	defer s.transportMu.Unlock()
@@ -87,6 +91,7 @@ func (s *connSession) transportFor(decision config.RouteDecision, host string, p
 		decision: decision,
 		host:     host,
 		port:     port,
+		rerouted: rerouted,
 	}
 	entry.transport = s.newHTTPTransport(entry)
 	s.transports[key] = entry
@@ -120,12 +125,12 @@ func (s *connSession) newHTTPTransport(entry *transportEntry) *http.Transport {
 
 	if s.scheme == "https" {
 		transport.DialTLSContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
-			raw, used, err := s.dialRawForTarget(ctx, entry.decision, entry.host, entry.port)
+			raw, used, err := s.dialRawForTarget(ctx, entry.decision, entry.host, entry.port, entry.rerouted)
 			if err != nil {
 				return nil, err
 			}
 			verifyHost := entry.host
-			if !used.useProxy && s.ipSan {
+			if !used.useProxy && s.ipSan && !entry.rerouted {
 				verifyHost = s.dest.Addr().String()
 			}
 			conn, err := s.upgrade(ctx, &routedConn{raw, used.info()}, verifyHost, upstreamALPN, used)
@@ -136,7 +141,7 @@ func (s *connSession) newHTTPTransport(entry *transportEntry) *http.Transport {
 		}
 	} else {
 		transport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
-			conn, used, err := s.dialRawForTarget(ctx, entry.decision, entry.host, entry.port)
+			conn, used, err := s.dialRawForTarget(ctx, entry.decision, entry.host, entry.port, entry.rerouted)
 			if err != nil {
 				return nil, err
 			}
@@ -151,8 +156,9 @@ func (s *connSession) roundTrip(
 	decision config.RouteDecision,
 	host string,
 	port int,
+	rerouted bool,
 ) (*http.Response, upstreamInfo, error) {
-	entry := s.transportFor(decision, host, port)
+	entry := s.transportFor(decision, host, port, rerouted)
 	info := upstreamInfo{name: defaultUpstreamName(decision)}
 	trace := &httptrace.ClientTrace{GotConn: func(got httptrace.GotConnInfo) {
 		conn := got.Conn
@@ -185,11 +191,12 @@ func (s *connSession) dialRawForTarget(
 	decision config.RouteDecision,
 	host string,
 	port int,
+	rerouted bool,
 ) (net.Conn, egress, error) {
 	cfg := s.admission.Config
 	timeout := time.Duration(cfg.Limits().DialTimeout)
 	if !decision.Matched {
-		conn, err := s.dialDirect(ctx, host, port)
+		conn, err := s.dialDirect(ctx, host, port, rerouted)
 		if err != nil {
 			return nil, egress{name: flow.UpstreamDirect}, err
 		}
@@ -211,7 +218,7 @@ func (s *connSession) dialRawForTarget(
 	if !decision.FallbackDirect {
 		return nil, egress{name: name}, err
 	}
-	direct, directErr := s.dialDirect(ctx, host, port)
+	direct, directErr := s.dialDirect(ctx, host, port, rerouted)
 	if directErr != nil {
 		return nil, egress{name: flow.UpstreamDirect},
 			errors.Join(fmt.Errorf("上游代理失败: %w", err), fmt.Errorf("直连回退失败: %w", directErr))
@@ -219,10 +226,16 @@ func (s *connSession) dialRawForTarget(
 	return direct, egress{name: flow.UpstreamDirect}, nil
 }
 
-func (s *connSession) dialDirect(ctx context.Context, host string, port int) (net.Conn, error) {
+func (s *connSession) dialDirect(ctx context.Context, host string, port int, rerouted bool) (net.Conn, error) {
 	timeout := time.Duration(s.admission.Config.Limits().DialTimeout)
 	target := s.dest.Addr()
-	if s.mapping != nil {
+	if rerouted {
+		resolved, err := s.resolveReroutedTarget(ctx, host, timeout)
+		if err != nil {
+			return nil, err
+		}
+		target = resolved
+	} else if s.mapping != nil {
 		resolved, err := resolveViaMapping(ctx, s.mapping.Server, host, s.admission.Config.FakePrefix(), timeout)
 		if err != nil {
 			return nil, err
@@ -237,6 +250,38 @@ func (s *connSession) dialDirect(ctx context.Context, host string, port int) (ne
 		return nil, fmt.Errorf("直连 %s:%d 失败: %w", target, port, err)
 	}
 	return conn, nil
+}
+
+func (s *connSession) resolveReroutedTarget(ctx context.Context, host string, timeout time.Duration) (netip.Addr, error) {
+	prefix := s.admission.Config.FakePrefix()
+	if s.mapping != nil {
+		resolved, err := resolveViaMapping(ctx, s.mapping.Server, host, prefix, timeout)
+		if err != nil {
+			return netip.Addr{}, fmt.Errorf("解析重定向目标 %s: %w", host, err)
+		}
+		return resolved, nil
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		addr = addr.Unmap()
+		if !addr.Is4() || addr.IsUnspecified() || prefix.Contains(addr) {
+			return netip.Addr{}, fmt.Errorf("重定向目标 %s 不是可直连的 IPv4 地址", host)
+		}
+		return addr, nil
+	}
+	resolveCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	addresses, err := net.DefaultResolver.LookupNetIP(resolveCtx, "ip4", host)
+	if err != nil {
+		return netip.Addr{}, fmt.Errorf("解析重定向目标 %s 失败: %w", host, err)
+	}
+	for _, address := range addresses {
+		address = address.Unmap()
+		if !address.Is4() || address.IsUnspecified() || prefix.Contains(address) {
+			continue
+		}
+		return address, nil
+	}
+	return netip.Addr{}, fmt.Errorf("重定向目标 %s 没有可用的 IPv4 地址", host)
 }
 
 func (s *connSession) upgrade(

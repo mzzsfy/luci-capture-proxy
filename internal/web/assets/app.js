@@ -10,6 +10,7 @@
 		{ name: 'devices', title: '设备' },
 		{ name: 'upstreams', title: '上游与路由' },
 		{ name: 'flows', title: 'Flows' },
+		{ name: 'rewrites', title: '请求修改' },
 		{ name: 'plugins', title: '插件' },
 		{ name: 'diagnose', title: '诊断' },
 		{ name: 'settings', title: '设置' }
@@ -26,6 +27,7 @@
 	var sessionCheckSeq = 0;
 	var authenticated = false;
 	var currentUser = '';
+	var currentView = null;
 	CP.auth.loggingOut = false;
 
 	function setSession(username, csrf) {
@@ -274,6 +276,18 @@
 			runtime.notify('error', (err && err.message) || '页面加载失败');
 	}
 
+	function discardCurrentView() {
+		if (currentView && typeof(currentView.destroy) === 'function')
+			currentView.destroy();
+		currentView = null;
+	}
+
+	function canLeaveCurrentView() {
+		if (!currentView || typeof(currentView.hasUnsavedChanges) !== 'function' || !currentView.hasUnsavedChanges())
+			return true;
+		return window.confirm('当前页面有未保存的修改，确定离开吗？');
+	}
+
 	function showViewError(name, err) {
 		var meta = routeMap[name] || { title: '页面' };
 		var message = (err && err.message) || '未知错误';
@@ -294,6 +308,19 @@
 		if (!authenticated || !viewRoot)
 			return;
 		var name = resolveRouteName();
+		if (currentView && currentView.route !== name) {
+			if (!canLeaveCurrentView()) {
+				var previousHash = '#/' + currentView.route;
+				if (window.history && typeof(window.history.replaceState) === 'function')
+					window.history.replaceState(null, '', previousHash);
+				else
+					window.location.hash = previousHash;
+				return;
+			}
+			discardCurrentView();
+		} else if (currentView) {
+			discardCurrentView();
+		}
 		var definition = CP.views.get(name);
 		var token = navToken = runtime.resetView();
 		document.body.setAttribute('data-route', name);
@@ -309,6 +336,8 @@
 			return;
 		}
 		var instance = Object.create(definition);
+		instance.route = name;
+		currentView = instance;
 		Promise.resolve().then(function() {
 			return instance.load();
 		}).then(function(data) {
@@ -324,6 +353,7 @@
 		}).catch(function(err) {
 			if (token !== navToken || !authenticated)
 				return;
+			discardCurrentView();
 			viewRoot.removeAttribute('aria-busy');
 			reportUnexpectedError(err);
 			showViewError(name, err);
@@ -333,6 +363,7 @@
 	function handleUnauthorized() {
 		if (!authenticated)
 			return;
+		discardCurrentView();
 		clearSession();
 		CP.auth.loggingOut = false;
 		navToken = runtime.resetView();
@@ -342,6 +373,7 @@
 
 	function finishLogout() {
 		CP.auth.loggingOut = false;
+		discardCurrentView();
 		clearSession();
 		navToken = runtime.resetView();
 		viewRoot = null;
@@ -352,6 +384,8 @@
 
 	function handleLogout(ev) {
 		if (CP.auth.loggingOut)
+			return;
+		if (!canLeaveCurrentView())
 			return;
 		CP.auth.loggingOut = true;
 		var button = ev.currentTarget;

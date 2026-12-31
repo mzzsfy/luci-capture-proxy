@@ -91,6 +91,7 @@
 | `plugins.emudhra_guard.default_enabled` | `true` | 选中设备默认执行 eMudhra 平台封禁匹配 |
 | `flows.body_sample_max` | `64 KiB` | flow 请求/响应体采样上限，同时作为每个 flow 的协议内容总数据预算；允许范围不超过 128 KiB |
 | `flows.retention` | `24h` | flows 保留期 |
+| `request_modification.enabled` | `false` | 请求修改总开关；默认规则为空，规则字段与限制见[请求修改](request-rewrite.md) |
 | `mcp.enabled` | `false` | 只读 MCP 端点开关 |
 | `mcp.listen` | `127.0.0.1:8787` | 只读 MCP 的 Streamable HTTP 监听；仅 IPv4 `host:port` |
 | `mcp.token` | 空 | MCP Bearer 令牌；启用时必填、只写不读，长度与字符集由 `internal/config` 的常量约束 |
@@ -133,6 +134,7 @@ nft（仅选中 MAC；IPv4 TCP HTTP/HTTPS、DNS、UDP 443）
 - 每设备透明代理：按监听端口识别设备；读取原始目的地址；分类、MITM、h2、原始直通、上游路由。
 - 上游适配器：直连、HTTP 代理、HTTPS 代理、SOCKS5 代理。
 - 插件装配层：Go build tag 决定编译进 manager 的插件集合；TLS 修复插件按设备启用并在源站 TLS 校验阶段生效，协议内容插件编入后自动观察命中策略的流量。
+- 请求修改：命中策略的 HTTP 请求在 MITM 后、选路上游前按有序规则修改；Host 修改会重新选路，Flow 记录规则结果与原始/转发差异。
 - 策略与配置存储：持久分区；flows 默认放易失分区。
 - CA 服务：根证书、叶子证书缓存、经认证的根证书下载。
 - 后台进程：manager（配置/数据面/RPC）与 guard（看护与清理）。
@@ -277,7 +279,7 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 
 - TLS ALPN 同时提供 `h2` 与 `http/1.1`；客户端支持 h2 时使用 h2，否则使用 HTTP/1.1。
 - 每个 h2 stream 独立作为一个 flow；同一连接内并发流按流处理，受每设备/全局 stream 与队列上限约束。
-- 请求/响应 body 流式转发，支持流控背压、trailers、gRPC、SSE；不整包缓存。编入 `protocol_sse` 时，对匹配的未压缩 `text/event-stream` 响应按事件只读解析；转发字节不变。
+- 请求/响应 body 流式转发，支持流控背压、trailers、gRPC、SSE；不整包缓存。响应按上游可读块增量发送并立即刷新，协议内容解析在客户端写入与刷新之后执行，避免解析拖慢首块或持续流。编入 `protocol_sse` 时，对匹配的未压缩 `text/event-stream` 响应按事件只读解析；转发字节不变。
 - 以 HTTP/1.1 Upgrade 支持 `ws`（明文 HTTP）与 `wss`（TLS）；h2 Extended CONNECT 不在本版范围。
 - h2c（明文 HTTP/2）不在本版范围；服务端仅处理 TLS ALPN 协商出的 h2。
 
@@ -297,9 +299,15 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 ### 8.4 WebSocket（HTTP/1.1）
 
 - 支持 `ws`（明文 HTTP 端口）与 `wss`（TLS 端口），二者都通过 HTTP/1.1 `Upgrade`；带 Upgrade 的请求使用不进入普通池的独占 HTTP/1.1 连接，不复用 h2 连接，即使源站支持 h2；101 后永不归还，随客户端连接关闭。
-- 代理转发 `101 Switching Protocols`；升级完成后在客户端与源站的应用连接之间做双向字节隧道，TLS 或明文 TCP 对等处理，转发字节原样。flow 的 `protocol` 为 `websocket`（握手协议仍为 HTTP/1.1），记录握手头与累计字节；空闲超时使用 `limits.websocket_idle_timeout`，任一方向关闭或到达超时同时结束两侧。
+- 代理转发 `101 Switching Protocols`；升级完成后在客户端与源站的应用连接之间做双向字节隧道，TLS 或明文 TCP 对等处理，转发字节原样。flow 的 `protocol` 为 `websocket`（握手协议仍为 HTTP/1.1），记录握手头与累计字节；空闲超时使用 `limits.websocket_idle_timeout`，任一方向关闭、客户端断开、上下文取消或到达超时同时结束两侧并回收复制协程。非 101 响应走普通 HTTP 流式转发路径。
 - 编入 `protocol_ws` 时，升级完成后解析器只读观察两个方向的帧流，按消息记录协议内容；未编入、`flows.body_sample_max` 为零或没有 flow 记录器时不解析。解析不修改帧或转发字节；协议内容在 flow 结束时写入。
 - h2 Extended CONNECT 不在本版范围（见 1.2）。
+
+### 8.5 流式转发与请求体解析
+
+- HTTP/1.1 与 h2 响应共用同一增量转发路径：每次读取后先写客户端并刷新，再把独立字节副本交给协议内容插件；不等待上游结束、不按完整正文缓存。响应流不设置总时长超时，建连与 TLS 握手仍受 `limits.dial_timeout` 约束；读取、写入或客户端断开触发错误时关闭源站正文并结束该请求。长连接不因空闲被强制结束，结束依赖对端关闭、请求取消、传输错误或 h2 流重置，流控只施加背压。
+- 响应与 WebSocket 隧道使用固定大小的可复用复制缓冲；单个请求的正文样本仍只保留 `flows.body_sample_max` 以内的前缀，没有 flow 记录器时不建立采样包装。协议内容插件的解析流返回独立副本，不能改变转发字节。
+- 请求正文只在消费者确实需要时读取。统一媒体类型策略识别文本、JSON、XML、表单、multipart、二进制、SSE 与未知类型，处理媒体类型和参数大小写、charset、boundary、缺失、重复与格式异常；请求修改显式正文条件仍按原始字节匹配，不能仅凭客户端声明的类型绕过。正文动作对不兼容类型、流式类型、压缩正文、声明 Trailer、字符集不支持的 JSON/表单，以及已知超过 `rewrite.MaxBodyBytes` 的正文直接跳过读取；解析结果按正文版本复用。
 
 ## 9. 自定义上游
 
@@ -421,7 +429,7 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 
 **官方 SSE 插件**
 
-- `protocol_sse`（tag `plugin_protocol_sse`）只匹配 HTTP 响应：`Content-Type` 必须是唯一的 `text/event-stream`（允许媒体类型参数，类型大小写不敏感），`Content-Encoding` 为空或 `identity`；压缩响应不解析。
+- `protocol_sse`（tag `plugin_protocol_sse`）只匹配 HTTP 响应：通过统一媒体类型策略识别唯一的 `text/event-stream`（允许媒体类型参数，类型和参数键大小写不敏感；缺失、重复或格式异常不匹配），`Content-Encoding` 为空或 `identity`；压缩响应不解析。
 - 按事件流规则增量解析任意分块与 CR/LF/CRLF 行结尾，忽略流首 UTF-8 BOM；注释、`retry` 与未知字段忽略；多行 `data` 用换行连接；`event` 缺省为 `message`；`id` 跨事件持久、空 `id` 重置、含 NUL 的 `id` 不更新。每条完整事件输出 `kind=event` 记录，`text=true`，`data` 为连接后的内容，属性包含 `event` 与可选的 `id`；未完成尾部在结束时丢弃。字段与属性值按插件上限截断。
 
 **官方 WebSocket 插件**
@@ -522,6 +530,8 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 - SNI 读取受 `proxy.sni_read_timeout`、`proxy.sni_read_limit` 约束；h2 流、连接、DNS 查询与队列受 `limits.*` 约束。
 - flows 写入有界队列，队列满时采样/丢弃，不反压数据面。
 - h2 复用减少连接数但增加并发流管理；并发流上限、流控与取消必须实现。
+- 请求体读取受 `rewrite.MaxBodyBytes` 上限约束；已知超限或类型不兼容时在读取前跳过，不缓存完整大正文。流式响应与 WebSocket 复制使用固定大小缓冲池，不为每次转发单独分配大缓冲区。
+- Content-Type 解析结果、JSON 基对象、表单值与 JSON 合并补丁在请求修改编译或单次请求内复用，避免每条规则重复反序列化或用字符串复制处理正文。
 
 ## 13. 行为验收（BDD）
 
@@ -673,6 +683,20 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 - When 源站分块发送包含多行 `data`、`event`、`id`、注释和跨块字符的 SSE 事件
 - Then flow 记录每个完整事件，未完成尾部不记录；转发字节不变
 - And `event` 缺省为 `message`，`id` 按事件继承与重置；压缩响应不解析
+
+### 场景：SSE 增量转发与断开
+
+- Given 源站发送首个 SSE 事件后保持连接仍未结束
+- When 客户端读取事件后再读取后续事件
+- Then 首个事件在上游完成前到达客户端，后续事件持续按块刷新，转发字节不变
+- And 客户端断开后源站请求上下文取消，上游连接与请求资源释放，活跃连接归零
+
+### 场景：请求正文按 Content-Type 按需读取
+
+- Given 命中策略的请求带正文，正文动作需要 JSON、表单或文本替换
+- When 请求类型为二进制、multipart、流式类型、缺失、重复、格式异常、非 UTF-8 结构化类型，或已知正文超过修改上限
+- Then 规则跳过且不读取正文，原始请求按原字节转发；空正文缺失类型时允许创建默认 JSON 或表单
+- And 显式正文条件仍按原始字节读取匹配；同一请求内后续规则复用已加载正文与解析结果
 
 ### 场景：协议内容预算与插件隔离
 
@@ -943,6 +967,7 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 - flow 错误摘要写入时按 `flow.MaxErrorBytes` 截断；`get_flow` 的其余文本字段受请求读取上限、SNI 上限与配置上限约束。
 - 捕获排除项在 Start/Apply 时推导，并由 reaper 周期重读接口；运行期接口变化后先成功刷新 nft 再替换运行时排除项，接口读取失败保留上一次成功排除项并限频 warning。
 - 配置应用在释放 Catalog 锁前发布新运行时状态，避免 DNS 在锁释放后读到新 revision 配旧快照；调整端口基址需先关闭冲突的旧监听器，成功前旧 nft 仍指向旧端口，设备连接可能短暂中断，绑定或 nft 失败会恢复旧监听器。
+- 请求修改位于 MITM 解密后与选路上游之前，新增 `request_modification` 配置、`internal/rewrite` 执行器与 `preview_request_rules` 只读预览；仅修改策略命中的 HTTP/1.1/HTTP/2 请求，WebSocket 握手、响应与压缩负载不改写。Host 动作保留端口、按新 Host 重算路由，直连重定位仅 IPv4；规则与限制见[请求修改](request-rewrite.md)。
 - DNS TCP 连接上限按设备独立计数，不设 manager 级全局上限；最大设备数与每设备上限相乘可超过 init 脚本的 nofile 配置。
 - 未声明 Trailer 的 HTTP/1.1 与 h2 请求 trailer 仍可能丢失（库行为）；显式声明 Trailer 的请求已支持复制。
 

@@ -48,7 +48,7 @@ func TestUpstreamTransport_H2Negotiation(t *testing.T) {
 			t.Cleanup(func() {
 				session.closeIdleConnections()
 			})
-			entry := session.transportFor(config.RouteDecision{}, testPolicyHost, int(origin.Port()))
+			entry := session.transportFor(config.RouteDecision{}, testPolicyHost, int(origin.Port()), false)
 			request := newTestRequest(t, http.MethodGet, "https://"+testPolicyHost+"/upstream", "", nil)
 			response, err := entry.transport.RoundTrip(request)
 			if err != nil {

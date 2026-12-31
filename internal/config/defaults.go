@@ -1,6 +1,10 @@
 package config
 
-import "time"
+import (
+	"time"
+
+	"github.com/mzzsfy/luci-capture-proxy/internal/rewrite"
+)
 
 const (
 	defaultLANInterface    = "br-lan"
@@ -64,6 +68,9 @@ func Default() Config {
 		Devices:   []Device{},
 		Upstreams: []Upstream{},
 		Routes:    []Route{},
+		RequestModification: rewrite.RequestModification{
+			Rules: []rewrite.RequestRule{},
+		},
 		RouteDefaults: RouteDefault{
 			FallbackDirect: false,
 			Priority:       0,

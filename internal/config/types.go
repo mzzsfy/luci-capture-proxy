@@ -3,6 +3,8 @@ package config
 import (
 	"encoding/json"
 	"time"
+
+	"github.com/mzzsfy/luci-capture-proxy/internal/rewrite"
 )
 
 const (
@@ -34,21 +36,23 @@ func (d *Duration) UnmarshalJSON(data []byte) error {
 }
 
 type Config struct {
-	SchemaVersion  int          `json:"schema_version"`
-	Revision       uint64       `json:"revision"`
-	CaptureEnabled bool         `json:"capture_enabled"`
-	Network        Network      `json:"network"`
-	DNS            DNS          `json:"dns"`
-	Proxy          Proxy        `json:"proxy"`
-	Devices        []Device     `json:"devices"`
-	Upstreams      []Upstream   `json:"upstreams"`
-	Routes         []Route      `json:"routes"`
-	RouteDefaults  RouteDefault `json:"route_defaults"`
-	Plugins        Plugins      `json:"plugins"`
-	Flows          Flows        `json:"flows"`
-	Limits         Limits       `json:"limits"`
-	MCP            MCP          `json:"mcp"`
-	Web            Web          `json:"web"`
+	SchemaVersion  int        `json:"schema_version"`
+	Revision       uint64     `json:"revision"`
+	CaptureEnabled bool       `json:"capture_enabled"`
+	Network        Network    `json:"network"`
+	DNS            DNS        `json:"dns"`
+	Proxy          Proxy      `json:"proxy"`
+	Devices        []Device   `json:"devices"`
+	Upstreams      []Upstream `json:"upstreams"`
+	Routes         []Route    `json:"routes"`
+	// RequestModification 在命中设备策略的 HTTP 请求上按顺序执行。
+	RequestModification rewrite.RequestModification `json:"request_modification"`
+	RouteDefaults       RouteDefault                `json:"route_defaults"`
+	Plugins             Plugins                     `json:"plugins"`
+	Flows               Flows                       `json:"flows"`
+	Limits              Limits                      `json:"limits"`
+	MCP                 MCP                         `json:"mcp"`
+	Web                 Web                         `json:"web"`
 }
 
 type Network struct {
@@ -172,6 +176,7 @@ func (c Config) Clone() Config {
 		out.Devices[i] = cloneDevice(device)
 	}
 	out.Upstreams = append([]Upstream(nil), c.Upstreams...)
+	out.RequestModification = c.RequestModification.Clone()
 	out.Routes = make([]Route, len(c.Routes))
 	for i, route := range c.Routes {
 		out.Routes[i] = route

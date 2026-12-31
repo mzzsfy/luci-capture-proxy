@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/mzzsfy/luci-capture-proxy/internal/domain"
+	"github.com/mzzsfy/luci-capture-proxy/internal/rewrite"
 )
 
 var identifierPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
@@ -119,6 +120,9 @@ func (c *Config) Normalize() error {
 			return fmt.Errorf("路由 %s: %w", route.ID, err)
 		}
 		route.Pattern = pattern.String()
+	}
+	if err := rewrite.Normalize(&c.RequestModification); err != nil {
+		return err
 	}
 	return nil
 }
