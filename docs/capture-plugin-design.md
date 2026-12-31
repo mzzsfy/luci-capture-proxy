@@ -934,7 +934,7 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 - 心跳周期写入失败时 manager 通过致命通道上报，命令行入口随即停止并清理；guard 仍只按心跳新鲜度清理，不以 `ManagerPID` 存活作为前置条件，避免心跳停摆后无法清理。
 - 配置应用在 fake 映射事务持有 Catalog 锁期间执行 nft 应用；最坏情况下约在 nft 操作超时时间内阻塞该设备的 DNS 映射查询与租约更新，当前未解耦。
 - 仓库测试入口为 `scripts/test.sh`，默认带四个官方 build tags；`GO_TAGS="" sh scripts/test.sh` 覆盖无插件构建。
-- MCP 使用官方 Go SDK，版本固定在仍支持 Go 1.23 的 v1.3.1；采用无状态 Streamable HTTP 与 JSON 响应，不自行实现协议。
+- MCP 使用官方 Go SDK，当前升级至修复已知漏洞的 v1.4.1，配合 Go 1.27.5 工具链；采用无状态 Streamable HTTP 与 JSON 响应，不自行实现协议。
 - MCP 监听在 manager 启动时按配置创建；启用状态与监听地址变化需要重启。令牌轮换和关闭通过访问快照立即生效，`status.mcp` 报告实际监听、最近错误与 `restart_required`。MCP 绑定失败只影响 MCP。
 - MCP 提供只读 `flows`、`status`、`devices`、`clients`、`plugins`、`diagnose` 六个工具；`flows` 的 list/get/stats 分别复用 `Manager.ListFlows`/`Manager.GetFlow`/`Manager.FlowStats`，其他工具复用 `Manager.Status`、`Manager.ListClients` 与 `Manager.Diagnose`。正文与协议内容只返回可读文本，压缩或二进制仅报告元数据，不输出 base64；`body_bytes` 对请求、响应各一份预算，对协议内容全部记录合计一份预算；默认预算与列表默认值由 `internal/mcp` 常量约束。
 - MCP 令牌只写不读，请求鉴权失败统一 401；单个令牌可读全部保留 flow，不按设备或域名分权，端点不提供 TLS。

@@ -76,7 +76,7 @@ opkg remove luci-capture-proxy
 
 ## 构建与测试
 
-需要 Go 1.23 或更高版本。`go.mod` 使用 Go 1.23.0。IPK 脚本需要 Linux 或 Git Bash 下的 GNU tar、GNU sort、gzip、sha256sum/shasum，并可访问 Go 模块缓存。
+需要 Go 1.27.5 或更高版本。`go.mod` 使用 Go 1.27.5。Go 1.28 尚未发布，因此当前以官方最新稳定版 1.27.5 作为升级目标；1.28 发布后需再验证并更新工具链与文档。IPK 脚本需要 Linux 或 Git Bash 下的 GNU tar、GNU sort、gzip、sha256sum/shasum，并可访问 Go 模块缓存。
 
 ```sh
 sh scripts/test.sh
