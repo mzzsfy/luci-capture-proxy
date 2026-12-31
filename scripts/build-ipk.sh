@@ -134,10 +134,11 @@ assert_mode "$CONTROL_LIST" ./control -rw-r--r--
 assert_mode "$CONTROL_LIST" ./postinst -rwxr-xr-x
 assert_mode "$CONTROL_LIST" ./prerm -rwxr-xr-x
 
+IPK_NAME=${IPK_PATH##*/}
 if command -v sha256sum >/dev/null 2>&1; then
-	sha256sum "$IPK_PATH" > "$IPK_PATH.sha256"
+	(cd "$ROOT_DIR/dist" && sha256sum "$IPK_NAME" > "$IPK_NAME.sha256")
 else
-	shasum -a 256 "$IPK_PATH" > "$IPK_PATH.sha256"
+	(cd "$ROOT_DIR/dist" && shasum -a 256 "$IPK_NAME" > "$IPK_NAME.sha256")
 fi
 
 echo "生成：$IPK_PATH"
