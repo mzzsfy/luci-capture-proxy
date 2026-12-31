@@ -2626,7 +2626,9 @@ await test('FLOW-02/04 本页统计区分失败与无状态，导出的汇总不
 	assert.deepEqual(report, { count: 20, failed: 3, request_bytes: 200, response_bytes: 400,
 		mean_ms: 10.5, p95_ms: 19, statuses: { '2xx': 17, '4xx': 1, '5xx': 1, none: 1 } });
 	assert.equal(env.fetchCalls.length, 0);
-	assert.equal(findButtonByText(flowPage([]).root, '导出本页统计'), null);
+	const emptyRoot = flowPage([]).root;
+	assert.equal(findButtonByText(emptyRoot, '导出本页统计').hidden, true, '空页不提供可用的本页导出');
+	assert.equal(emptyRoot.querySelectorAll('.cp-flow-detail').length, 0);
 });
 
 await test('FLOW-02 非标准状态码单列，不误计为无状态码或失败', function() {
@@ -2647,7 +2649,8 @@ await test('FLOW-03 JSON 样本可切换原文且不丢精度、重复键、字�
 	const raw = String.raw` {"id":9007199254740993,"id":1.00,"v":["<em>hi</em>","a,\"b"]} `;
 	const { env, view } = flowPage([]);
 	view.showDetail({ ...makeLightFlow('example'), response_body_sample: Buffer.from(raw).toString('base64') }, {});
-	const body = env.document.body;
+	view.setDetailTab('response', false);
+	const body = view.detailHost;
 	const button = findButtonByText(body, '格式化 JSON');
 	assert.ok(button);
 	click(button);
@@ -2663,8 +2666,9 @@ await test('FLOW-03 残缺或嵌套过深的 JSON 不提供格式化，不影响
 	const { env, view } = flowPage([]);
 	for (const raw of [ '{"value":', '['.repeat(100) + ']'.repeat(100) ]) {
 		view.showDetail({ ...makeLightFlow('example'), request_body_sample: Buffer.from(raw).toString('base64') }, {});
-		assert.equal(findButtonByText(env.document.body, '格式化 JSON'), null);
-		assert.ok(textOf(env.document.body).includes(raw));
+		view.setDetailTab('request', false);
+		assert.equal(findButtonByText(view.detailHost, '格式化 JSON'), null);
+		assert.ok(textOf(view.detailHost).includes(raw));
 	}
 });
 
@@ -3311,9 +3315,10 @@ function comparePage(flows, handlers) {
 			}
 		}, handlers || {}))
 	});
-	const root = makeView(env, 'flows').render({ status: {}, config: {}, flows: listed });
+	const view = makeView(env, 'flows');
+	const root = view.render({ status: {}, config: {}, flows: listed });
 	env.document.body.appendChild(root);
-	return { env, root };
+	return { env, root, view };
 }
 
 function compareBoxes(root) {
@@ -3497,14 +3502,61 @@ for (const later of [ '详情', '对比', '清空确认' ]) {
 		await settle();
 		click(later === '清空确认' ? findButtonByText(root, '清空全部 Flows') : later === '详情' ? detail : compare);
 		await settle();
-		const title = env.document.querySelector('.cp-modal-title');
-		assert.equal(textOf(title), { '详情': 'Flow 详情', '对比': '请求对比', '清空确认': '清空 Flows' }[later]);
+		let title = null;
+		if (later === '详情') {
+			const panel = root.querySelector('.cp-flow-inspector');
+			assert.equal(panel.hidden, false, '详情应在列表旁内联展示');
+			assert.match(textOf(panel), /Flow 详情/);
+			assert.match(textOf(panel), /example\.com/);
+			assert.equal(env.document.querySelector('.cp-modal-title'), null);
+		} else {
+			title = env.document.querySelector('.cp-modal-title');
+			assert.equal(textOf(title), { '对比': '请求对比', '清空确认': '清空 Flows' }[later]);
+		}
 		finish();
 		await settle();
-		assert.equal(textOf(env.document.querySelector('.cp-modal-title')), textOf(title));
+		if (later === '详情') {
+			assert.equal(env.document.querySelector('.cp-modal-title'), null);
+			assert.equal(root.querySelector('.cp-flow-inspector').hidden, false);
+			assert.match(textOf(root.querySelector('.cp-flow-inspector')), /Flow 详情/);
+		} else {
+			assert.equal(textOf(env.document.querySelector('.cp-modal-title')), textOf(title));
+		}
+		if (later === '对比') {
+			const inspector = root.querySelector('.cp-flow-inspector');
+			assert.equal(inspector.hidden, false);
+			assert.equal(textOf(inspector).includes('正在读取详情'), false,
+				'详情响应到达后不应让检查器卡在加载态');
+		}
 		assert.equal(rpcCalls(env, 'clear_flows').length, 0);
 	});
 }
+
+await test('详情读取在途时打开清空确认，详情到达后不残留加载态', async function() {
+	let finish;
+	const gate = new Promise(resolve => { finish = resolve; });
+	const flow = makeLightFlow('detail-clear');
+	const { env, root, view } = comparePage([ flow ], {
+		get_flow: async () => {
+			await gate;
+			return { result: { flow } };
+		},
+		get_flow_content: () => ({ result: { protocol_content: [] } })
+	});
+	click(findDetailButtons(root)[0]);
+	await settle();
+	assert.ok(textOf(view.detailHost).includes('正在读取详情'));
+	click(findButtonByText(root, '清空全部 Flows'));
+	await settle();
+	assert.equal(textOf(env.document.querySelector('.cp-modal-title')), '清空 Flows');
+	finish();
+	await settle(3);
+	assert.equal(textOf(env.document.querySelector('.cp-modal-title')), '清空 Flows');
+	assert.equal(view.detailHost.hidden, false);
+	assert.equal(textOf(view.detailHost).includes('正在读取详情'), false,
+		'详情响应到达后不应让检查器卡在加载态');
+	assert.match(textOf(view.detailHost), /Flow 详情/);
+});
 
 await test('FLOW-08 清空成功但重读失败时不恢复旧行、导出、选择及快照，可重新查询', async function() {
 	let attempts = 0;
@@ -3519,7 +3571,9 @@ await test('FLOW-08 清空成功但重读失败时不恢复旧行、导出、选
 	checkCompare(root, 'old');
 	await pressFlow(root, '清空全部 Flows');
 	assert.equal(compareBoxes(root).length, 0);
-	assert.ok(!root.querySelector('.cp-flow-download') && !root.querySelector('.cp-flow-detail'));
+	assert.equal(findDetailButtons(root).length, 0, '清空后不应保留详情按钮');
+	assert.equal(root.querySelector('.cp-flow-download').hidden, true, '清空后隐藏本页导出');
+	assert.equal(root.querySelector('.cp-flow-table'), null, '清空后不保留旧记录表');
 	assert.doesNotMatch(textOf(root), /777/);
 	assert.equal(notices.filter(n => n.message.includes('重新读取失败')).length, 1);
 	await pressFlow(root, '查询');
@@ -3682,7 +3736,7 @@ for (const name of [ '直连', 'direct' ]) {
 }
 
 for (const compare of [true, false]) {
-	await test(`FLOW-09 ${compare ? '对比' : '详情'}异步禁用触发器后关闭仍能归焦`, async function() {
+	await test(`FLOW-09 ${compare ? '对比' : '详情'}关闭后仍能归焦到触发按钮`, async function() {
 		const { root, env } = comparePage([makeLightFlow('a'), makeLightFlow('b')], { get_flow_content: () => ({ result: {} }) });
 		checkCompare(root, 'a'); checkCompare(root, 'b');
 		const trigger = compare ? findButtonByText(root, '对比所选（2/2）') : root.querySelector('.cp-flow-detail');
@@ -3690,9 +3744,18 @@ for (const compare of [true, false]) {
 		click(trigger);
 		if (trigger.disabled) env.document.body.focus();
 		await settle();
-		assert.ok(env.document.querySelector('.cp-modal-body'));
-		dispatchDocument(env.document, 'keydown', { key: 'Escape' });
-		env.timers.runAll();
+		if (compare) {
+			assert.ok(env.document.querySelector('.cp-modal-body'));
+			dispatchDocument(env.document, 'keydown', { key: 'Escape' });
+			env.timers.runAll();
+		} else {
+			assert.equal(root.querySelector('.cp-flow-inspector').hidden, false);
+			assert.equal(trigger.disabled, false, '加载详情不应禁用触发按钮');
+			assert.equal(env.document.activeElement, trigger, '详情加载期间焦点应留在触发按钮');
+			dispatchDocument(env.document, 'keydown', { key: 'Escape' });
+			await settle();
+			assert.equal(root.querySelector('.cp-flow-inspector').hidden, true);
+		}
 		assert.ok(env.document.activeElement === trigger);
 	});
 }
@@ -4044,6 +4107,7 @@ await test('FLOW-09 自动刷新保留当前页已选请求并恢复表格位置
 	const table = root.querySelector('.cp-table-scroll.cp-flow-table');
 	assert.ok(table);
 	table.scrollLeft = 180;
+	table.scrollTop = 260;
 	click(findButtonByText(root, '自动刷新'));
 	env.timers.runNext();
 	await settle(3);
@@ -4053,6 +4117,7 @@ await test('FLOW-09 自动刷新保留当前页已选请求并恢复表格位置
 	assert.equal(compareBox(root, 'keep-c').checked, false);
 	assert.equal(findButtonByText(root, '对比所选（2/2）').disabled, false);
 	assert.equal(root.querySelector('.cp-table-scroll.cp-flow-table').scrollLeft, 180);
+	assert.equal(root.querySelector('.cp-table-scroll.cp-flow-table').scrollTop, 260);
 	click(findButtonByText(root, '暂停刷新'));
 });
 
@@ -4134,26 +4199,34 @@ await test('Flow 详情请求在途去重并在 get_flow 成功后展示正文',
 	const modals = stubModal(env, null);
 	view.store = { status: {}, config: { devices: [], upstreams: [] }, revision: 1 };
 	view.state = { filters: filterState(), offset: 0, flows: [ light ], lastCount: 1 };
+	view.root = env.CP.dom.el('div');
+	view.draw();
 	const first = view.loadDetail('flow-light-1');
 	const second = view.loadDetail('flow-light-1');
 	await settle(2);
 	assert.equal(detailCalls, 1, '在途详情请求应去重');
 	assert.equal(contentCalls, 1, '协议内容也应只请求一次');
 	await second;
-	assert.equal(modals.length, 0, '详情未返回前不应弹窗');
+	assert.equal(modals.length, 0, '详情不使用模态弹窗');
+	assert.equal(view.detailHost.hidden, false, '详情读取中应展示检查器');
+	assert.match(textOf(view.detailHost), /正在读取详情/);
 	resolveDetail({ result: { flow: full } });
 	await first;
 	assert.equal(detailCalls, 1);
-	assert.equal(modals.length, 1);
-	assert.equal(modals[0].title, 'Flow 详情');
-	const dialogText = textOf(modals[0].content);
-	assert.ok(dialogText.indexOf('X-Test: abc') >= 0);
-	assert.ok(dialogText.indexOf('hello detail') >= 0);
-	assert.ok(dialogText.indexOf('response body') >= 0);
-	assert.ok(dialogText.indexOf('flow-light-1') >= 0);
+	assert.equal(modals.length, 0);
+	assert.equal(view.detailHost.hidden, false);
+	assert.equal(view.detailPanels.overview.hidden, false, '默认展示概览');
+	assert.equal(view.detailPanels.request.hidden, true);
+	assert.ok(textOf(view.detailPanels.overview).indexOf('flow-light-1') >= 0);
+	view.setDetailTab('request', false);
+	assert.equal(view.detailPanels.request.hidden, false);
+	assert.ok(textOf(view.detailPanels.request).indexOf('X-Test: abc') >= 0);
+	assert.ok(textOf(view.detailPanels.request).indexOf('hello detail') >= 0);
+	view.setDetailTab('response', false);
+	assert.ok(textOf(view.detailPanels.response).indexOf('response body') >= 0);
 });
 
-await test('Flow 详情 get_flow 失败提示错误且不打开弹窗，可再次点击', async function() {
+await test('Flow 详情 get_flow 失败在检查器内提示错误且可重试', async function() {
 	const light = makeLightFlow('flow-light-1');
 	const env = createViewEnv({
 		view: 'flows',
@@ -4179,13 +4252,18 @@ await test('Flow 详情 get_flow 失败提示错误且不打开弹窗，可再�
 	await settle(3);
 	assert.equal(rpcCalls(env, 'get_flow').length, 1);
 	assert.equal(modals.length, 0);
+	assert.equal(view.detailHost.hidden, false);
+	assert.match(textOf(view.detailHost), /读取详情失败：flow 不存在/);
 	assert.ok(notifications.some(function(n) {
 		return n.type === 'error' && n.message.indexOf('flow 不存在') >= 0;
 	}));
 	assert.equal(button.disabled, false, '失败后按钮应恢复可用');
-	click(button);
+	assert.ok(view.detailRetryButton, '检查器应提供重试入口');
+	assert.equal(view.detailRetryButton.disabled, false);
+	click(view.detailRetryButton);
 	await settle(3);
 	assert.equal(rpcCalls(env, 'get_flow').length, 2, '失败后应可重新请求');
+	assert.equal(view.detailHost.hidden, false);
 });
 
 await test('Flow 详情通过 get_flow_content 展示协议内容、方向与截断', async function() {
@@ -4239,8 +4317,13 @@ await test('Flow 详情通过 get_flow_content 展示协议内容、方向与截
 	view.draw();
 	click(findDetailButtons(view.root)[0]);
 	await settle(3);
-	assert.equal(modals.length, 1);
-	const text = textOf(modals[0].content);
+	assert.equal(modals.length, 0);
+	assert.equal(view.detailHost.hidden, false);
+	const protocolTab = view.detailTabButtons.protocol;
+	assert.ok(protocolTab, '应提供协议内容标签页');
+	assert.match(textOf(protocolTab), /协议内容（3）/);
+	click(protocolTab);
+	const text = textOf(view.detailPanels.protocol);
 	assert.ok(text.indexOf('SSE 事件解析') >= 0);
 	assert.ok(text.indexOf('源站→客户端') >= 0);
 	assert.ok(text.indexOf('客户端→源站') >= 0);
@@ -4279,10 +4362,12 @@ await test('协议内容读取失败仍展示 Flow 详情并提示原因', async
 	view.draw();
 	click(findDetailButtons(view.root)[0]);
 	await settle(3);
-	assert.equal(modals.length, 1);
-	const text = textOf(modals[0].content);
+	assert.equal(modals.length, 0);
+	assert.equal(view.detailHost.hidden, false);
+	click(view.detailTabButtons.protocol);
+	const text = textOf(view.detailPanels.protocol);
 	assert.ok(text.indexOf('读取协议内容失败：协议内容暂不可用') >= 0);
-	assert.ok(text.indexOf('example.com') >= 0);
+	assert.ok(textOf(view.detailPanels.overview).indexOf('example.com') >= 0);
 });
 
 await test('协议内容为空但已截断仍提示内容不完整', async function() {
@@ -4310,9 +4395,294 @@ await test('协议内容为空但已截断仍提示内容不完整', async funct
 	view.draw();
 	click(findDetailButtons(view.root)[0]);
 	await settle(3);
-	assert.equal(modals.length, 1);
-	const text = textOf(modals[0].content);
+	assert.equal(modals.length, 0);
+	assert.equal(view.detailHost.hidden, false);
+	click(view.detailTabButtons.protocol);
+	const text = textOf(view.detailPanels.protocol);
 	assert.ok(text.indexOf('协议内容不完整：可能因采样预算、记录上限或插件异常被省略') >= 0);
+});
+
+await test('Flows 工作区用高密度记录表与内联检查器组织，并显示捕获状态', function() {
+	const { view, root } = flowPage([ makeLightFlow('layout') ]);
+	assert.ok(root.classList.contains('cp-flows-page'));
+	assert.ok(root.querySelector('.cp-flow-workspace'));
+	assert.ok(root.querySelector('.cp-flow-list-pane'));
+	assert.equal(root.querySelector('.cp-flow-inspector').hidden, true);
+	assert.equal(root.querySelector('.cp-flow-primary'), null);
+	assert.deepEqual(
+		Array.from(root.querySelector('.cp-flow-table-grid').querySelector('thead').querySelectorAll('th')).map(th => textOf(th).trim()),
+		[ '对比', '请求', '状态', '时间', '耗时', '大小', '上游', '操作' ]
+	);
+	assert.equal(root.querySelector('.cp-flow-table').getAttribute('role'), 'region');
+	view.store.status = { capture_enabled: false };
+	view.updateCaptureStatus();
+	assert.match(textOf(root.querySelector('.cp-flows-head')), /数据面捕获已关闭/);
+	view.store.status = { capture_enabled: true };
+	view.updateCaptureStatus();
+	assert.match(textOf(root.querySelector('.cp-flows-head')), /数据面捕获已开启/);
+});
+
+await test('Flows 矮视口回退到页面滚动，避免记录表被挤压', function() {
+	const css = read('internal/web/assets/app.css');
+	const start = css.indexOf('@media (max-height: 600px)');
+	assert.ok(start >= 0, '应提供矮视口的页面滚动回退');
+	const block = css.slice(start, css.indexOf('@media (pointer: coarse)', start));
+	assert.match(block, /body\[data-route="flows"\] \.cp-shell\s*\{[^}]*height: auto;[^}]*overflow: visible;/);
+	assert.match(block, /\.cp-flow-table\.cp-table-scroll\s*\{[^}]*max-height: 62vh;/);
+});
+
+await test('Flows 行点击打开内联详情，勾选与按钮不误触发', async function() {
+	const flow = {
+		...makeLightFlow('row-open'),
+		request_headers: { 'X-Row': [ 'alpha' ] }
+	};
+	const { env, root, view } = comparePage([ flow ], {
+		get_flow_content: () => ({ result: { protocol_content: [] } })
+	});
+	const row = root.querySelector('.cp-flow-row');
+	const checkbox = row.querySelector('.cp-compare-select');
+	const detailButton = row.querySelector('.cp-flow-detail');
+	dispatch(row, 'click', { target: checkbox });
+	dispatch(row, 'click', { target: detailButton });
+	await settle(2);
+	assert.equal(view.detail, null, '勾选或点击详情按钮不应同时触发行点击');
+	assert.equal(rpcCalls(env, 'get_flow').length, 0);
+	dispatch(row, 'click', { target: row.querySelector('.cp-flow-path') });
+	await settle(3);
+	assert.equal(view.detail?.id, 'row-open');
+	assert.equal(view.detailHost.hidden, false);
+	assert.ok(row.classList.contains('cp-flow-row-active'));
+	assert.equal(rpcCalls(env, 'get_flow').length, 1);
+	dispatch(row, 'click', { target: row.querySelector('.cp-flow-path') });
+	click(detailButton);
+	await settle(2);
+	assert.equal(rpcCalls(env, 'get_flow').length, 1, '已加载的同一条详情不应重复请求');
+});
+
+await test('Flows 详情标签页默认概览，可用键盘切换并保持单一面板', async function() {
+	const flow = {
+		...makeLightFlow('tab-flow'),
+		request_headers: { 'X-Test': [ 'abc' ] },
+		response_headers: { 'Content-Type': [ 'text/plain' ] },
+		request_body_sample: Buffer.from('request body').toString('base64'),
+		response_body_sample: Buffer.from('response body').toString('base64')
+	};
+	const { env, root, view } = comparePage([ flow ], {
+		get_flow_content: () => ({
+			result: {
+				protocol_content: [ {
+					plugin: 'protocol_ws', direction: 'client_to_server', kind: 'text', text: true,
+					data: Buffer.from('hello').toString('base64'), data_bytes: 5
+				} ],
+				protocol_content_truncated: false
+			}
+		})
+	});
+	click(findDetailButtons(root)[0]);
+	await settle(3);
+	const tabs = view.detailTabButtons;
+	assert.deepEqual(Object.keys(tabs), [ 'overview', 'request', 'response', 'protocol' ]);
+	assert.equal(view.detailHost.querySelectorAll('[role="tab"]').length, 4);
+	assert.equal(view.detailHost.querySelectorAll('[role="tabpanel"]').length, 4);
+	assert.equal(view.detail.tab, 'overview');
+	assert.equal(tabs.overview.getAttribute('aria-selected'), 'true');
+	assert.equal(view.detailPanels.overview.hidden, false);
+	assert.equal(view.detailPanels.request.hidden, true);
+	assert.equal(tabs.overview.getAttribute('aria-controls'), view.detailPanels.overview.id);
+	assert.match(textOf(tabs.protocol), /协议内容（1）/);
+	click(tabs.request);
+	assert.equal(tabs.request.getAttribute('aria-selected'), 'true');
+	assert.equal(view.detailPanels.request.hidden, false);
+	assert.equal(view.detailPanels.overview.hidden, true);
+	tabs.request.focus();
+	const tablist = view.detailHost.querySelector('[role="tablist"]');
+	dispatch(tablist, 'keydown', { key: 'ArrowRight' });
+	assert.equal(view.detail.tab, 'response');
+	assert.equal(env.document.activeElement, tabs.response);
+	assert.equal(tabs.request.getAttribute('tabindex'), '-1');
+	assert.equal(tabs.response.getAttribute('tabindex'), '0');
+	dispatch(tablist, 'keydown', { key: 'End' });
+	assert.equal(view.detail.tab, 'protocol');
+	assert.equal(view.detailPanels.protocol.hidden, false);
+	dispatch(tablist, 'keydown', { key: 'Home' });
+	assert.equal(view.detail.tab, 'overview');
+	dispatch(tablist, 'keydown', { key: 'ArrowLeft' });
+	assert.equal(view.detail.tab, 'protocol', '左右方向键应在标签间循环');
+});
+
+await test('Flows 详情复制按钮复制请求头与正文样本并反馈', async function() {
+	const flow = {
+		...makeLightFlow('copy-flow'),
+		request_headers: { 'X-Test': [ 'alpha' ], 'Content-Type': [ 'text/plain' ] },
+		response_headers: { 'X-Resp': [ 'beta' ] },
+		request_body_sample: Buffer.from('copy me').toString('base64')
+	};
+	const { env, root, view } = comparePage([ flow ], {
+		get_flow_content: () => ({ result: { protocol_content: [] } })
+	});
+	const writes = [];
+	env.window.navigator = {
+		clipboard: {
+			writeText: function(text) {
+				writes.push(text);
+				return Promise.resolve();
+			}
+		}
+	};
+	const notifications = recordNotifications(env);
+	click(findDetailButtons(root)[0]);
+	await settle(3);
+	click(view.detailTabButtons.request);
+	const headerCopy = view.detailHost.querySelector('[aria-label="复制请求头"]');
+	const bodyCopy = view.detailHost.querySelector('[aria-label="复制请求正文样本原文"]');
+	assert.ok(headerCopy);
+	assert.ok(bodyCopy);
+	click(headerCopy);
+	await settle();
+	click(bodyCopy);
+	await settle();
+	assert.match(writes[0], /X-Test: alpha/);
+	assert.match(writes[0], /Content-Type: text\/plain/);
+	assert.equal(writes[1], 'copy me');
+	assert.ok(notifications.some(n => n.type === 'success' && n.message.includes('已复制请求头')));
+	assert.ok(notifications.some(n => n.type === 'success' && n.message.includes('已复制请求正文样本')));
+	click(view.detailTabButtons.response);
+	assert.ok(view.detailHost.querySelector('[aria-label="复制响应头"]'));
+	assert.equal(view.detailHost.querySelector('[aria-label="复制响应正文样本原文"]'), null,
+		'无采样时不提供正文复制按钮');
+});
+
+await test('Flows 窄屏详情占满页面，关闭后回焦并恢复滚动位置', async function() {
+	const { env, root, view } = comparePage([ makeLightFlow('narrow') ], {
+		get_flow_content: () => ({ result: { protocol_content: [] } })
+	});
+	env.window.matchMedia = () => ({ matches: true });
+	env.window.scrollY = 480;
+	const scrolls = [];
+	env.window.scrollTo = (x, y) => { scrolls.push([ x, y ]); };
+	const trigger = findDetailButtons(root)[0];
+	click(trigger);
+	await settle(3);
+	assert.equal(view.detailHost.hidden, false);
+	assert.ok(view.detailHost.contains(env.document.activeElement), '窄屏应将焦点移入详情');
+	assert.equal(env.document.activeElement, view.closeButton);
+	assert.deepEqual(scrolls.at(-1), [ 0, 0 ]);
+	click(view.closeButton);
+	await settle();
+	assert.equal(view.detailHost.hidden, true);
+	assert.equal(env.document.activeElement, trigger, '关闭后焦点回到原详情按钮');
+	assert.deepEqual(scrolls.at(-1), [ 0, 480 ]);
+});
+
+await test('Flows 详情 Esc 在空白焦点下关闭且不抢占筛选输入', async function() {
+	const { env, root, view } = comparePage([ makeLightFlow('escape-flow') ], {
+		get_flow_content: () => ({ result: { protocol_content: [] } })
+	});
+	click(findDetailButtons(root)[0]);
+	await settle(3);
+	const keyword = root.querySelector('[name="keyword"]');
+	keyword.focus();
+	dispatchDocument(env.document, 'keydown', { key: 'Escape' });
+	assert.equal(view.detail?.id, 'escape-flow', '筛选输入框中的 Esc 不应关闭详情');
+	assert.equal(view.detailHost.hidden, false);
+	env.document.body.focus();
+	dispatchDocument(env.document, 'keydown', { key: 'Escape' });
+	assert.equal(view.detailHost.hidden, true, '焦点不在筛选区时 Esc 应关闭详情');
+	assert.equal(env.document.activeElement, findDetailButtons(root)[0]);
+});
+
+await test('Flows 查询结果移除当前详情时关闭检查器并清除行标记', async function() {
+	const first = makeLightFlow('row-a');
+	const second = makeLightFlow('row-b');
+	const { env, root, view } = comparePage([ first, second ], {
+		list_flows: () => ({ result: { flows: [ second ] } }),
+		get_flow_content: () => ({ result: { protocol_content: [] } })
+	});
+	click(findDetailButtons(root)[0]);
+	await settle(3);
+	assert.equal(view.detail?.id, 'row-a');
+	assert.ok(root.querySelector('.cp-flow-row-active'));
+	click(findButtonByText(root, '查询'));
+	await settle(3);
+	assert.equal(view.detail, null);
+	assert.equal(view.detailHost.hidden, true);
+	assert.equal(root.querySelector('.cp-flow-row-active'), null);
+	assert.equal(root.querySelector('.cp-flow-row[data-flow-id="row-a"]'), null);
+});
+
+await test('FLOW-06 自动刷新发现新记录时高亮且保留筛选草稿', async function() {
+	const old = makeLightFlow('old');
+	const fresh = makeLightFlow('fresh');
+	const { env, root } = flowPage([ old ], () => ({ result: { flows: [ fresh, old ] } }));
+	env.document.body.appendChild(root);
+	const draft = root.querySelector('[name="keyword"]');
+	draft.value = '尚未提交';
+	click(findButtonByText(root, '自动刷新'));
+	env.timers.runNext();
+	await settle(3);
+	const freshRow = root.querySelector('[data-flow-id="fresh"]');
+	assert.ok(freshRow, '自动刷新应显示新记录');
+	assert.ok(freshRow.classList.contains('cp-flow-row-new'), '新记录应高亮');
+	assert.equal(root.querySelector('[data-flow-id="old"]').classList.contains('cp-flow-row-new'), false);
+	assert.equal(root.querySelector('[name="keyword"]'), draft);
+	assert.equal(draft.value, '尚未提交');
+	click(findButtonByText(root, '暂停刷新'));
+	env.timers.runAll();
+	await settle();
+});
+
+await test('FLOW-06 检查详情时可继续轮询且保留当前详情', async function() {
+	const inspected = makeLightFlow('inspected');
+	const incoming = makeLightFlow('incoming');
+	const { env, root, view } = comparePage([ inspected ], {
+		list_flows: () => ({ result: { flows: [ incoming, inspected ] } }),
+		get_flow_content: () => ({ result: { protocol_content: [] } })
+	});
+	click(findDetailButtons(root)[0]);
+	await settle(3);
+	assert.equal(view.detail?.id, 'inspected');
+	view.detailTabButtons.response.focus();
+	assert.equal(view.records.contains(env.document.activeElement), false, '焦点应已离开记录区');
+	click(findButtonByText(root, '自动刷新'));
+	env.timers.runNext();
+	await settle(3);
+	const incomingRow = root.querySelector('[data-flow-id="incoming"]');
+	assert.ok(incomingRow, '详情打开时仍应更新记录');
+	assert.ok(incomingRow.classList.contains('cp-flow-row-new'));
+	assert.equal(view.detail?.id, 'inspected', '轮询不应关闭当前详情');
+	assert.equal(view.detailHost.hidden, false);
+	assert.ok(root.querySelector('[data-flow-id="inspected"]').classList.contains('cp-flow-row-active'));
+	assert.equal(root.querySelector('[data-flow-id="inspected"]').getAttribute('aria-current'), 'true');
+	click(findButtonByText(root, '暂停刷新'));
+	env.timers.runAll();
+	await settle();
+});
+
+await test('FLOW-06 直接点击详情后自动刷新继续并恢复触发按钮焦点', async function() {
+	const inspected = makeLightFlow('inspected');
+	const incoming = makeLightFlow('incoming');
+	const { env, root, view } = comparePage([ inspected ], {
+		list_flows: () => ({ result: { flows: [ incoming, inspected ] } }),
+		get_flow_content: () => ({ result: { protocol_content: [] } })
+	});
+	const trigger = findDetailButtons(root)[0];
+	trigger.focus();
+	click(trigger);
+	await settle(3);
+	assert.equal(view.detail?.id, 'inspected');
+	assert.equal(env.document.activeElement, trigger, '桌面打开详情后焦点可留在触发按钮');
+	click(findButtonByText(root, '自动刷新'));
+	env.timers.runNext();
+	await settle(3);
+	const row = root.querySelector('[data-flow-id="inspected"]');
+	assert.ok(root.querySelector('[data-flow-id="incoming"]').classList.contains('cp-flow-row-new'));
+	assert.equal(view.detail?.id, 'inspected');
+	assert.equal(row.getAttribute('aria-current'), 'true');
+	const nextTrigger = row.querySelector('.cp-flow-detail');
+	assert.equal(env.document.activeElement, nextTrigger, '重绘后焦点应回到当前详情的触发按钮');
+	click(findButtonByText(root, '暂停刷新'));
+	env.timers.runAll();
+	await settle();
 });
 
 // ========== LuCI 基础设置页 ==========
@@ -6303,6 +6673,7 @@ await test('文档：扫码证书下载与 MCP 接入教程覆盖操作步骤和
 	const readme = read('README.md');
 	const api = read('docs/management-api.md');
 	const design = read('docs/standalone-web-design.md');
+	const flowDoc = read('docs/flow-analysis.md');
 
 	assert.ok(setup.indexOf('Streamable HTTP') >= 0 && setup.indexOf('POST /mcp') >= 0);
 	assert.ok(setup.indexOf('claude mcp add --transport http capture-proxy') >= 0);
@@ -6348,8 +6719,15 @@ await test('文档：扫码证书下载与 MCP 接入教程覆盖操作步骤和
 		design.indexOf('WEB-18') >= 0 && design.indexOf('WEB-19') >= 0 &&
 		design.indexOf('WEB-20') >= 0 && design.indexOf('WEB-21') >= 0 &&
 		design.indexOf('WEB-22') >= 0 && design.indexOf('WEB-23') >= 0 &&
-		design.indexOf('WEB-24') >= 0 && design.indexOf('WEB-25') >= 0,
+		design.indexOf('WEB-24') >= 0 && design.indexOf('WEB-25') >= 0 &&
+		design.indexOf('WEB-26') >= 0,
 		'设计文档应包含基础设置完整交互与响应式场景');
+	assert.ok(flowDoc.indexOf('FLOW-11') >= 0 && flowDoc.indexOf('除最左侧对比勾选列外') >= 0,
+		'Flows 文档应说明记录表列与检查器验收场景');
+	assert.ok(design.indexOf('除最左侧对比勾选列外') >= 0 && readme.indexOf('除最左侧对比勾选列外') >= 0,
+		'设计文档与 README 应与记录表列定义一致');
+	assert.ok(flowDoc.indexOf('自动刷新保留当前详情') >= 0 && design.indexOf('自动刷新保留当前详情') >= 0,
+		'文档应说明自动刷新保留当前详情与手动移除关闭的边界');
 });
 
 if (failed) {

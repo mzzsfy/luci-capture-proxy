@@ -296,6 +296,7 @@
 		var name = resolveRouteName();
 		var definition = CP.views.get(name);
 		var token = navToken = runtime.resetView();
+		document.body.setAttribute('data-route', name);
 		setActiveNav(name);
 		document.title = routeMap[name].title + ' · 抓包代理';
 		window.scrollTo(0, 0);

@@ -31,9 +31,74 @@ const PAGE_SORTS = [
 	{ value: 'response_bytes', label: '响应最大' },
 	{ value: 'status', label: '状态码降序' }
 ];
+const DETAIL_TABS = [
+	{ id: 'overview', label: '概览' },
+	{ id: 'request', label: '请求' },
+	{ id: 'response', label: '响应' },
+	{ id: 'protocol', label: '协议内容' }
+];
 
 function defaultFilters() {
 	return { device_mac: '', host: '', upstream: '', keyword: '', method: '', protocol: '', status: '', since: '', until: '', limit: DEFAULT_LIMIT };
+}
+
+function hasActiveFilters(filters) {
+	return [ 'device_mac', 'host', 'upstream', 'keyword', 'method', 'protocol', 'status', 'since', 'until' ]
+		.some(key => !!filters[key]);
+}
+
+function flowTimeParts(value) {
+	const date = new Date(value);
+	if (!value || isNaN(date.getTime()) || date.getFullYear() < 2000)
+		return { time: '—', date: '' };
+	const pad = number => String(number).padStart(2, '0');
+	return {
+		time: [ pad(date.getHours()), pad(date.getMinutes()), pad(date.getSeconds()) ].join(':'),
+		date: [ date.getFullYear(), pad(date.getMonth() + 1), pad(date.getDate()) ].join('/')
+	};
+}
+
+function rowClickOpensDetail(node, row) {
+	for (let current = node; current && current !== row; current = current.parentNode) {
+		if (current.nodeType !== 1)
+			continue;
+		if ([ 'button', 'input', 'select', 'textarea', 'a', 'summary', 'label' ].includes(current.localName))
+			return false;
+		if (current.classList?.contains('cp-compare-cell'))
+			return false;
+	}
+	return true;
+}
+
+function targetInsideClass(target, name) {
+	for (let current = target; current; current = current.parentNode) {
+		if (current.nodeType === 1 && current.classList?.contains(name))
+			return true;
+	}
+	return false;
+}
+
+function closestFlowRow(node) {
+	for (let current = node; current; current = current.parentNode) {
+		if (current.nodeType === 1 && current.classList?.contains('cp-flow-row'))
+			return current;
+	}
+	return null;
+}
+
+function copyAction(text, successMessage, label) {
+	return common.button('复制', {
+		'class': 'btn cp-detail-copy',
+		'aria-label': label || '复制内容',
+		title: label || '复制内容'
+	}, () => common.copyWithFeedback(text, successMessage));
+}
+
+function detailSectionHead(title, actions) {
+	return E('div', { 'class': 'cp-detail-section-head' }, [
+		E('h4', {}, title),
+		actions && actions.length ? E('div', { 'class': 'cp-detail-section-actions' }, actions) : null
+	]);
 }
 
 const clearingSessions = new WeakMap();
@@ -251,9 +316,20 @@ function waterfall(flows) {
 
 function deviceLabel(config, mac) {
 	var devices = (config && config.devices) || [];
+	var target = String(mac || '').toLowerCase();
 	for (var i = 0; i < devices.length; i++) {
-		if (devices[i].mac === mac)
+		if (String(devices[i].mac || '').toLowerCase() === target)
 			return devices[i].name ? devices[i].name + '（' + mac + '）' : mac;
+	}
+	return mac || '—';
+}
+
+function deviceShortLabel(config, mac) {
+	var devices = (config && config.devices) || [];
+	var target = String(mac || '').toLowerCase();
+	for (var i = 0; i < devices.length; i++) {
+		if (String(devices[i].mac || '').toLowerCase() === target)
+			return devices[i].name || mac;
 	}
 	return mac || '—';
 }
@@ -447,11 +523,16 @@ function formatJSONSample(text) {
 function sampleBlock(title, value) {
 	var decoded = common.decodeBodySample(value);
 	if (decoded.kind === 'empty')
-		return E('div', {}, [ E('h4', {}, [ title ]), E('p', { 'class': 'cp-muted' }, [ '（无采样）' ]) ]);
+		return E('div', { 'class': 'cp-detail-section' }, [
+			detailSectionHead(title),
+			E('p', { 'class': 'cp-muted' }, [ '（无采样）' ])
+		]);
 
 	if (decoded.kind === 'base64') {
-		return E('div', {}, [
-			E('h4', {}, [ title ]),
+		return E('div', { 'class': 'cp-detail-section' }, [
+			detailSectionHead(title, [
+				copyAction(decoded.text, '已复制' + title, '复制' + title + '（base64）')
+			]),
 			E('p', { 'class': 'cp-muted' }, [ '无法按 UTF-8 解码为文本，显示 base64 原文（' + decoded.bytes + ' 字节）。' ]),
 			E('pre', { 'class': 'cp-pre' }, [ decoded.text ])
 		]);
@@ -466,8 +547,9 @@ function sampleBlock(title, value) {
 		button.textContent = showPretty ? '查看原文' : '格式化 JSON';
 		button.setAttribute('aria-pressed', String(showPretty));
 	});
-	return E('div', {}, [
-		E('div', { 'class': 'cp-actions' }, [ E('h4', {}, title), toggle ]),
+	const copy = copyAction(decoded.text, '已复制' + title, '复制' + title + '原文');
+	return E('div', { 'class': 'cp-detail-section' }, [
+		detailSectionHead(title, [ toggle, copy ].filter(Boolean)),
 		E('p', { 'class': 'cp-muted' }, [ 'UTF-8 文本样本（' + decoded.bytes + ' 字节）。' ]),
 		pre
 	]);
@@ -829,7 +911,15 @@ function protocolContentBlock(status, contentResult) {
 			CONTENT_KIND_LABELS[record.kind] || record.kind || '未知内容',
 			protocolPluginLabel(status, record.plugin)
 		].join(' · ');
-		var parts = [ E('h5', {}, [ title ]) ];
+		var decoded = common.decodeBodySample(record.data);
+		var copy = decoded.kind === 'empty'
+			? null
+			: copyAction(
+				(decoded.kind === 'base64' || record.text !== true) ? record.data : decoded.text,
+				'已复制协议内容',
+				'复制协议内容：' + title
+			);
+		var parts = [ E('div', { 'class': 'cp-protocol-head' }, [ E('h5', {}, [ title ]), copy ]) ];
 		var attributeText = contentAttributeText(record.attributes);
 		if (attributeText)
 			parts.push(E('p', { 'class': 'cp-muted' }, [ '属性：' + attributeText ]));
@@ -838,6 +928,60 @@ function protocolContentBlock(status, contentResult) {
 		]));
 		nodes.push(E('div', { 'class': 'cp-protocol-content' }, parts.concat(contentDataBlock(record))));
 	});
+	return nodes;
+}
+
+function detailHeadersBlock(title, headers, copyLabel) {
+	const text = headerText(headers);
+	return E('div', { 'class': 'cp-detail-section' }, [
+		detailSectionHead(title, [
+			copyAction(text, '已复制' + title, copyLabel)
+		]),
+		E('pre', { 'class': 'cp-pre' }, [ text ])
+	]);
+}
+
+function detailRequestPanel(flow) {
+	return [
+		detailHeadersBlock('请求头', flow.request_headers, '复制请求头'),
+		sampleBlock('请求正文样本', flow.request_body_sample)
+	];
+}
+
+function detailResponsePanel(flow) {
+	return [
+		detailHeadersBlock('响应头', flow.response_headers, '复制响应头'),
+		sampleBlock('响应正文样本', flow.response_body_sample)
+	];
+}
+
+function detailOverviewPanel(flow, config) {
+	const basic = common.kvTable([
+		[ 'Flow ID', E('span', { 'class': 'cp-code' }, [ flow.id || '—' ]) ],
+		[ '开始时间', common.formatTime(flow.started_at) ],
+		[ '完成时间', common.formatTime(flow.completed_at) ],
+		[ '设备', deviceLabel(config, flow.device_mac) ],
+		[ '协议', PROTOCOL_LABELS[flow.protocol] || flow.protocol || '—' ],
+		[ 'Host 来源', HOST_SOURCE_LABELS[flow.host_source] || flow.host_source || '—' ],
+		[ 'Host', flow.host || '—' ],
+		[ '方法', flow.method || '—' ],
+		[ '路径', E('span', { 'class': 'cp-code cp-detail-path' }, [ flow.path || '—' ]) ],
+		[ '状态', flow.status ? String(flow.status) : '—' ],
+		[ '耗时', flow.duration_ms == null ? '—' : flow.duration_ms + ' ms' ],
+		[ '请求字节', common.formatBytes(flow.request_bytes) ],
+		[ '响应字节', common.formatBytes(flow.response_bytes) ],
+		[ '上游', upstreamLabel(flow) ],
+		[ '路由', flow.route_id || '—' ],
+		[ '错误', flow.error ? E('span', { 'class': 'cp-warn' }, [ flow.error ]) : '—' ]
+	]);
+	const nodes = [ E('h4', { 'class': 'cp-sr-only' }, '基本信息') ];
+	if (flow.error) {
+		nodes.push(E('div', { 'class': 'cp-flow-error-box', role: 'alert' }, [
+			E('strong', {}, '请求错误'),
+			E('p', {}, flow.error)
+		]));
+	}
+	nodes.push(E('div', { 'class': 'cp-detail-kv' }, [ basic ]));
 	return nodes;
 }
 
@@ -873,13 +1017,15 @@ CP.views.define('flows', {
 	},
 
 	render: function(data) {
-		this.root = E('div', { 'class': 'capture-proxy-page' });
+		this.root = E('div', { 'class': 'capture-proxy-page cp-flows-page' });
 
 		if (data.error) {
 			dom.content(this.root, [
-				E('h2', {}, 'Flows'),
-				E('p', { 'class': 'cp-warn' }, [ '读取 flow 列表失败：' + data.error.message ]),
-				common.button('重新加载', {}, function() { window.location.reload(); })
+				E('div', { 'class': 'cp-flow-load-error', role: 'alert' }, [
+					E('h2', {}, 'Flows'),
+					E('p', { 'class': 'cp-warn' }, [ '读取 flow 列表失败：' + data.error.message ]),
+					common.button('重新加载', { 'class': 'cbi-button-apply' }, function() { window.location.reload(); })
+				])
 			]);
 			return this.root;
 		}
@@ -889,8 +1035,20 @@ CP.views.define('flows', {
 			this.disposed = true;
 			this.stopFollowing();
 			this.pendingStats?.abort();
-			this.pendingStats = this.pendingList = this.pendingDialog = null;
+			this.pendingStats = this.pendingList = this.pendingDialog = this.pendingDetail = null;
+			this.detail = null;
+			this.unbindDetailEscape();
 		});
+		this.pendingDetail = null;
+		this.detail = null;
+		this.detailPanels = null;
+		this.detailTabButtons = null;
+		this.detailScroll = {};
+		this.detailTrigger = null;
+		this.detailReturnScroll = null;
+		this.newFlowIds = null;
+		this.tableBody = null;
+		this.rowNodes = [];
 		this.state = {
 			filters: defaultFilters(),
 			sort: '',
@@ -927,8 +1085,19 @@ CP.views.define('flows', {
 		this.followButton.setAttribute('aria-pressed', 'true');
 		this.followHint.textContent = `每 ${FOLLOW_SECONDS} 秒刷新首页`;
 		const current = () => this.following === session && document.contains(this.root);
-		const busy = () => CP.auth.loggingOut || document.hidden || this.pendingDialog?.kind === 'detail' ||
-			document.querySelector('.cp-modal-body') || this.records.contains(document.activeElement);
+		const busy = () => {
+			if (CP.auth.loggingOut || document.hidden || this.pendingDetail || document.querySelector('.cp-modal-body'))
+				return true;
+			const active = document.activeElement;
+			if (!this.records.contains(active))
+				return false;
+			if (!this.detail)
+				return true;
+			if (active.classList?.contains('cp-flow-table'))
+				return false;
+			const row = closestFlowRow(active);
+			return !(active.classList?.contains('cp-flow-detail') && row?.getAttribute('data-flow-id') === this.detail.id);
+		};
 		const schedule = () => { session.timer = setTimeout(poll, FOLLOW_SECONDS * 1000); };
 		const poll = async () => {
 			if (!current())
@@ -944,10 +1113,12 @@ CP.views.define('flows', {
 					return;
 				const rows = flowRows(result);
 				if (!busy() && (rows.length !== this.state.flows.length || rows.some((row, i) => row.id !== this.state.flows[i].id))) {
+					const previous = new Set(this.state.flows.map(row => row.id));
+					this.newFlowIds = new Set(rows.filter(row => !previous.has(row.id)).map(row => row.id));
 					this.pruneCompareSelection(rows);
 					this.state.flows = rows;
 					this.state.lastCount = rows.length;
-					this.drawRecords();
+					this.drawRecords(true);
 				}
 				this.followHint.textContent = `每 ${FOLLOW_SECONDS} 秒 · 最近检查 ${new Date().toLocaleTimeString()}`;
 				schedule();
@@ -989,12 +1160,22 @@ CP.views.define('flows', {
 		var self = this;
 		var filters = this.state.filters;
 
-		this.keywordFilter = common.input(filters.keyword, { name: 'keyword', placeholder: '搜索 Host 或路径', type: 'search' });
-		this.methodFilter = common.input(filters.method, { name: 'method', list: 'cp-methods', placeholder: '全部方法' });
+		this.keywordFilter = common.input(filters.keyword, {
+			id: 'cp-flow-keyword', name: 'keyword', placeholder: '搜索 Host 或路径', type: 'search',
+			'aria-label': '搜索 Host 或路径'
+		});
+		this.methodFilter = common.input(filters.method, {
+			id: 'cp-flow-method', name: 'method', list: 'cp-methods', placeholder: '方法',
+			'aria-label': '请求方法'
+		});
 		this.protocolFilter = common.select([ { value: '', label: '全部协议' } ].concat(
 			Object.entries(PROTOCOL_LABELS).map(([ value, label ]) => ({ value, label }))
-		), filters.protocol, { name: 'protocol' });
-		this.statusFilter = common.input(filters.status, { name: 'status', list: 'cp-statuses', placeholder: '如 404、5xx、failed' });
+		), filters.protocol, { id: 'cp-flow-protocol', name: 'protocol', 'aria-label': '协议' });
+		this.statusFilter = common.input(filters.status, {
+			id: 'cp-flow-status', name: 'status', list: 'cp-statuses', placeholder: '状态 404 / 5xx',
+			'aria-label': '状态', 'aria-describedby': 'cp-flow-filter-help',
+			title: 'failed 匹配 4xx、5xx 或有错误的记录；error 只匹配有错误的记录。'
+		});
 		this.deviceFilter = common.select([], '', { name: 'device_mac' });
 		this.hostFilter = common.input(filters.host, { name: 'host', placeholder: '例如 example.com' });
 		this.upstreamFilter = common.input(filters.upstream, { name: 'upstream', list: 'cp-flow-upstream-list', placeholder: 'direct 或上游名称' });
@@ -1019,7 +1200,10 @@ CP.views.define('flows', {
 		this.followHint = E('span', { 'class': 'cp-muted' }, this.state.offset ? '仅首页可自动刷新' : '');
 
 		const resetButton = common.button('重置筛选', { 'class': 'btn' }, () => common.press(null, () => self.applyFilters(defaultFilters())));
-		const advanced = this.advanced = E('details', { 'class': 'cp-flow-more', open: !!(filters.device_mac || filters.host || filters.upstream || filters.since || filters.until || filters.limit !== DEFAULT_LIMIT) }, [
+		const advanced = this.advanced = E('details', {
+			'class': 'cp-flow-more cp-flow-advanced',
+			open: !!(filters.device_mac || filters.host || filters.upstream || filters.since || filters.until || filters.limit !== DEFAULT_LIMIT)
+		}, [
 			E('summary', {}, '设备、上游与时间范围'),
 			E('div', { 'class': 'cp-flow-grid' }, [
 				common.formRow('设备', this.deviceFilter),
@@ -1036,14 +1220,20 @@ CP.views.define('flows', {
 				submit();
 			}
 		} }, [
-			E('div', { 'class': 'cp-flow-grid cp-flow-primary' }, [
-				common.formRow('关键字', this.keywordFilter),
-				common.formRow('请求方法', this.methodFilter),
-				common.formRow('协议', this.protocolFilter),
-				common.formRow('状态', this.statusFilter)
+			E('div', { 'class': 'cp-flow-query' }, [
+				E('div', { 'class': 'cp-flow-query-field cp-flow-search-field' }, [ this.keywordFilter ]),
+				E('div', { 'class': 'cp-flow-query-field cp-flow-method-field' }, [ this.methodFilter ]),
+				E('div', { 'class': 'cp-flow-query-field cp-flow-protocol-field' }, [ this.protocolFilter ]),
+				E('div', { 'class': 'cp-flow-query-field cp-flow-status-field' }, [ this.statusFilter ]),
+				queryButton,
+				resetButton
 			]),
-			E('div', { 'class': 'cp-flow-options' }, [ advanced, presetControls(this) ]),
-			E('div', { 'class': 'cp-actions' }, [ queryButton, resetButton, refreshButton, this.followButton, this.followHint, clearButton ]),
+			E('div', { 'class': 'cp-flow-query-extra' }, [
+				E('div', { 'class': 'cp-flow-options' }, [ advanced, presetControls(this) ]),
+				E('div', { 'class': 'cp-flow-query-actions' }, [ refreshButton, this.followButton, this.followHint, clearButton ])
+			]),
+			E('p', { id: 'cp-flow-filter-help', 'class': 'cp-sr-only' },
+				'在已保存的会话中查询。failed 匹配 4xx、5xx 或有错误的记录；error 只匹配有错误的记录。'),
 			E('datalist', { id: 'cp-methods' }, [ 'GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS' ].map(value => E('option', { value }))),
 			E('datalist', { id: 'cp-statuses' }, [
 				E('option', { value: 'failed' }, '失败：4xx、5xx 或记录了错误'),
@@ -1053,8 +1243,9 @@ CP.views.define('flows', {
 			this.upstreamNames
 		]);
 
-		const snapshot = this.snapshot = E('div', { 'class': 'cp-flow-snapshot' });
+		const snapshot = this.snapshot = E('div', { 'class': 'cp-flow-snapshot', hidden: true });
 		this.loadingHint = E('span', { 'class': 'cp-muted', role: 'status' });
+		this.rangeText = E('span', { 'class': 'cp-flow-range' });
 		const statsButton = this.statsButton = common.button('全部匹配统计', { 'class': 'btn' }, async () => {
 			if (this.pendingList || this.pendingStats)
 				return;
@@ -1081,147 +1272,287 @@ CP.views.define('flows', {
 				}
 			}
 		});
-		this.records = E('div');
-		this.drawRecords();
-		return [
-			E('h2', {}, 'Flows'),
-			E('p', { 'class': 'cp-muted' }, '在已保存的会话中查询。failed 匹配 4xx、5xx 或有错误的记录；error 只匹配有错误的记录。'),
-			common.section('过滤条件', [ fields ]),
-			common.section('记录', [
-				E('div', { 'class': 'cp-actions' }, [ statsButton, E('span', { 'class': 'cp-muted' }, '按已提交的条件跨页汇总，数据较多时请先限定时间。') ]),
-				this.loadingHint, snapshot, this.records
-			])
-		];
-	},
-
-	drawRecords: function() {
-		const self = this;
-		if (!Array.isArray(this.state.selected))
-			this.state.selected = [];
-		this.compareButton = null;
-		this.clearCompareButton = null;
-		const config = this.store.config || {};
-		const oldChart = this.records.querySelector('.cp-waterfall');
-		const scrollLeft = this.records.querySelector('.cp-flow-table')?.scrollLeft || 0;
-		var flows = this.state.flows;
-		var listNode;
-
-		if (!flows.length) {
-			listNode = E('p', { 'class': 'cp-muted' }, this.state.offset ? '本页为空，请返回上一页。' : '没有匹配的 flow。');
-		} else {
-			var header = E('tr', { 'class': 'tr' }, [
-				E('th', { 'class': 'th' }, '对比'),
-				E('th', { 'class': 'th' }, '时间'),
-				E('th', { 'class': 'th' }, '设备'),
-				E('th', { 'class': 'th' }, '协议'),
-				E('th', { 'class': 'th' }, 'Host 来源'),
-				E('th', { 'class': 'th' }, 'Host'),
-				E('th', { 'class': 'th' }, '方法 / 路径'),
-				E('th', { 'class': 'th' }, '状态'),
-				E('th', { 'class': 'th' }, '耗时'),
-				E('th', { 'class': 'th' }, '请求 / 响应字节'),
-				E('th', { 'class': 'th' }, '上游'),
-				E('th', { 'class': 'th' }, '详情')
-			]);
-
-			var rows = flows.map(function(flow) {
-				const selectBox = common.checkbox(self.state.selected.includes(flow.id), {
-					'class': 'cp-compare-select',
-					'value': flow.id,
-					'aria-label': '选择对比：' + [ flow.method || '—', flow.host || '', flow.path || '', flow.id || '' ].join(' ')
-				});
-				selectBox.addEventListener('change', function() { self.selectCompareFlow(flow, selectBox); });
-				const detailButton = common.button('详情', { 'class': 'cbi-button-action cp-flow-detail' },
-					() => self.loadDetail(flow.id, detailButton));
-				const group = statusGroup(flow.status);
-				const tone = flow.error || group === '5xx' ? 'error' : group === '4xx' ? 'warn' : group === 'other' ? 'neutral' : 'ok';
-				var statusCell = [ flow.status ? common.badge(String(flow.status), tone) : '—' ];
-				if (flow.error)
-					statusCell.push(E('div', { 'class': 'cp-warn' }, [ flow.error ]));
-
-				return E('tr', { 'class': 'tr' }, [
-					E('td', { 'class': 'td cp-compare-cell' }, [ selectBox ]),
-					E('td', { 'class': 'td cp-nowrap' }, [ common.formatTime(flow.started_at) ]),
-					E('td', { 'class': 'td' }, [ deviceLabel(config, flow.device_mac) ]),
-					E('td', { 'class': 'td' }, [ PROTOCOL_LABELS[flow.protocol] || flow.protocol || '—' ]),
-					E('td', { 'class': 'td' }, [ HOST_SOURCE_LABELS[flow.host_source] || flow.host_source || '—' ]),
-					E('td', { 'class': 'td' }, [ flow.host || '—' ]),
-					E('td', { 'class': 'td' }, [
-						E('span', { 'class': 'cp-code' }, [ flow.method || '—' ]),
-						' ',
-						E('span', {}, [ flow.path || '—' ])
-					]),
-					E('td', { 'class': 'td' }, statusCell),
-					E('td', { 'class': 'td cp-nowrap' }, [ flow.duration_ms == null ? '—' : flow.duration_ms + ' ms' ]),
-					E('td', { 'class': 'td cp-nowrap' }, [ common.formatBytes(flow.request_bytes) + ' / ' + common.formatBytes(flow.response_bytes) ]),
-					E('td', { 'class': 'td' }, [ upstreamLabel(flow) ]),
-					E('td', { 'class': 'td' }, detailButton)
-				]);
-			});
-
-			const stats = pageStats(flows);
-			const body = E('tbody');
-			const sort = common.select(PAGE_SORTS, this.state.sort, { name: 'page_sort', id: 'cp-page-sort' });
-			const refreshOrder = () => {
-				const key = sort.value;
-				self.state.sort = key;
-				const indices = flows.map((_, i) => i);
-				if (key)
-					indices.sort((a, b) => (flows[b][key] ?? -1) - (flows[a][key] ?? -1));
-				dom.content(body, indices.map(i => rows[i]));
-			};
-			sort.addEventListener('change', refreshOrder);
-			refreshOrder();
-			const download = common.button('导出本页统计', { 'class': 'btn cp-flow-download', title: '仅导出汇总数字，不含请求内容' }, () => {
-				if (self.pendingList || self.state.flows !== flows) return;
-				common.downloadText('flow-page-stats.json', JSON.stringify(stats, null, 2), 'application/json');
-			});
-			const compare = common.button('对比所选', { 'class': 'btn' }, () => self.compareSelected());
-			const clearCompare = common.button('清除选择', { 'class': 'btn' }, () => self.resetCompareSelection());
-			this.compareButton = compare;
-			this.clearCompareButton = clearCompare;
-			listNode = [
-				statsPanel(stats),
-				waterfall(flows),
-				E('div', { 'class': 'cp-actions cp-flow-tools' }, [
-					E('label', { 'for': sort.id }, '本页排序'), sort, download, compare, clearCompare,
-					E('span', { 'class': 'cp-muted cp-compare-hint' }, '勾选两条记录后对比')
-				]),
-				E('div', { 'class': 'cp-table-scroll cp-flow-table', tabindex: '0', role: 'region', 'aria-label': '本页会话列表' }, [
-					E('table', { 'class': 'table' }, [ E('thead', {}, header), body ])
-				])
-			];
-		}
-
-		var start = flows.length ? this.state.offset + 1 : 0;
-		var end = this.state.offset + flows.length;
-		var prevButton = this.prevButton = common.button('上一页', {
-			'disabled': this.state.offset > 0 ? null : 'disabled'
-		}, () => {
+		this.prevButton = common.button('上一页', { 'class': 'btn', disabled: true }, () => {
 			if (!this.pendingList && this.state.offset > 0)
 				this.queryNow(this.state.filters, Math.max(0, this.state.offset - this.state.filters.limit)).catch(common.notifyError);
 		});
-		var nextButton = this.nextButton = common.button('下一页', {
-			'disabled': this.state.lastCount >= this.state.filters.limit ? null : 'disabled'
-		}, () => {
+		this.nextButton = common.button('下一页', { 'class': 'btn', disabled: true }, () => {
 			if (!this.pendingList && this.state.lastCount >= this.state.filters.limit)
 				this.queryNow(this.state.filters, this.state.offset + this.state.filters.limit).catch(common.notifyError);
 		});
-
-		dom.content(this.records, [
-			E('div', { 'class': 'cp-actions' }, [
-				flows.length ? E('span', {}, `显示第 ${start}–${end} 条（本页 ${flows.length} 条）`) : null,
-				prevButton, nextButton
-			]),
-			listNode
+		const sort = this.pageSort = common.select(PAGE_SORTS, this.state.sort, { name: 'page_sort', id: 'cp-page-sort' });
+		sort.addEventListener('change', function() {
+			self.state.sort = sort.value;
+			self.reorderRows();
+		});
+		const download = this.downloadButton = common.button('导出本页统计', {
+			'class': 'btn cp-flow-download',
+			title: '仅导出当前页汇总数字，不含请求内容'
+		}, function() {
+			if (self.pendingList || !self.state.flows.length) return;
+			common.downloadText('flow-page-stats.json', JSON.stringify(pageStats(self.state.flows), null, 2), 'application/json');
+		});
+		const compare = this.compareButton = common.button('对比所选', { 'class': 'btn cp-flow-compare' }, () => self.compareSelected());
+		const clearCompare = this.clearCompareButton = common.button('清除选择', { 'class': 'btn cp-flow-clear-compare' }, () => self.resetCompareSelection());
+		this.compareHint = E('span', { 'class': 'cp-muted cp-compare-hint' }, '勾选两条记录后对比');
+		this.pageStatsHost = E('div', { 'class': 'cp-flow-page-stats' });
+		this.chartHost = E('div', { 'class': 'cp-flow-chart' });
+		this.recordTools = E('div', { 'class': 'cp-flow-tools cp-flow-record-tools' }, [
+			E('label', { 'for': sort.id }, '本页排序'), sort, download, compare, clearCompare, this.compareHint
 		]);
-		const chart = this.records.querySelector('.cp-waterfall');
-		const table = this.records.querySelector('.cp-flow-table');
-		if (chart && oldChart)
-			chart.open = oldChart.open;
-		if (table && scrollLeft)
+		this.tableHost = E('div', { 'class': 'cp-flow-table-host' });
+		this.records = E('div', { 'class': 'cp-flow-records' }, [
+			E('div', { 'class': 'cp-flow-records-bar' }, [
+				E('div', { 'class': 'cp-flow-records-range' }, [ this.rangeText, this.loadingHint ]),
+				E('div', { 'class': 'cp-flow-records-actions' }, [ statsButton, this.prevButton, this.nextButton ])
+			]),
+			snapshot, this.pageStatsHost, this.recordTools, this.chartHost, this.tableHost
+		]);
+		this.detailHost = E('aside', {
+			'class': 'cp-flow-inspector',
+			hidden: true,
+			role: 'complementary',
+			'aria-labelledby': 'cp-flow-detail-title'
+		});
+		this.workspace = E('div', { 'class': 'cp-flow-workspace' }, [
+			E('section', { 'class': 'cp-flow-pane cp-flow-list-pane', 'aria-label': 'Flows 筛选与记录' }, [
+				fields,
+				this.records
+			]),
+			this.detailHost
+		]);
+		this.captureHost = E('div', { 'class': 'cp-flow-capture-host' });
+		const header = E('header', { 'class': 'cp-flows-head' }, [
+			E('h2', {}, 'Flows'),
+			this.captureHost
+		]);
+		this.updateCaptureStatus();
+		this.drawRecords();
+		return [ header, this.workspace ];
+	},
+
+	updateCaptureStatus: function() {
+		if (!this.captureHost)
+			return;
+		const enabled = this.store?.status?.capture_enabled;
+		if (typeof enabled !== 'boolean') {
+			dom.content(this.captureHost, []);
+			return;
+		}
+		dom.content(this.captureHost, [
+			E('span', { 'class': 'cp-flow-capture ' + (enabled ? 'is-on' : 'is-off') }, [
+				E('span', { 'class': 'cp-flow-capture-dot', 'aria-hidden': 'true' }),
+				enabled ? '数据面捕获已开启' : '数据面捕获已关闭'
+			])
+		]);
+	},
+
+	drawRecords: function(preserveScroll = false) {
+		const self = this;
+		if (!Array.isArray(this.state.selected))
+			this.state.selected = [];
+		const config = this.store.config || {};
+		const flows = this.state.flows;
+		const oldTable = this.tableHost?.querySelector('.cp-flow-table');
+		const oldChart = this.chartHost?.querySelector('.cp-waterfall');
+		const scrollLeft = preserveScroll && oldTable ? oldTable.scrollLeft : 0;
+		const scrollTop = preserveScroll && oldTable ? oldTable.scrollTop : 0;
+		const active = document.activeElement;
+		const activeDetailId = preserveScroll && active?.classList?.contains('cp-flow-detail')
+			? closestFlowRow(active)?.getAttribute('data-flow-id') : null;
+		const tableFocused = preserveScroll && !!active?.classList?.contains('cp-flow-table');
+		const chartOpen = oldChart ? oldChart.open : false;
+		const hasFlows = flows.length > 0;
+
+		const start = hasFlows ? this.state.offset + 1 : 0;
+		const end = this.state.offset + flows.length;
+		if (hasFlows) {
+			dom.content(this.rangeText, [
+				E('span', {}, `显示第 ${start}–${end} 条`),
+				E('span', { 'class': 'cp-flow-range-detail' }, `（本页 ${flows.length} 条）`)
+			]);
+		} else {
+			this.rangeText.textContent = this.state.offset ? `当前页为空（从第 ${this.state.offset + 1} 条起）` : '未显示记录';
+		}
+		const showPager = hasFlows || this.state.offset > 0;
+		this.prevButton.hidden = !showPager;
+		this.nextButton.hidden = !showPager;
+		this.prevButton.disabled = !showPager || this.state.offset === 0;
+		this.nextButton.disabled = !hasFlows || this.state.lastCount < this.state.filters.limit;
+
+		this.pageStatsHost.hidden = !hasFlows;
+		this.recordTools.hidden = !hasFlows;
+		this.chartHost.hidden = !hasFlows;
+		this.downloadButton.hidden = !hasFlows;
+		this.tableBody = null;
+		this.rowNodes = [];
+
+		if (!hasFlows) {
+			dom.content(this.pageStatsHost, []);
+			dom.content(this.chartHost, []);
+			const filtered = hasActiveFilters(this.state.filters);
+			const title = this.state.offset ? '本页没有记录' : filtered ? '没有符合当前条件的记录' : '暂无已保存的抓包记录';
+			const hint = this.state.offset
+				? '请使用上一页返回已有记录。'
+				: filtered
+					? '可以调整或重置筛选条件后再查询。'
+					: '产生并保存新会话后，这里会出现记录。';
+			const empty = E('div', { 'class': 'cp-flow-empty' }, [
+				E('p', { 'class': 'cp-flow-empty-title' }, title),
+				E('p', { 'class': 'cp-muted' }, hint),
+				filtered && !this.state.offset
+					? common.button('清除筛选条件', { 'class': 'btn' }, () => common.press(null, () => this.applyFilters(defaultFilters())))
+					: null
+			]);
+			dom.content(this.tableHost, [ empty ]);
+			this.updateCompareControls();
+			return;
+		}
+
+		dom.content(this.pageStatsHost, [ statsPanel(pageStats(flows)) ]);
+		const chart = waterfall(flows);
+		dom.content(this.chartHost, chart ? [ chart ] : []);
+		if (chart && chartOpen)
+			chart.open = true;
+
+		const header = E('tr', { 'class': 'tr' }, [
+			E('th', { 'class': 'th cp-col-check', scope: 'col' }, [ E('span', { 'class': 'cp-sr-only' }, '对比') ]),
+			E('th', { 'class': 'th cp-col-request', scope: 'col' }, '请求'),
+			E('th', { 'class': 'th cp-col-status', scope: 'col' }, '状态'),
+			E('th', { 'class': 'th cp-col-time', scope: 'col' }, '时间'),
+			E('th', { 'class': 'th cp-col-duration', scope: 'col' }, '耗时'),
+			E('th', { 'class': 'th cp-col-size', scope: 'col', title: '请求 / 响应字节' }, '大小'),
+			E('th', { 'class': 'th cp-col-upstream', scope: 'col' }, '上游'),
+			E('th', { 'class': 'th cp-col-action', scope: 'col' }, '操作')
+		]);
+
+		const rows = flows.map(function(flow) {
+			const selectBox = common.checkbox(self.state.selected.includes(flow.id), {
+				'class': 'cp-compare-select',
+				'value': flow.id,
+				'aria-label': '选择对比：' + [ flow.method || '—', flow.host || '', flow.path || '', flow.id || '' ].join(' ')
+			});
+			selectBox.addEventListener('change', function() { self.selectCompareFlow(flow, selectBox); });
+			const detailButton = common.button('详情', {
+				'class': 'btn cp-flow-detail',
+				'aria-label': '查看详情：' + [ flow.method || '—', flow.host || '', flow.path || '', flow.id || '' ].join(' ')
+			}, () => self.loadDetail(flow.id, detailButton, detailButton));
+			const group = statusGroup(flow.status);
+			const tone = flow.error || group === '5xx' ? 'error' : group === '4xx' ? 'warn' : group === 'other' ? 'neutral' : 'ok';
+			const statusCell = [ flow.status ? common.badge(String(flow.status), tone) : '—' ];
+			if (flow.error)
+				statusCell.push(E('span', { 'class': 'cp-flow-error cp-warn', title: flow.error }, [ flow.error ]));
+			const time = flowTimeParts(flow.started_at);
+			const duration = flow.duration_ms == null ? '—' : flow.duration_ms + ' ms';
+			const protocols = PROTOCOL_LABELS[flow.protocol] || flow.protocol || '—';
+			const hostSource = HOST_SOURCE_LABELS[flow.host_source] || flow.host_source || '—';
+			const device = deviceShortLabel(config, flow.device_mac);
+			const deviceFull = deviceLabel(config, flow.device_mac);
+			const requestLabel = [ flow.method || '—', flow.host || '', flow.path || '' ].join(' ');
+			const compact = E('div', { 'class': 'cp-flow-compact-extra', title: requestLabel }, [
+				E('span', {}, time.time || '—'),
+				time.date ? E('span', { 'class': 'cp-flow-compact-date' }, time.date) : null,
+				E('span', {}, duration),
+				E('span', {}, '↑' + common.formatBytes(flow.request_bytes) + ' ↓' + common.formatBytes(flow.response_bytes)),
+				E('span', { 'class': 'cp-flow-compact-upstream' }, upstreamLabel(flow))
+			]);
+			const row = E('tr', {
+				'class': 'tr cp-flow-row'
+					+ (flow.error ? ' cp-flow-row-error' : '')
+					+ (self.newFlowIds?.has(flow.id) ? ' cp-flow-row-new' : '')
+					+ (self.detail?.id === flow.id ? ' cp-flow-row-active' : ''),
+				'data-flow-id': flow.id,
+				'aria-current': self.detail?.id === flow.id ? 'true' : null
+			}, [
+				E('td', { 'class': 'td cp-compare-cell cp-col-check' }, [ selectBox ]),
+				E('td', { 'class': 'td cp-col-request' }, [
+					E('div', { 'class': 'cp-flow-request-main' }, [
+						E('span', { 'class': 'cp-method cp-flow-method', title: '请求方法：' + (flow.method || '—') }, flow.method || '—'),
+						E('span', { 'class': 'cp-flow-host', title: 'Host：' + (flow.host || '—') }, flow.host || '—'),
+						E('span', { 'class': 'cp-flow-path', title: '路径：' + (flow.path || '—') }, flow.path || '—')
+					]),
+					E('div', { 'class': 'cp-flow-request-meta' }, [
+						E('span', { title: '协议：' + protocols }, protocols),
+						E('span', { title: 'Host 来源：' + hostSource }, hostSource),
+						E('span', { title: '设备：' + deviceFull }, device)
+					]),
+					compact
+				]),
+				E('td', { 'class': 'td cp-col-status' }, statusCell),
+				E('td', { 'class': 'td cp-col-time' }, [
+					E('span', { 'class': 'cp-time-clock' }, time.time),
+					time.date ? E('span', { 'class': 'cp-time-date' }, time.date) : null
+				]),
+				E('td', { 'class': 'td cp-col-duration cp-flow-number' }, duration),
+				E('td', { 'class': 'td cp-col-size cp-flow-number' }, [
+					E('span', {}, '↑ ' + common.formatBytes(flow.request_bytes)),
+					E('span', {}, '↓ ' + common.formatBytes(flow.response_bytes))
+				]),
+				E('td', { 'class': 'td cp-col-upstream' }, [
+					E('span', { 'class': 'cp-flow-upstream', title: '上游：' + upstreamLabel(flow) }, upstreamLabel(flow))
+				]),
+				E('td', { 'class': 'td cp-col-action' }, [ detailButton ])
+			]);
+			row.addEventListener('click', function(ev) {
+				if (self.detail?.id === flow.id || !rowClickOpensDetail(ev.target, row))
+					return;
+				const selection = window.getSelection?.();
+				if (selection && String(selection).trim())
+					return;
+				self.loadDetail(flow.id, detailButton, detailButton);
+			});
+			return row;
+		});
+		this.rowNodes = rows;
+		const body = this.tableBody = E('tbody');
+		const indices = this.sortedFlowIndices();
+		dom.content(body, indices.map(index => rows[index]));
+		const table = E('div', {
+			'class': 'cp-table-scroll cp-flow-table',
+			tabindex: '0',
+			role: 'region',
+			'aria-label': '本页会话列表'
+		}, [
+			E('table', { 'class': 'table cp-flow-table-grid' }, [
+				E('caption', { 'class': 'cp-sr-only' }, '本页会话列表'),
+				E('thead', {}, header),
+				body
+			])
+		]);
+		dom.content(this.tableHost, [ table ]);
+		if (preserveScroll) {
 			table.scrollLeft = scrollLeft;
+			table.scrollTop = scrollTop;
+			if (activeDetailId) {
+				const row = Array.from(this.tableBody.querySelectorAll('.cp-flow-row')).find(candidate => candidate.getAttribute('data-flow-id') === activeDetailId);
+				const trigger = row?.querySelector('.cp-flow-detail');
+				if (trigger && !trigger.disabled)
+					trigger.focus();
+				else if (this.closeButton)
+					this.closeButton.focus();
+			} else if (tableFocused) {
+				table.focus();
+			}
+		}
 		this.updateCompareControls();
+	},
+
+	sortedFlowIndices: function() {
+		const flows = this.state.flows;
+		const indices = flows.map((_, index) => index);
+		const key = this.state.sort;
+		if (key)
+			indices.sort((a, b) => (flows[b][key] ?? -1) - (flows[a][key] ?? -1));
+		return indices;
+	},
+
+	reorderRows: function() {
+		if (!this.tableBody || !this.rowNodes.length)
+			return;
+		dom.content(this.tableBody, this.sortedFlowIndices().map(index => this.rowNodes[index]));
+		const table = this.tableHost?.querySelector('.cp-flow-table');
+		if (table)
+			table.scrollTop = 0;
 	},
 
 	readFilters: function() {
@@ -1262,13 +1593,15 @@ CP.views.define('flows', {
 		this.snapshot.hidden = busy;
 		this.statsButton.disabled = busy;
 		this.statsButton.textContent = '全部匹配统计';
-		this.prevButton.disabled = busy || !this.state.offset;
-		this.nextButton.disabled = busy || this.state.lastCount < this.state.filters.limit;
+		this.prevButton.disabled = busy || this.prevButton.hidden || !this.state.offset;
+		this.nextButton.disabled = busy || this.nextButton.hidden || this.state.lastCount < this.state.filters.limit;
 		this.refreshButton.disabled = busy;
 		this.followButton.disabled = busy || this.state.offset > 0;
 		this.followButton.title = this.state.offset ? '回到第一页后可开启' : '定时检查已提交条件的第一页';
 		this.followHint.textContent = this.state.offset ? '仅首页可自动刷新' : '';
 		this.records.querySelectorAll('.cp-compare-select, .cp-flow-detail, .cp-flow-download').forEach(control => { control.disabled = busy; });
+		if (this.detailRetryButton)
+			this.detailRetryButton.disabled = busy;
 		this.updateCompareControls();
 	},
 
@@ -1276,6 +1609,8 @@ CP.views.define('flows', {
 		this.stopFollowing();
 		this.pendingStats?.abort();
 		this.pendingStats = null;
+		if (this.pendingDetail)
+			this.closeDetail({ restoreFocus: false });
 		this.pendingList = ticket;
 		this.setPendingDialog(null);
 		this.resetCompareSelection();
@@ -1283,9 +1618,12 @@ CP.views.define('flows', {
 	},
 
 	replaceRows: function(filters, offset, rows) {
+		this.newFlowIds = null;
 		Object.assign(this.state, { filters, offset, flows: rows, lastCount: rows.length });
 		dom.content(this.snapshot, []);
 		this.drawRecords();
+		if (this.detail?.id && !rows.some(row => row.id === this.detail.id))
+			this.closeDetail({ restoreFocus: false });
 	},
 
 	queryNow: async function(filters, offset, reloadConfig = false) {
@@ -1310,6 +1648,7 @@ CP.views.define('flows', {
 			if (reloadConfig) {
 				this.store = { status, config: config.config, revision: config.revision };
 				this.refreshOptions(this.deviceFilter.value);
+				this.updateCaptureStatus();
 			}
 			this.replaceRows(filters, offset, rows);
 		} catch (err) {
@@ -1409,12 +1748,19 @@ CP.views.define('flows', {
 
 	updateCompareControls: function() {
 		const count = this.state.selected?.length || 0;
+		const hasFlows = !!(this.state.flows?.length);
 		if (this.compareButton) {
 			this.compareButton.textContent = '对比所选（' + count + '/' + COMPARE_LIMIT + '）';
 			this.compareButton.disabled = count !== COMPARE_LIMIT || !!this.pendingList || this.pendingDialog?.kind === 'compare';
 		}
 		if (this.clearCompareButton)
-			this.clearCompareButton.disabled = count === 0;
+			this.clearCompareButton.disabled = count === 0 || !hasFlows;
+		if (this.compareHint) {
+			this.compareHint.hidden = !hasFlows;
+			this.compareHint.textContent = count === 0
+				? '勾选两条记录后对比'
+				: count === 1 ? '再选择 1 条记录即可对比' : '已选择 2 条记录，可对比';
+		}
 	},
 
 	resetCompareSelection: function() {
@@ -1454,11 +1800,282 @@ CP.views.define('flows', {
 			() => this.compareButton && !this.compareButton.disabled ? this.compareButton : this.queryButton);
 	},
 
-	loadDetail: async function(id, button) {
-		if (this.pendingList || this.pendingDialog?.id === id)
+	narrowDetailLayout: function() {
+		return typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 980px)').matches;
+	},
+
+	resolveDetailTrigger: function(id, trigger) {
+		if (trigger && document.contains(trigger) && !trigger.disabled)
+			return trigger;
+		const rows = this.records?.querySelectorAll('.cp-flow-row') || [];
+		for (const row of rows) {
+			if (row.getAttribute('data-flow-id') !== id)
+				continue;
+			const button = row.querySelector('.cp-flow-detail');
+			if (button)
+				return button;
+		}
+		return trigger || null;
+	},
+
+	bindDetailEscape: function() {
+		if (this.detailEscapeHandler)
 			return;
-		const ticket = { kind: 'detail', id, button };
-		this.setPendingDialog(ticket);
+		this.detailEscapeHandler = ev => {
+			if (ev.key !== 'Escape' || ev.defaultPrevented || !this.detail)
+				return;
+			if (document.querySelector('.cp-modal-body'))
+				return;
+			const target = ev.target;
+			if (target?.nodeType === 1 && (target.isContentEditable || [ 'input', 'select', 'textarea' ].includes(target.localName)))
+				return;
+			if (targetInsideClass(target, 'cp-flow-filters'))
+				return;
+			ev.preventDefault();
+			this.closeDetail();
+		};
+		document.addEventListener('keydown', this.detailEscapeHandler);
+	},
+
+	unbindDetailEscape: function() {
+		if (!this.detailEscapeHandler)
+			return;
+		document.removeEventListener('keydown', this.detailEscapeHandler);
+		this.detailEscapeHandler = null;
+	},
+
+	closeDetail: function(options) {
+		options = options || {};
+		if (!this.detail)
+			return;
+		const id = this.detail.id;
+		const trigger = this.resolveDetailTrigger(id, this.detail.trigger || this.detailTrigger);
+		this.pendingDetail = null;
+		this.unbindDetailEscape();
+		this.detail = null;
+		this.detailPanels = null;
+		this.detailTabButtons = null;
+		this.detailScroll = {};
+		this.detailTrigger = null;
+		this.detailRetryButton = null;
+		this.detailBody = null;
+		if (this.detailHost) {
+			dom.content(this.detailHost, []);
+			this.detailHost.hidden = true;
+		}
+		this.workspace?.classList.remove('cp-has-detail');
+		this.updateDetailRowMarks();
+		if (options.restoreFocus !== false && trigger && document.contains(trigger) && !trigger.disabled)
+			trigger.focus();
+		if (this.detailReturnScroll != null) {
+			window.scrollTo(0, this.detailReturnScroll);
+			this.detailReturnScroll = null;
+		}
+	},
+
+	setDetailTab: function(tabId, focusTab) {
+		if (!this.detail || !this.detailPanels || !this.detailPanels[tabId])
+			return;
+		const previous = this.detail.tab;
+		if (previous && this.detailBody)
+			this.detailScroll[previous] = this.detailBody.scrollTop;
+		this.detail.tab = tabId;
+		DETAIL_TABS.forEach(tab => {
+			const selected = tab.id === tabId;
+			const button = this.detailTabButtons[tab.id];
+			const panel = this.detailPanels[tab.id];
+			button.setAttribute('aria-selected', String(selected));
+			button.setAttribute('tabindex', selected ? '0' : '-1');
+			panel.hidden = !selected;
+		});
+		if (this.detailBody)
+			this.detailBody.scrollTop = this.detailScroll[tabId] || 0;
+		if (focusTab)
+			this.detailTabButtons[tabId].focus();
+	},
+
+	updateDetailRowMarks: function() {
+		if (!this.tableBody)
+			return;
+		const activeId = this.detail?.id;
+		this.tableBody.querySelectorAll('.cp-flow-row').forEach(row => {
+			const active = !!activeId && row.getAttribute('data-flow-id') === activeId;
+			if (active) {
+				row.classList.add('cp-flow-row-active');
+				row.setAttribute('aria-current', 'true');
+			} else {
+				row.classList.remove('cp-flow-row-active');
+				row.removeAttribute('aria-current');
+			}
+		});
+	},
+
+	renderDetail: function() {
+		if (!this.detail || !this.detailHost)
+			return;
+		this.bindDetailEscape();
+		const detail = this.detail;
+		const wasHidden = this.detailHost.hidden;
+		const narrow = this.narrowDetailLayout();
+		if (wasHidden && narrow)
+			this.detailReturnScroll = window.scrollY || 0;
+		if (wasHidden && !narrow)
+			this.detailReturnScroll = null;
+		const config = this.store.config || {};
+		const row = detail.flow || this.state.flows.find(flow => flow.id === detail.id);
+		this.closeButton = common.button('关闭', {
+			'class': 'btn cp-inspector-close',
+			'aria-label': '关闭 Flow 详情'
+		}, () => this.closeDetail());
+		const headerNodes = [
+			E('div', { 'class': 'cp-inspector-top' }, [
+				E('div', { 'class': 'cp-inspector-heading' }, [
+					E('span', { 'class': 'cp-inspector-kicker' }, '请求检查器'),
+					E('h3', { id: 'cp-flow-detail-title', 'class': 'cp-inspector-title' }, 'Flow 详情')
+				]),
+				this.closeButton
+			])
+		];
+		if (row) {
+			const method = row.method || '—';
+			const host = row.host || '—';
+			const path = row.path || '—';
+			const duration = row.duration_ms == null ? '—' : row.duration_ms + ' ms';
+			const group = statusGroup(row.status);
+			const tone = row.error || group === '5xx' ? 'error' : group === '4xx' ? 'warn' : group === 'other' ? 'neutral' : 'ok';
+			headerNodes.push(E('div', {
+				'class': 'cp-inspector-request',
+				title: [ method, host, path ].join(' ')
+			}, [
+				E('span', { 'class': 'cp-method' }, method),
+				E('span', { 'class': 'cp-inspector-host' }, host),
+				E('span', { 'class': 'cp-inspector-path' }, path)
+			]));
+			headerNodes.push(E('div', { 'class': 'cp-inspector-facts' }, [
+				row.status ? common.badge(String(row.status), tone) : E('span', { 'class': 'cp-muted' }, '无状态码'),
+				E('span', {}, duration),
+				E('span', {}, '↑ ' + common.formatBytes(row.request_bytes)),
+				E('span', {}, '↓ ' + common.formatBytes(row.response_bytes))
+			]));
+		} else {
+			headerNodes.push(E('div', { 'class': 'cp-inspector-request' }, [
+				E('span', { 'class': 'cp-code' }, detail.id)
+			]));
+		}
+
+		let bodyNodes;
+		this.detailPanels = null;
+		this.detailTabButtons = null;
+		this.detailRetryButton = null;
+		if (detail.loading) {
+			bodyNodes = [
+				E('div', { 'class': 'cp-inspector-state', role: 'status' }, [
+					E('span', { 'class': 'cp-spinner', 'aria-hidden': 'true' }),
+					E('span', {}, '正在读取详情…')
+				])
+			];
+		} else if (detail.error) {
+			const retry = this.detailRetryButton = common.button('重试', { 'class': 'btn' }, () => {
+				this.loadDetail(detail.id, retry, detail.trigger || this.detailTrigger);
+			});
+			bodyNodes = [
+				E('div', { 'class': 'cp-inspector-state cp-inspector-error', role: 'alert' }, [
+					E('p', {}, '读取详情失败：' + detail.error.message),
+					E('div', { 'class': 'cp-actions' }, [ retry ])
+				])
+			];
+		} else {
+			const flow = detail.flow;
+			const content = detail.content || {};
+			const protocolRecords = content.protocol_content || [];
+			const activeTab = DETAIL_TABS.some(tab => tab.id === detail.tab) ? detail.tab : 'overview';
+			detail.tab = activeTab;
+			const panels = this.detailPanels = {
+				overview: E('div', {
+					id: 'cp-flow-panel-overview', 'class': 'cp-detail-panel', role: 'tabpanel',
+					'aria-labelledby': 'cp-flow-tab-overview', tabindex: '0'
+				}, detailOverviewPanel(flow, config)),
+				request: E('div', {
+					id: 'cp-flow-panel-request', 'class': 'cp-detail-panel', role: 'tabpanel',
+					'aria-labelledby': 'cp-flow-tab-request', tabindex: '0'
+				}, detailRequestPanel(flow)),
+				response: E('div', {
+					id: 'cp-flow-panel-response', 'class': 'cp-detail-panel', role: 'tabpanel',
+					'aria-labelledby': 'cp-flow-tab-response', tabindex: '0'
+				}, detailResponsePanel(flow)),
+				protocol: E('div', {
+					id: 'cp-flow-panel-protocol', 'class': 'cp-detail-panel', role: 'tabpanel',
+					'aria-labelledby': 'cp-flow-tab-protocol', tabindex: '0'
+				}, protocolContentBlock(this.store.status, content))
+			};
+			const buttons = this.detailTabButtons = {};
+			const tabNodes = DETAIL_TABS.map(tab => {
+				let label = tab.label;
+				if (tab.id === 'protocol' && protocolRecords.length)
+					label += '（' + protocolRecords.length + '）';
+				const button = E('button', {
+					type: 'button', role: 'tab', id: 'cp-flow-tab-' + tab.id,
+					'class': 'cp-detail-tab', 'aria-controls': 'cp-flow-panel-' + tab.id,
+					'aria-selected': String(tab.id === activeTab),
+					tabindex: tab.id === activeTab ? '0' : '-1'
+				}, label);
+				button.addEventListener('click', () => this.setDetailTab(tab.id, false));
+				buttons[tab.id] = button;
+				panels[tab.id].hidden = tab.id !== activeTab;
+				return button;
+			});
+			const tablist = E('div', {
+				'class': 'cp-detail-tabs', role: 'tablist', 'aria-label': '请求详情内容'
+			}, tabNodes);
+			tablist.addEventListener('keydown', ev => {
+				const order = DETAIL_TABS.map(tab => tab.id);
+				let index = order.indexOf(this.detail.tab);
+				if (ev.key === 'ArrowRight' || ev.key === 'ArrowDown')
+					index = (index + 1) % order.length;
+				else if (ev.key === 'ArrowLeft' || ev.key === 'ArrowUp')
+					index = (index + order.length - 1) % order.length;
+				else if (ev.key === 'Home')
+					index = 0;
+				else if (ev.key === 'End')
+					index = order.length - 1;
+				else
+					return;
+				ev.preventDefault();
+				this.setDetailTab(order[index], true);
+			});
+			headerNodes.push(tablist);
+			bodyNodes = Object.values(panels);
+		}
+
+		const body = this.detailBody = E('div', { 'class': 'cp-inspector-body' }, bodyNodes);
+		dom.content(this.detailHost, [
+			E('div', { 'class': 'cp-inspector-head' }, headerNodes),
+			body
+		]);
+		this.detailHost.hidden = false;
+		this.workspace.classList.add('cp-has-detail');
+		this.updateDetailRowMarks();
+		if (narrow) {
+			if (!this.detailHost.contains(document.activeElement) && this.closeButton)
+				this.closeButton.focus();
+			if (wasHidden)
+				window.scrollTo(0, 0);
+		}
+	},
+
+	loadDetail: async function(id, button, trigger) {
+		if (this.pendingList || this.pendingDetail?.id === id)
+			return;
+		if (this.detail?.id === id && this.detail.flow)
+			return;
+		const previousTab = this.detail?.tab || 'overview';
+		this.detailTrigger = trigger || this.detailTrigger || button || null;
+		const ticket = { id };
+		this.setPendingDialog(null);
+		this.pendingDetail = ticket;
+		const summary = this.state.flows.find(row => row.id === id) || null;
+		this.detail = { id, loading: true, tab: previousTab, trigger: this.detailTrigger, summary };
+		this.renderDetail();
 		try {
 			const [ result, content ] = await Promise.all([
 				common.call('get_flow', { id }),
@@ -1468,54 +2085,45 @@ CP.views.define('flows', {
 					return { error: common.normalizeError(err) };
 				})
 			]);
-			if (ticket !== this.pendingDialog)
+			if (ticket !== this.pendingDetail)
 				return;
 			if (result?.flow?.id !== id)
 				throw new Error('get_flow 响应缺少匹配的会话');
 			this.showDetail(result.flow, content);
 		} catch (err) {
-			if (ticket === this.pendingDialog)
-				common.notifyError(err);
+			if (ticket === this.pendingDetail) {
+				const normalized = common.normalizeError(err);
+				common.notifyError(normalized);
+				this.showDetailError(id, normalized);
+			}
 		} finally {
-			if (ticket === this.pendingDialog)
-				this.setPendingDialog(null);
+			if (ticket === this.pendingDetail)
+				this.pendingDetail = null;
 		}
 	},
 
 	showDetail: function(flow, contentResult) {
-		var config = this.store.config || {};
-		var basic = common.kvTable([
-			[ 'Flow ID', E('span', { 'class': 'cp-code' }, [ flow.id || '—' ]) ],
-			[ '开始时间', common.formatTime(flow.started_at) ],
-			[ '完成时间', common.formatTime(flow.completed_at) ],
-			[ '设备', deviceLabel(config, flow.device_mac) ],
-			[ '协议', PROTOCOL_LABELS[flow.protocol] || flow.protocol || '—' ],
-			[ 'Host 来源', HOST_SOURCE_LABELS[flow.host_source] || flow.host_source || '—' ],
-			[ 'Host', flow.host || '—' ],
-			[ '方法', flow.method || '—' ],
-			[ '路径', E('span', { 'class': 'cp-code' }, [ flow.path || '—' ]) ],
-			[ '状态', flow.status ? String(flow.status) : '—' ],
-			[ '耗时', flow.duration_ms == null ? '—' : flow.duration_ms + ' ms' ],
-			[ '请求字节', common.formatBytes(flow.request_bytes) ],
-			[ '响应字节', common.formatBytes(flow.response_bytes) ],
-			[ '上游', upstreamLabel(flow) ],
-			[ '路由', flow.route_id || '—' ],
-			[ '错误', flow.error ? E('span', { 'class': 'cp-warn' }, [ flow.error ]) : '—' ]
-		]);
+		this.detail = {
+			id: flow.id,
+			flow,
+			content: contentResult || {},
+			tab: this.detail?.tab || 'overview',
+			trigger: this.detailTrigger || this.detail?.trigger || null
+		};
+		this.detailScroll = {};
+		this.renderDetail();
+	},
 
-		var contentNodes = [
-			E('h4', {}, '基本信息'),
-			basic,
-			E('h4', {}, [ '请求头' ]),
-			E('pre', { 'class': 'cp-pre' }, [ headerText(flow.request_headers) ]),
-			E('h4', {}, [ '响应头' ]),
-			E('pre', { 'class': 'cp-pre' }, [ headerText(flow.response_headers) ]),
-			sampleBlock('请求正文样本', flow.request_body_sample),
-			sampleBlock('响应正文样本', flow.response_body_sample)
-		].concat(protocolContentBlock(this.store.status, contentResult));
-		const trigger = this.pendingDialog?.button;
-		common.dialog('Flow 详情', contentNodes, null,
-			() => trigger && document.contains(trigger) && !trigger.disabled ? trigger : this.queryButton);
+	showDetailError: function(id, error) {
+		const summary = this.state.flows.find(row => row.id === id) || null;
+		this.detail = {
+			id,
+			error: common.normalizeError(error),
+			tab: this.detail?.tab || 'overview',
+			trigger: this.detailTrigger || this.detail?.trigger || null,
+			summary
+		};
+		this.renderDetail();
 	}
 });
 })(window.CaptureProxy);
