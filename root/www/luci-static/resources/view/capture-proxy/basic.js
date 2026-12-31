@@ -23,8 +23,73 @@ var CONTROL_CHARACTER_PATTERN = /[\u0000-\u001F\u007F-\u009F]/;
 var GO_SPACE_PATTERN = /[\t\n\v\f\r \u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]/;
 var SERVICE_LOG_HINT = '如需排查详情，请查看“状态 → 系统日志”。';
 var CONFIG_LOG_HINT = '请确认服务运行正常后重试；如持续失败，可查看“状态 → 系统日志”。';
-var PAGE_INTRO = '本页管理服务启停、全局捕获与独立 Web 入口凭据；设备、上游与路由、Flows、插件、诊断和其它业务设置请在独立 Web 控制台中管理。';
-var SERVICE_DEFAULT_NOTE = '服务默认不启动，设备重启后保持关闭；页面上的启动、停止与重启不会设置开机自启。';
+var PAGE_INTRO = '管理服务启停、全局捕获与独立 Web 访问；其他业务设置请在独立 Web 控制台中管理。';
+var SERVICE_DEFAULT_NOTE = '默认不随系统启动，设备重启后保持关闭；本页操作不会设置开机自启。';
+var PAGE_STYLE = [
+	'.capture-proxy-page .cp-page-head{display:flex;align-items:baseline;flex-wrap:wrap;gap:6px 12px;margin-bottom:10px}',
+	'.capture-proxy-page .cp-page-head h2{margin:0}',
+	'.capture-proxy-page .cp-page-intro{margin:0;color:var(--text-color-medium);font-size:13px;line-height:18px}',
+	'.capture-proxy-page .cp-panel{background:var(--background-color-low);border:1px solid var(--border-color-low);border-radius:4px;padding:12px 14px;margin-bottom:12px}',
+	'.capture-proxy-page .cp-overview-grid{display:grid;grid-template-columns:minmax(0, 1.15fr) minmax(0, 1fr);gap:10px 18px;align-items:start}',
+	'.capture-proxy-page .cp-overview-single .cp-overview-grid{grid-template-columns:minmax(0, 1fr)}',
+	'.capture-proxy-page .cp-overview-grid > .cp-status-block + .cp-status-block{padding-left:18px;border-left:1px solid var(--border-color-medium)}',
+	'.capture-proxy-page .cp-block-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px 10px;margin-bottom:3px}',
+	'.capture-proxy-page .cp-block-head h3{margin:0}',
+	'.capture-proxy-page .cp-status-badge{display:inline-flex;align-items:center;gap:6px;font-size:12px;line-height:18px;font-weight:600;white-space:nowrap;color:var(--text-color-high)}',
+	'.capture-proxy-page .cp-status-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:currentColor;flex:none}',
+	'.capture-proxy-page .cp-status-success .cp-status-dot{background:var(--success-color-high)}',
+	'.capture-proxy-page .cp-status-warning .cp-status-dot{background:var(--warn-color-high)}',
+	'.capture-proxy-page .cp-status-error .cp-status-dot{background:var(--error-color-high)}',
+	'.capture-proxy-page .cp-status-info .cp-status-dot{background:var(--primary-color-high)}',
+	'.capture-proxy-page .cp-status-muted .cp-status-dot{background:var(--text-color-low)}',
+	'.capture-proxy-page .cp-status-description{margin:3px 0 0;font-size:13px;line-height:18px;overflow-wrap:anywhere}',
+	'.capture-proxy-page .cp-footnote{margin:3px 0 0;color:var(--text-color-medium);font-size:12px;line-height:17px;overflow-wrap:anywhere}',
+	'.capture-proxy-page .cp-web-meta{margin:3px 0 0;font-size:13px;line-height:18px;overflow-wrap:anywhere}',
+	'.capture-proxy-page .cp-web-meta code{font-size:12px;background:transparent;color:inherit}',
+	'.capture-proxy-page .cp-web-entry{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px;margin-top:6px}',
+	'.capture-proxy-page .cp-url{font-size:12px;line-height:17px;color:var(--text-color-medium);word-break:break-all}',
+	'.capture-proxy-page .cp-actions{display:flex;align-items:center;flex-wrap:wrap;gap:6px}',
+	'.capture-proxy-page .cp-actions .cbi-button{margin:0}',
+	'.capture-proxy-page .cp-action-note{margin:4px 0 0;color:var(--text-color-medium);font-size:12px;line-height:17px;overflow-wrap:anywhere}',
+	'.capture-proxy-page .cp-action-note:empty{display:none}',
+	'.capture-proxy-page .cp-overview .cp-actions{margin-top:8px}',
+	'.capture-proxy-page .cp-config-head{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:8px}',
+	'.capture-proxy-page .cp-config-head h3{margin:0}',
+	'.capture-proxy-page .cp-fieldset{border:0;margin:0 0 10px;padding:0;min-width:0}',
+	'.capture-proxy-page .cp-fieldset legend{font-size:13px;line-height:18px;font-weight:600;margin:0 0 5px;padding:0;color:var(--text-color-high)}',
+	'.capture-proxy-page .cp-checkbox-row{display:flex;align-items:center;flex-wrap:wrap;gap:4px 8px}',
+	'.capture-proxy-page .cp-checkbox-label{display:inline-flex;align-items:center;gap:6px;margin:0;padding:0;font-size:13px;line-height:18px;color:var(--text-color-high);text-align:left;width:auto;flex:none}',
+	'.capture-proxy-page .cp-checkbox-label input{width:auto;margin:0}',
+	'.capture-proxy-page .cp-effect{display:inline-block;padding:0 6px;border-radius:9px;background:var(--background-color-medium);color:var(--text-color-high);font-size:12px;line-height:18px;font-weight:400;white-space:nowrap}',
+	'.capture-proxy-page .cp-effect-restart{background:var(--warn-color-low);color:var(--on-warn-color)}',
+	'.capture-proxy-page .cp-effect-immediate{background:var(--success-color-low);color:var(--on-success-color)}',
+	'.capture-proxy-page .cp-field-grid{display:grid;grid-template-columns:repeat(3, minmax(0, 1fr));gap:8px 14px;align-items:start}',
+	'.capture-proxy-page .cp-field{min-width:0}',
+	'.capture-proxy-page .cp-field-label{display:flex;align-items:center;flex-wrap:wrap;gap:4px 6px;font-size:13px;line-height:18px;margin:0 0 3px;padding:0;color:var(--text-color-high);text-align:left;width:auto;flex:none}',
+	'.capture-proxy-page .cp-field input.cbi-input-text{width:100%;margin:0}',
+	'.capture-proxy-page .cp-helper{margin:3px 0 0;color:var(--text-color-medium);font-size:12px;line-height:17px;overflow-wrap:anywhere}',
+	'.capture-proxy-page .cp-field-error{margin:3px 0 0;color:var(--error-color-high);font-size:12px;line-height:17px;overflow-wrap:anywhere}',
+	'.capture-proxy-page .cp-field-error:empty{display:none}',
+	'.capture-proxy-page .cp-field-invalid input{color:var(--error-color-high);border-color:var(--error-color-medium)}',
+	'.capture-proxy-page .cp-help{margin:2px 0 0;color:var(--text-color-medium);font-size:12px;line-height:17px;overflow-wrap:anywhere}',
+	'.capture-proxy-page .cp-help summary{cursor:pointer;color:var(--text-color-high)}',
+	'.capture-proxy-page .cp-help ul{margin:4px 0 0 18px;padding:0}',
+	'.capture-proxy-page .cp-help li{margin:1px 0}',
+	'.capture-proxy-page .cp-save-feedback{margin:0 0 8px}',
+	'.capture-proxy-page .cp-save-feedback:empty{display:none}',
+	'.capture-proxy-page .cp-save-feedback:focus-visible{outline:2px solid var(--primary-color-high);outline-offset:2px}',
+	'.capture-proxy-page .cp-config-actions{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-top:10px;padding-top:10px;border-top:1px solid var(--border-color-low)}',
+	'.capture-proxy-page .cp-dirty-state{color:var(--text-color-medium);font-size:12px;line-height:18px}',
+	'.capture-proxy-page .cp-dirty-state.is-dirty{color:var(--warn-color-high);font-weight:600}',
+	'.capture-proxy-page .cp-overview .alert-message{margin:8px 0 0}',
+	'.capture-proxy-page .cp-config .alert-message{margin:0 0 8px}',
+	'.capture-proxy-page .cp-save-feedback .alert-message{margin-bottom:0}',
+	'.capture-proxy-page .alert-message{overflow-wrap:anywhere}',
+	'.capture-proxy-page .cp-service-block:focus-visible{outline:2px solid var(--primary-color-high);outline-offset:2px}',
+	'@media (max-width: 840px){.capture-proxy-page .cp-field-grid{grid-template-columns:repeat(2, minmax(0, 1fr))}}',
+	'@media (max-width: 720px){.capture-proxy-page .cp-overview-grid{grid-template-columns:minmax(0, 1fr)}.capture-proxy-page .cp-overview-grid > .cp-status-block + .cp-status-block{padding-left:0;padding-top:10px;border-left:0;border-top:1px solid var(--border-color-medium)}.capture-proxy-page .cp-page-head{display:block}.capture-proxy-page .cp-page-intro{margin-top:2px}}',
+	'@media (max-width: 520px){.capture-proxy-page .cp-field-grid{grid-template-columns:minmax(0, 1fr)}.capture-proxy-page .cp-panel{padding:10px 11px}.capture-proxy-page .cp-config-actions{align-items:flex-start}.capture-proxy-page .cp-config-actions .cp-actions{width:100%}}'
+].join('\n');
 
 var api = {
 	get_basic: rpc.declare({
@@ -176,17 +241,6 @@ function delay(ms) {
 	});
 }
 
-function notify(type, message) {
-	if (typeof(ui.addNotification) !== 'function')
-		return;
-	var node = E('p', {}, [ message ]);
-	// 兼容 OpenWrt 24.10 与较新的 addNotification 参数形式。
-	if (ui.addNotification.length >= 3)
-		ui.addNotification(null, node, null, type);
-	else
-		ui.addNotification(null, node, type);
-}
-
 function hasWritePermission() {
 	return !!(L && typeof(L.hasViewPermission) === 'function' && L.hasViewPermission());
 }
@@ -194,19 +248,6 @@ function hasWritePermission() {
 function uiError(err, title, hint) {
 	err = normalizeError(err);
 	return { title: title, message: err.message, hint: hint || '' };
-}
-
-function valueRow(title, value, description, forId) {
-	var labelAttrs = { 'class': 'cbi-value-title' };
-	if (forId)
-		labelAttrs['for'] = forId;
-	var field = E('div', { 'class': 'cbi-value-field' }, Array.isArray(value) ? value : [ value ]);
-	if (description)
-		field.appendChild(E('div', { 'class': 'cbi-value-description' }, [ description ]));
-	return E('div', { 'class': 'cbi-value' }, [
-		E('label', labelAttrs, [ title ]),
-		field
-	]);
 }
 
 function pageButton(label, className, handler) {
@@ -230,7 +271,26 @@ function alertNode(type, title, messages, actions) {
 	var attrs = { 'class': 'alert-message ' + type };
 	if (type === 'error')
 		attrs.role = 'alert';
+	else if (type === 'info' || type === 'success' || type === 'warning')
+		attrs.role = 'status';
 	return E('div', attrs, children);
+}
+
+function statusBadge(text, tone) {
+	return E('span', { 'class': 'cp-status-badge cp-status-' + tone }, [
+		E('span', { 'class': 'cp-status-dot', 'aria-hidden': 'true' }, []),
+		E('span', {}, [ text ])
+	]);
+}
+
+function effectTag(text, tone) {
+	return E('span', { 'class': 'cp-effect cp-effect-' + tone }, [ text ]);
+}
+
+function pageStyleNode() {
+	var style = E('style', {}, []);
+	style.textContent = PAGE_STYLE;
+	return style;
 }
 
 function setNodeText(node, text) {
@@ -631,6 +691,7 @@ return view.extend({
 		this.revertButton = undefined;
 		this.dirtyIndicator = undefined;
 		this.saveFeedbackNode = undefined;
+		this.serviceBlock = undefined;
 		this.serviceRestartButton = undefined;
 		this.serviceRestartHint = undefined;
 		this.fieldInputs = {};
@@ -640,26 +701,30 @@ return view.extend({
 
 	draw: function() {
 		this.clearFormRefs();
+		if (this.root)
+			this.root.setAttribute('aria-busy', this.busy ? 'true' : 'false');
 		var nodes = [
-			E('h2', {}, [ '基础设置' ]),
-			E('p', {}, [ PAGE_INTRO ])
+			pageStyleNode(),
+			E('div', { 'class': 'cp-page-head' }, [
+				E('h2', {}, [ '基础设置' ]),
+				E('p', { 'class': 'cp-page-intro' }, [ PAGE_INTRO ])
+			])
 		];
 		if (!hasWritePermission()) {
 			nodes.push(alertNode('notice', '只读模式', [
-				'当前账号只能查看状态与基础设置，不能启动、停止、重启或保存。最终写入权限由服务端权限配置决定。'
+				'当前账号只能查看状态与配置，不能执行写操作。'
 			], []));
 		}
 		if (!this.serviceKnown) {
 			nodes.push(this.buildServiceSection());
 		} else {
 			nodes.push(this.buildServiceSection());
-			if (this.serviceRunning && !isServiceTransition(this.activity)) {
-				if (this.store) {
-					nodes.push(this.buildWebSection());
-					nodes.push(this.buildConfigSection());
-				} else if (this.configError) {
-					nodes.push(this.buildConfigErrorSection());
-				}
+			if (this.serviceRunning && isServiceTransition(this.activity)) {
+				nodes.push(this.buildConfigPlaceholder());
+			} else if (this.serviceRunning && this.store) {
+				nodes.push(this.buildConfigSection());
+			} else if (this.serviceRunning && this.configError) {
+				nodes.push(this.buildConfigErrorSection());
 			}
 		}
 		dom.content(this.root, nodes);
@@ -685,6 +750,7 @@ return view.extend({
 	},
 
 	serviceStateDescription: function() {
+		var writable = hasWritePermission();
 		if (this.activity === 'start')
 			return this.startPending
 				? '正在清理残留实例，并等待服务重新启动。'
@@ -697,42 +763,91 @@ return view.extend({
 				: '正在重启服务：正在停止当前实例并等待清理完成。';
 		if (this.activity === 'refresh')
 			return '正在重新读取服务状态与基础设置。';
+		if (this.activity === 'save')
+			return '正在保存基础设置并读取最新状态。';
+		if (this.activity === 'conflict')
+			return '配置版本已变化，正在读取最新配置。';
+		if (this.conflict && this.serviceKnown && this.serviceRunning)
+			return this.conflict.latestReady
+				? '基础设置存在版本冲突，请重新加载最新配置或确认覆盖后再保存。'
+				: '基础设置存在版本冲突，最新配置读取失败，请先重试读取。';
 		if (!this.serviceKnown)
-			return '无法读取服务状态，暂不能执行服务操作。请重试读取。';
+			return writable ? '无法读取服务状态，暂不能执行服务操作。请重试读取。'
+				: '无法读取服务状态；当前账号只读，可重试读取。';
 		if (this.serviceRunning)
-			return '服务正在运行。可停止或重启服务，并修改下方基础设置。停止会关闭独立 Web、MCP 与捕获并清理网络规则。';
+			return writable ? '可修改配置，或停止、重启服务。'
+				: '当前账号只读，仅可查看服务状态与配置。';
 		if (this.serviceActive)
-			return '检测到后台实例尚未退出或正在等待重启，管理接口暂不可用。启动服务会先清理残留，停止服务会清理并保持关闭。';
-		return '服务已停止，独立 Web、MCP 与捕获不可用。启动服务后可读取并修改基础设置。';
+			return writable ? '后台实例尚未退出或正在等待重启，管理接口暂不可用。启动会先清理残留，停止会清理并保持关闭。'
+				: '后台实例尚未退出或正在等待重启，管理接口暂不可用。当前账号只读。';
+		return writable ? '服务已停止，独立 Web、MCP 与捕获不可用。启动服务后可读取并修改基础设置。'
+			: '服务已停止，独立 Web、MCP 与捕获不可用。当前账号只读。';
 	},
 
 	buildServiceSection: function() {
+		var blocks = [ this.buildServiceBlock() ];
+		if (this.serviceKnown && this.serviceRunning && this.store) {
+			blocks.push(isServiceTransition(this.activity)
+				? this.buildWebPlaceholder()
+				: this.buildWebBlock());
+		}
+		return E('section', {
+			'class': 'cbi-section cp-panel cp-overview' + (blocks.length === 1 ? ' cp-overview-single' : ''),
+			'aria-label': '服务与访问状态'
+		}, [
+			E('div', { 'class': 'cp-overview-grid' }, blocks)
+		]);
+	},
+
+	serviceStateTone: function() {
+		if (isServiceTransition(this.activity))
+			return 'info';
+		if (!this.serviceKnown)
+			return 'error';
+		if (this.serviceRunning)
+			return 'success';
+		if (this.serviceActive)
+			return 'warning';
+		return 'muted';
+	},
+
+	buildServiceBlock: function() {
 		var self = this;
 		var nodes = [
-			E('h3', {}, [ '服务状态' ]),
-			valueRow('服务状态', E('strong', {}, [ this.serviceStateLabel() ])),
-			E('p', {}, [ this.serviceStateDescription() ]),
-			E('p', {}, [ SERVICE_DEFAULT_NOTE ])
+			E('div', { 'class': 'cp-block-head' }, [
+				E('h3', {}, [ '服务状态' ]),
+				statusBadge(this.serviceStateLabel(), this.serviceStateTone())
+			]),
+			E('p', { 'class': 'cp-status-description' }, [ this.serviceStateDescription() ])
 		];
-		var actions = [];
+		if (this.serviceKnown && !isServiceTransition(this.activity))
+			nodes.push(E('p', { 'class': 'cp-footnote' }, [ SERVICE_DEFAULT_NOTE ]));
 		if (this.serviceError) {
 			var errorActions = [];
 			if (!this.serviceKnown && !this.busy) {
-				errorActions.push(pageButton('重试', 'cbi-button cbi-button-action', function() {
-					self.refreshState({ announce: false });
+				errorActions.push(pageButton('重试', 'cbi-button-action', function() {
+					self.refreshState();
 				}));
 			}
 			nodes.push(alertNode('error', this.serviceError.title,
 				[ this.serviceError.message, this.serviceError.hint ], errorActions));
 		}
+		var actions = [];
 		if (this.serviceKnown && this.activity !== 'restart') {
 			var disabled = this.busy || !hasWritePermission();
 			if (!this.serviceRunning) {
-				var startButton = pageButton('启动服务', 'cbi-button-action', function() {
+				var startButton = pageButton('启动服务', 'cbi-button-apply', function() {
 					self.startService();
 				});
 				startButton.disabled = disabled;
 				actions.push(startButton);
+			}
+			if (this.serviceRunning) {
+				this.serviceRestartButton = pageButton('重启服务', 'cbi-button-action', function() {
+					self.requestRestart();
+				});
+				this.serviceRestartButton.disabled = disabled;
+				actions.push(this.serviceRestartButton);
 			}
 			if (this.serviceRunning || this.serviceActive) {
 				var stopButton = pageButton('停止服务', 'cbi-button-negative', function() {
@@ -741,26 +856,104 @@ return view.extend({
 				stopButton.disabled = disabled;
 				actions.push(stopButton);
 			}
-			if (this.serviceRunning) {
-				this.serviceRestartButton = pageButton('重启服务', 'cbi-button-negative', function() {
-					self.requestRestart();
-				});
-				this.serviceRestartButton.disabled = disabled;
-				actions.push(this.serviceRestartButton);
-			}
-			var refreshButton = pageButton('刷新状态', 'cbi-button-action', function() {
+			var refreshButton = pageButton('刷新状态', 'cbi-button-neutral', function() {
 				self.requestRefresh();
 			});
 			refreshButton.disabled = this.busy;
 			actions.push(refreshButton);
 		}
 		if (actions.length)
-			nodes.push(E('div', { 'class': 'cbi-page-actions' }, actions));
+			nodes.push(E('div', { 'class': 'cp-actions' }, actions));
 		if (this.serviceRestartButton) {
-			this.serviceRestartHint = E('div', { 'class': 'cbi-value-description' }, []);
+			this.serviceRestartHint = E('div', {
+				'class': 'cp-action-note',
+				'role': 'status',
+				'aria-live': 'polite'
+			}, []);
 			nodes.push(this.serviceRestartHint);
 		}
-		return E('div', { 'class': 'cbi-section' }, nodes);
+		this.serviceBlock = E('div', {
+			'class': 'cp-status-block cp-service-block',
+			'tabindex': '-1'
+		}, nodes);
+		return this.serviceBlock;
+	},
+
+	buildWebBlock: function() {
+		var store = this.store || {};
+		var web = store.web || {};
+		var status = store.web_status || {};
+		var running = !!status.running;
+		var label = running
+			? (status.restart_required ? '待重启' : '运行中')
+			: (status.last_error ? '启动失败' : '未运行');
+		var tone = running
+			? (status.restart_required ? 'warning' : 'success')
+			: (status.last_error ? 'error' : 'warning');
+		var nodes = [
+			E('div', { 'class': 'cp-block-head' }, [
+				E('h3', {}, [ '独立 Web 控制台' ]),
+				statusBadge(label, tone)
+			])
+		];
+		if (running) {
+			nodes.push(E('p', { 'class': 'cp-web-meta' }, [
+				'实际监听 ',
+				E('code', {}, [ status.bound_listen || '未确认（缺少实际绑定地址）' ])
+			]));
+			if (status.restart_required) {
+				nodes.push(E('p', { 'class': 'cp-web-meta' }, [
+					'当前实例监听 ',
+					E('code', {}, [ status.listen || '未确认' ]),
+					'；已保存的监听地址 ',
+					E('code', {}, [ web.listen || '未填写' ]),
+					'，需在“服务状态”确认“重启服务”后生效。'
+				]));
+			}
+			var entry = resolveWebEntry(status);
+			if (entry.url) {
+				nodes.push(E('div', { 'class': 'cp-web-entry' }, [
+					E('a', {
+						'class': 'cbi-button cbi-button-action',
+						href: entry.url,
+						target: '_blank',
+						rel: 'noopener noreferrer'
+					}, [ '打开独立 Web' ]),
+					E('span', { 'class': 'cp-url' }, [ entry.url ])
+				]));
+			} else {
+				nodes.push(E('p', { 'class': 'cp-status-description' }, [ entry.reason ]));
+			}
+			if (status.last_error)
+				nodes.push(E('p', { 'class': 'cp-status-description' }, [ '最近错误：' + status.last_error ]));
+		} else if (status.last_error) {
+			nodes.push(alertNode('error', 'Web 控制台启动失败', [
+				status.last_error,
+				'排除监听地址占用或配置问题后，请在“服务状态”确认“重启服务”重试。'
+			], []));
+		} else {
+			nodes.push(alertNode('warning', 'Web 控制台尚未就绪', [
+				'服务运行中，但未确认 Web 运行状态，也没有记录到启动错误。请稍后刷新状态确认。'
+			], []));
+		}
+		return E('div', { 'class': 'cp-status-block cp-web-block' }, nodes);
+	},
+
+	buildWebPlaceholder: function() {
+		var message = '服务操作进行中，Web 状态将在完成后更新。';
+		if (this.activity === 'refresh')
+			message = '正在重新读取服务状态与基础设置。';
+		else if (this.activity === 'restart')
+			message = '服务重启中，Web 状态将在就绪后更新。';
+		else if (this.activity === 'stop')
+			message = '服务停止中，Web 状态将在停止后更新。';
+		return E('div', { 'class': 'cp-status-block cp-web-block cp-placeholder' }, [
+			E('div', { 'class': 'cp-block-head' }, [
+				E('h3', {}, [ '独立 Web 控制台' ]),
+				statusBadge('更新中', 'info')
+			]),
+			E('p', { 'class': 'cp-status-description' }, [ message ])
+		]);
 	},
 
 	buildConfigErrorSection: function() {
@@ -769,80 +962,29 @@ return view.extend({
 		if (!error)
 			return E('div', {});
 		var retry = pageButton('重试', 'cbi-button-action', function() {
-			self.refreshState({ announce: false });
+			self.refreshState();
 		});
 		retry.disabled = this.busy;
-		return E('div', { 'class': 'cbi-section' }, [
+		return E('section', { 'class': 'cbi-section cp-panel cp-config' }, [
+			E('div', { 'class': 'cp-config-head' }, [ E('h3', {}, [ '配置' ]) ]),
 			alertNode('error', error.title, [ error.message, error.hint ], [ retry ])
 		]);
 	},
 
-	buildWebSection: function() {
-		var self = this;
-		var store = this.store || {};
-		var web = store.web || {};
-		var status = store.web_status || {};
-		var rows = [];
-		var bindingAlert = null;
-
-		if (status.running) {
-			rows.push(valueRow('运行状态', E('strong', {}, [ '运行中' ])));
-			rows.push(valueRow('当前实际监听', status.bound_listen || '未确认（缺少实际绑定地址）'));
-			var entry = resolveWebEntry(status);
-			if (entry.url) {
-				rows.push(valueRow('打开独立 Web', [
-					E('a', {
-						'class': 'cbi-button cbi-button-action',
-						href: entry.url,
-						target: '_blank',
-						rel: 'noopener noreferrer'
-					}, [ '打开独立 Web' ]),
-					E('div', { 'class': 'cbi-value-description' }, [ entry.url ])
-				]));
-			} else {
-				rows.push(valueRow('打开独立 Web', E('span', {}, [ entry.reason ])));
-			}
-			if (status.last_error)
-				rows.push(valueRow('最近错误', status.last_error));
-			if (status.restart_required) {
-				bindingAlert = alertNode('warning', 'Web 监听地址需要重启服务后生效。', [
-					'当前实例监听地址为 ' + (status.listen || '未确认') +
-						'，已保存的监听地址为 ' + (web.listen || '未填写') + '。',
-					'保存不会自动重启；请在服务状态区确认“重启服务”，将先停止服务，再启动并重新读取配置。'
-				], []);
-			}
-		} else {
-			rows.push(valueRow('运行状态', E('strong', {}, [ '未运行' ])));
-			if (status.last_error) {
-				bindingAlert = alertNode('error', 'Web 控制台启动失败', [
-					status.last_error,
-					'排除监听地址占用或配置问题后，请在服务状态区确认“重启服务”重试。'
-				], []);
-			} else {
-				bindingAlert = alertNode('warning', 'Web 控制台尚未就绪', [
-					'当前服务运行中，但未确认 Web 运行状态，也没有记录到启动错误。请稍后刷新状态确认。'
-				], []);
-			}
-		}
-
-		var children = [ E('h3', {}, [ '独立 Web 控制台' ]) ].concat(rows);
-		if (bindingAlert)
-			children.push(bindingAlert);
-		return E('div', { 'class': 'cbi-section' }, children);
-	},
-
-	buildFieldRow: function(field, title, control, description) {
+	buildFieldRow: function(field, title, control, effect, helper) {
 		var errorNode = E('div', {
 			id: 'cp-basic-' + field + '-error',
-			'class': 'cbi-value-description'
+			'class': 'cp-field-error',
+			'role': 'alert'
 		}, []);
-		var wrapper = E('div', { 'class': 'cbi-value' }, [
-			E('label', { 'class': 'cbi-value-title', 'for': 'cp-basic-' + field }, [ title ]),
-			E('div', { 'class': 'cbi-value-field' }, [
-				control,
-				E('div', { 'class': 'cbi-value-description' }, [ description ]),
-				errorNode
-			])
+		var wrapper = E('div', { 'class': 'cp-field' }, [
+			E('label', { 'class': 'cp-field-label', 'for': 'cp-basic-' + field }, [
+				title,
+				effectTag(effect.text, effect.tone)
+			]),
+			control,
+			E('p', { id: 'cp-basic-' + field + '-help', 'class': 'cp-helper' }, [ helper ]),
+			errorNode
 		]);
 		this.fieldErrors[field] = errorNode;
 		this.fieldWrappers[field] = wrapper;
@@ -869,7 +1011,8 @@ return view.extend({
 		this.captureInput = E('input', {
 			type: 'checkbox',
 			id: 'cp-basic-capture',
-			checked: captureValue ? 'checked' : null
+			checked: captureValue ? 'checked' : null,
+			'aria-describedby': 'cp-basic-capture-help'
 		});
 		this.captureInput.disabled = disabled;
 		this.captureInput.addEventListener('change', function() {
@@ -883,7 +1026,7 @@ return view.extend({
 			'class': 'cbi-input-text',
 			value: listenValue,
 			autocomplete: 'off',
-			'aria-describedby': 'cp-basic-listen-error'
+			'aria-describedby': 'cp-basic-listen-help cp-basic-listen-error'
 		});
 		this.listenInput.disabled = disabled;
 		this.listenInput.addEventListener('input', function() {
@@ -900,7 +1043,7 @@ return view.extend({
 			'class': 'cbi-input-text',
 			value: usernameValue,
 			autocomplete: 'off',
-			'aria-describedby': 'cp-basic-username-error'
+			'aria-describedby': 'cp-basic-username-help cp-basic-username-error'
 		});
 		this.usernameInput.disabled = disabled;
 		this.usernameInput.addEventListener('input', function() {
@@ -918,7 +1061,7 @@ return view.extend({
 			autocomplete: 'new-password',
 			placeholder: '留空保持不变',
 			value: passwordValue,
-			'aria-describedby': 'cp-basic-password-error'
+			'aria-describedby': 'cp-basic-password-help cp-basic-password-error'
 		});
 		this.passwordInput.disabled = disabled;
 		this.passwordInput.addEventListener('input', function() {
@@ -929,19 +1072,28 @@ return view.extend({
 		});
 		this.fieldInputs.password = this.passwordInput;
 
-		var captureRow = valueRow('启用全局捕获', this.captureInput,
-			'保存后立即生效。关闭后所有设备停止捕获与 QUIC 拒绝，已缓存 fake 租约在到期前直通。', 'cp-basic-capture');
+		var captureRow = E('div', { 'class': 'cp-checkbox-row' }, [
+			E('label', { 'class': 'cp-checkbox-label', 'for': 'cp-basic-capture' }, [
+				this.captureInput,
+				E('span', {}, [ '启用全局捕获' ])
+			]),
+			effectTag('立即生效', 'immediate')
+		]);
+		var captureHelper = E('p', {
+			id: 'cp-basic-capture-help',
+			'class': 'cp-helper'
+		}, [ '关闭后停止捕获与 QUIC 拒绝。' ]);
 		var listenRow = this.buildFieldRow('listen', 'Web 监听地址', this.listenInput,
-			'格式为 host:port；主机可留空（监听所有接口）、localhost 或 IP 地址，IPv6 使用方括号。端口范围 ' +
-			WEB_LISTEN_MIN_PORT + '–' + WEB_LISTEN_MAX_PORT + '；修改后需重启服务生效。');
+			{ text: '需重启', tone: 'restart' }, '修改后需重启服务生效。');
 		var usernameRow = this.buildFieldRow('username', '管理员用户名', this.usernameInput,
-			'保存后立即生效；修改用户名会使所有独立 Web 会话立即失效。必填，最多 ' +
-			WEB_USERNAME_MAX_BYTES + ' 字节，不能包含控制字符。');
+			{ text: '立即生效', tone: 'immediate' }, '保存后立即生效；修改后现有会话失效。');
 		var passwordDescription = '当前状态：' + (web.password_set ? '已设置' : '未设置') +
 			'。留空保持不变；填写后替换密码，并使所有独立 Web 会话立即失效。至少 ' +
 			WEB_PASSWORD_MIN_RUNES + ' 个字符、最多 ' + WEB_PASSWORD_MAX_BYTES +
 			' 字节，不能全为空白或包含控制字符。';
-		var passwordRow = this.buildFieldRow('password', '管理员密码', this.passwordInput, passwordDescription);
+		var passwordRow = this.buildFieldRow('password', '管理员密码', this.passwordInput,
+			{ text: '立即生效', tone: 'immediate' },
+			web.password_set ? '已设置；留空保持不变，修改后会话失效。' : '未设置；填写新密码后保存。');
 
 		this.revertButton = pageButton('撤销修改', 'cbi-button-reset', function() {
 			self.revertChanges();
@@ -949,35 +1101,77 @@ return view.extend({
 		this.saveButton = pageButton('保存更改', 'cbi-button-apply', function() {
 			self.save();
 		});
-		this.dirtyIndicator = E('div', { 'class': 'cbi-value-description' }, []);
-		this.saveFeedbackNode = E('div', { id: 'cp-basic-save-feedback' }, []);
+		this.dirtyIndicator = E('div', { 'class': 'cp-dirty-state' }, []);
+		this.saveFeedbackNode = E('div', {
+			id: 'cp-basic-save-feedback',
+			'class': 'cp-save-feedback',
+			tabindex: '-1'
+		}, []);
 
-		var nodes = [];
-		nodes.push(E('div', { 'class': 'cbi-section' }, [
-			E('h3', {}, [ '全局捕获' ]),
-			captureRow
-		]));
+		var captureGroup = E('fieldset', { 'class': 'cp-fieldset' }, [
+			E('legend', {}, [ '全局捕获' ]),
+			captureRow,
+			captureHelper
+		]);
 		var adminNodes = [
-			E('h3', {}, [ '独立 Web 管理员' ]),
-			listenRow,
-			usernameRow,
-			passwordRow
+			E('legend', {}, [ '独立 Web 管理员' ]),
+			E('div', { 'class': 'cp-field-grid' }, [
+				listenRow,
+				usernameRow,
+				passwordRow
+			])
 		];
 		if (!web.password_set) {
 			adminNodes.push(alertNode('warning', '尚未设置管理员密码。', [
 				'留空保存不会设置密码；如需独立 Web 登录，请填写新密码后保存。'
 			], []));
 		}
-		nodes.push(E('div', { 'class': 'cbi-section' }, adminNodes));
-		nodes.push(E('div', { 'class': 'cbi-section' }, [
-			this.dirtyIndicator,
-			E('div', { 'class': 'cbi-page-actions' }, [ this.revertButton, this.saveButton ]),
-			this.saveFeedbackNode
-		]));
+		var webGroup = E('fieldset', { 'class': 'cp-fieldset' }, adminNodes);
+		var helpDetails = E('details', { 'class': 'cp-help' }, [
+			E('summary', {}, [ '格式与限制' ]),
+			E('ul', {}, [
+				E('li', {}, [
+					'Web 监听地址：格式为 host:port；主机可留空（监听所有接口）、localhost 或 IP 地址，IPv6 使用方括号。端口范围 ' +
+					WEB_LISTEN_MIN_PORT + '–' + WEB_LISTEN_MAX_PORT + '；修改后需重启服务生效。'
+				]),
+				E('li', {}, [
+					'管理员用户名：保存后立即生效；修改用户名会使所有独立 Web 会话立即失效。必填，最多 ' +
+					WEB_USERNAME_MAX_BYTES + ' 字节，不能包含控制字符。'
+				]),
+				E('li', {}, [ '管理员密码：' + passwordDescription ]),
+				E('li', {}, [ '全局捕获：保存后立即生效；关闭后所有设备停止捕获与 QUIC 拒绝，已缓存 fake 租约在到期前直通。' ])
+			])
+		]);
+		var nodes = [
+			E('div', { 'class': 'cp-config-head' }, [ E('h3', {}, [ '配置' ]) ]),
+			captureGroup,
+			webGroup,
+			helpDetails,
+			this.saveFeedbackNode,
+			E('div', { 'class': 'cp-config-actions' }, [
+				this.dirtyIndicator,
+				E('div', { 'class': 'cp-actions' }, [ this.revertButton, this.saveButton ])
+			])
+		];
 
 		this.applyFieldErrors();
 		this.updateFormState();
-		return E('div', { 'class': 'cbi-section' }, nodes);
+		return E('section', {
+			'class': 'cbi-section cp-panel cp-config',
+			'aria-label': '基础设置配置'
+		}, nodes);
+	},
+
+	buildConfigPlaceholder: function() {
+		var message = this.activity === 'refresh'
+			? '正在重新读取服务状态与基础设置，完成后恢复配置编辑。'
+			: '服务操作进行中，配置暂不可用；完成后将重新读取。';
+		return E('section', {
+			'class': 'cbi-section cp-panel cp-config cp-config-placeholder'
+		}, [
+			E('div', { 'class': 'cp-config-head' }, [ E('h3', {}, [ '配置' ]) ]),
+			E('p', { 'class': 'cp-status-description' }, [ message ])
+		]);
 	},
 
 	isDirty: function() {
@@ -1065,7 +1259,7 @@ return view.extend({
 			if (errorNode)
 				dom.content(errorNode, message ? [ E('span', {}, [ message ]) ] : []);
 			if (wrapper)
-				wrapper.setAttribute('class', 'cbi-value' + (message ? ' cbi-value-error' : ''));
+				wrapper.setAttribute('class', 'cp-field' + (message ? ' cp-field-invalid' : ''));
 			if (input) {
 				if (message)
 					input.setAttribute('aria-invalid', 'true');
@@ -1078,8 +1272,10 @@ return view.extend({
 	updateFormState: function() {
 		var writable = hasWritePermission();
 		var dirty = this.isDirty();
-		if (this.dirtyIndicator)
+		if (this.dirtyIndicator) {
 			setNodeText(this.dirtyIndicator, dirty ? '有未保存的修改。' : '没有未保存的修改。');
+			this.dirtyIndicator.setAttribute('class', 'cp-dirty-state' + (dirty ? ' is-dirty' : ''));
+		}
 		if (this.saveButton) {
 			var label = (this.busy && this.activity === 'save') ? '正在保存…'
 				: (this.busy && this.activity === 'conflict') ? '正在读取最新配置…'
@@ -1102,12 +1298,12 @@ return view.extend({
 		var hint = '';
 		if (!writable)
 			hint = '当前账号为只读，不能重启服务。';
+		else if (this.busy)
+			hint = '操作进行中，暂不能重启服务。';
 		else if (this.conflict)
 			hint = '请先重新加载最新配置或确认覆盖，再重启服务。';
 		else if (dirty)
 			hint = '请先保存或撤销未保存的修改，再重启服务。';
-		else if (this.busy)
-			hint = '操作进行中，暂不能重启服务。';
 		else if (!this.serviceRunning)
 			hint = '服务当前未运行。';
 		this.serviceRestartButton.disabled = !writable || dirty || !!this.conflict || this.busy || !this.serviceRunning;
@@ -1153,7 +1349,7 @@ return view.extend({
 		} else if (this.saveOutcome) {
 			var actions = [];
 			if (this.saveOutcome.needsRestart) {
-				actions.push(pageButton('重启服务', 'cbi-button-negative', function() {
+				actions.push(pageButton('重启服务', 'cbi-button-apply', function() {
 					self.requestRestart();
 				}));
 			}
@@ -1174,6 +1370,20 @@ return view.extend({
 		dom.content(this.saveFeedbackNode, nodes);
 	},
 
+	focusSaveFeedback: function() {
+		if (!this.saveFeedbackNode || typeof(this.saveFeedbackNode.focus) !== 'function')
+			return;
+		if (!this.saveFeedbackNode.children || !this.saveFeedbackNode.children.length)
+			return;
+		this.saveFeedbackNode.focus();
+	},
+
+	focusServiceStatus: function() {
+		if (!this.serviceBlock || typeof(this.serviceBlock.focus) !== 'function')
+			return;
+		this.serviceBlock.focus();
+	},
+
 	revertChanges: function() {
 		if (this.busy || !hasWritePermission() || !this.store || this.conflict || !this.isDirty())
 			return;
@@ -1184,6 +1394,8 @@ return view.extend({
 		this.saveError = null;
 		this.saveOutcome = null;
 		this.draw();
+		if (this.listenInput && typeof(this.listenInput.focus) === 'function')
+			this.listenInput.focus();
 	},
 
 	save: function() {
@@ -1226,6 +1438,7 @@ return view.extend({
 		this.busy = true;
 		this.activity = 'save';
 		this.draw();
+		this.focusSaveFeedback();
 		return callBasic('apply_basic', [
 			before.revision || 0,
 			capture,
@@ -1268,7 +1481,7 @@ return view.extend({
 		this.busy = false;
 		this.activity = '';
 		this.draw();
-		notify('info', '基础设置已保存');
+		this.focusSaveFeedback();
 		return result;
 	},
 
@@ -1280,6 +1493,7 @@ return view.extend({
 			this.activity = 'conflict';
 			this.conflict = null;
 			this.draw();
+			this.focusSaveFeedback();
 			return callBasic('get_basic', []).then(function(fresh) {
 				self.store = fresh;
 				self.conflict = { latestReady: true, error: null };
@@ -1292,6 +1506,7 @@ return view.extend({
 				self.busy = false;
 				self.activity = '';
 				self.draw();
+				self.focusSaveFeedback();
 			});
 		}
 
@@ -1304,6 +1519,7 @@ return view.extend({
 		};
 		this.conflict = null;
 		this.draw();
+		this.focusSaveFeedback();
 		return Promise.resolve();
 	},
 
@@ -1318,6 +1534,8 @@ return view.extend({
 		this.saveOutcome = null;
 		this.conflict = null;
 		this.draw();
+		if (this.listenInput && typeof(this.listenInput.focus) === 'function')
+			this.listenInput.focus();
 	},
 
 	retryLatest: function() {
@@ -1327,6 +1545,7 @@ return view.extend({
 		this.busy = true;
 		this.activity = 'conflict';
 		this.draw();
+		this.focusSaveFeedback();
 		return callBasic('get_basic', []).then(function(fresh) {
 			self.store = fresh;
 			self.conflict = { latestReady: true, error: null };
@@ -1339,6 +1558,7 @@ return view.extend({
 			self.busy = false;
 			self.activity = '';
 			self.draw();
+			self.focusSaveFeedback();
 		});
 	},
 
@@ -1592,6 +1812,7 @@ return view.extend({
 			hint: SERVICE_LOG_HINT
 		};
 		this.draw();
+		this.focusServiceStatus();
 		return Promise.resolve();
 	},
 
@@ -1621,6 +1842,7 @@ return view.extend({
 			hint: SERVICE_LOG_HINT
 		};
 		this.draw();
+		this.focusServiceStatus();
 		return Promise.resolve();
 	},
 
@@ -1643,7 +1865,7 @@ return view.extend({
 		this.startPending = false;
 		this.restartStage = '';
 		this.draw();
-		notify('info', '服务已启动');
+		this.focusServiceStatus();
 		return basic;
 	},
 
@@ -1666,7 +1888,7 @@ return view.extend({
 		this.startPending = false;
 		this.restartStage = '';
 		this.draw();
-		notify('info', '服务已重启');
+		this.focusServiceStatus();
 		return basic;
 	},
 
@@ -1690,7 +1912,7 @@ return view.extend({
 		this.startPending = false;
 		this.restartStage = '';
 		this.draw();
-		notify('info', '服务已停止');
+		this.focusServiceStatus();
 		return Promise.resolve();
 	},
 
@@ -1713,6 +1935,7 @@ return view.extend({
 		this.startPending = false;
 		this.restartStage = '';
 		this.draw();
+		this.focusServiceStatus();
 		return Promise.resolve();
 	},
 
@@ -1721,7 +1944,7 @@ return view.extend({
 			return;
 		var self = this;
 		if (!this.isDirty())
-			return this.refreshState({ announce: true });
+			return this.refreshState();
 		return this.confirmDialog({
 			title: '刷新状态？',
 			messages: [
@@ -1732,15 +1955,14 @@ return view.extend({
 			danger: true
 		}).then(function(confirmed) {
 			if (confirmed)
-				return self.refreshState({ announce: true });
+				return self.refreshState();
 		});
 	},
 
-	refreshState: function(options) {
+	refreshState: function() {
 		var self = this;
 		if (this.busy)
 			return Promise.resolve();
-		options = options || {};
 		this.busy = true;
 		this.activity = 'refresh';
 		this.serviceError = null;
@@ -1756,8 +1978,7 @@ return view.extend({
 		return fetchPageData().then(function(data) {
 			self.applyLoadedData(data);
 			self.draw();
-			if (options.announce && !data.serviceError && !data.configError)
-				notify('info', '状态已刷新');
+			self.focusServiceStatus();
 			return data;
 		}, function(err) {
 			self.applyLoadedData({
@@ -1766,6 +1987,7 @@ return view.extend({
 				serviceError: uiError(err, '读取服务状态失败', SERVICE_LOG_HINT)
 			});
 			self.draw();
+			self.focusServiceStatus();
 		});
 	},
 
