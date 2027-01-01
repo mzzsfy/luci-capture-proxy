@@ -38,6 +38,7 @@ type plan struct {
 	ipSan    bool
 	ech      bool
 	alpn     []string
+	err      error
 }
 
 type connSession struct {
@@ -63,25 +64,46 @@ type connSession struct {
 
 	transportMu sync.Mutex
 	transports  map[transportKey]*transportEntry
+
+	lifecycle *connectionLifecycle
 }
 
 func (s *connSession) run() {
 	settings := s.admission.Config.ProxySettings()
+	classifyStart := s.now()
+	classifySpan := s.startLifecyclePhase(flow.PhaseScopeConnection, flow.PhaseClassify, "", classifyStart, phaseDetails{})
 	p := s.classify(settings)
+	if p.err != nil {
+		classifySpan.finishError(p.err)
+	} else {
+		classifySpan.finishError(nil)
+	}
 	s.recordMetrics(p)
 	if p.mapping != nil {
 		s.mapping = p.mapping
 	}
 	switch p.action {
 	case actionRaw:
+		if p.err != nil {
+			s.activateLifecycle(p.host, p.source, s.connectionProtocol())
+		}
 		s.serveRaw(p)
 	case actionMITMTLS:
+		s.activateLifecycle(p.host, p.source, s.connectionProtocol())
 		s.applyMITMPlan(p)
 		s.serveMITMTLS(p)
 	case actionMITMHTTP:
+		s.activateLifecycle(p.host, p.source, flow.ProtocolHTTP1)
 		s.applyMITMPlan(p)
 		s.serveHTTP1(newReplayConn(s.client, p.buffered))
 	}
+}
+
+func (s *connSession) connectionProtocol() flow.Protocol {
+	if s.protocol == config.ProtocolHTTP {
+		return flow.ProtocolHTTP1
+	}
+	return ""
 }
 
 func (s *connSession) applyMITMPlan(p plan) {
@@ -136,6 +158,7 @@ func (s *connSession) classify(settings config.Proxy) plan {
 					source:   flow.HostSourceFake,
 					mapping:  &mappingCopy,
 					buffered: raw,
+					err:      err,
 				}
 			}
 			if hello.ECH {
@@ -159,12 +182,17 @@ func (s *connSession) classify(settings config.Proxy) plan {
 		case config.ProtocolHTTP:
 			initial := readInitialHTTP(s.client, timeout, limit)
 			if initial.err != nil || initial.method == http.MethodConnect {
+				var parseErr error
+				if initial.err != nil {
+					parseErr = initial.err
+				}
 				return plan{
 					action:   actionRaw,
 					host:     host,
 					source:   flow.HostSourceFake,
 					mapping:  &mappingCopy,
 					buffered: initial.raw,
+					err:      parseErr,
 				}
 			}
 			return plan{
@@ -183,7 +211,7 @@ func (s *connSession) classify(settings config.Proxy) plan {
 	case config.ProtocolTLS:
 		hello, raw, err := clienthello.ReadClientHello(s.client, timeout, limit)
 		if err != nil {
-			return plan{action: actionRaw, buffered: raw}
+			return plan{action: actionRaw, buffered: raw, err: err}
 		}
 		if hello.ECH {
 			p := plan{action: actionRaw, buffered: raw, ech: true}
@@ -196,7 +224,7 @@ func (s *connSession) classify(settings config.Proxy) plan {
 		if hello.ServerName != "" {
 			sni, ok := normalizeSNI(hello.ServerName)
 			if !ok {
-				return plan{action: actionRaw, buffered: raw}
+				return plan{action: actionRaw, buffered: raw, err: errors.New("TLS SNI 非法")}
 			}
 			if cfg.MatchPolicy(s.deviceMAC, sni) {
 				return plan{
@@ -229,11 +257,15 @@ func (s *connSession) classify(settings config.Proxy) plan {
 	case config.ProtocolHTTP:
 		initial := readInitialHTTP(s.client, timeout, limit)
 		if initial.err != nil || initial.method == http.MethodConnect {
-			return plan{action: actionRaw, buffered: initial.raw}
+			var parseErr error
+			if initial.err != nil {
+				parseErr = initial.err
+			}
+			return plan{action: actionRaw, buffered: initial.raw, err: parseErr}
 		}
 		host, err := normalizeAuthority(initial.host)
 		if err != nil {
-			return plan{action: actionRaw, buffered: initial.raw}
+			return plan{action: actionRaw, buffered: initial.raw, err: errors.New("解析请求 Host 失败")}
 		}
 		if cfg.MatchPolicy(s.deviceMAC, host) {
 			return plan{
@@ -302,13 +334,29 @@ func readInitialHTTP(conn net.Conn, timeout time.Duration, limit int) initialHTT
 	req, err := http.ReadRequest(reader)
 	raw := append([]byte(nil), recorder.buffer.Bytes()...)
 	if err != nil {
-		return initialHTTP{raw: raw, err: err}
+		return initialHTTP{raw: raw, err: initialHTTPError(err)}
 	}
 	host := req.Host
 	if host == "" {
 		host = req.URL.Host
 	}
 	return initialHTTP{host: host, method: req.Method, raw: raw}
+}
+
+func initialHTTPError(err error) error {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return context.Canceled
+	case errors.Is(err, net.ErrClosed):
+		return net.ErrClosed
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return errors.New("HTTP 首包读取不完整")
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return errors.New("读取 HTTP 首包超时")
+	}
+	return errors.New("解析 HTTP 首包失败")
 }
 
 func (s *connSession) recordMetrics(p plan) {

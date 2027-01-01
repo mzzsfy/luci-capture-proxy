@@ -285,7 +285,9 @@ Web 凭据规则：
 
 `flows` 的每个元素是轻量列表视图，只包含：
 
-`id`、`device_mac`、`protocol`、`host_source`、`host`、`method`、`path`、`status`、`duration_ms`、`request_bytes`、`response_bytes`、`upstream`、可选的 `upstream_kind`、可选的 `rewritten`、`started_at`、`completed_at`、`error`。
+`id`、`device_mac`、`protocol`、`host_source`、`host`、`method`、`path`、`status`、`duration_ms`、`request_bytes`、`response_bytes`、`upstream`、可选的 `upstream_kind`、可选的 `rewritten`、`started_at`、`completed_at`、`error`、可选的 `connection_id` 与 `scope`。
+
+`scope` 缺省或为 `request` 表示请求记录；`scope` 为 `connection` 表示没有形成请求的连接记录。同一 `connection_id` 的请求记录与连接记录共同属于一个连接，Flows 页据此在当前页内合并为单一连接行。连接记录没有请求方法、路径和状态码，错误与阶段仍保留在详情中。
 
 `upstream_kind` 按请求使用的连接区分 `direct`（包括代理失败后回退直连）和 `proxy`（使用代理）。旧记录或没有取得连接的请求可能缺少此字段；缺失不等于直连。`upstream` 保持原值，按名称过滤仍是精确匹配，`upstream: "direct"` 也会匹配名称恰好为 `direct` 的代理。需要区分时同时检查出站类型，不能从名称、当前配置或 `route_id` 推断历史连接。
 
@@ -320,9 +322,10 @@ Web 凭据规则：
 - `id` 为空或只含空白字符时返回 `bad_request`（HTTP 400）。
 - Flow 不存在时返回 `not_found`（HTTP 404）；不对 ID 格式做额外限制。
 - `flow` 包含列表视图字段，以及 `route_id`、`request_headers`、`response_headers`、`request_body_sample`、`response_body_sample`、可选的 `protocol_content_truncated`、可选的 `rewritten` 与 `request_rewrite`。请求头、响应头是名称到字符串数组的映射；请求与响应样本是 base64 字符串。未记录时这四个字段均可能为 `null`，空映射与空字节串则分别为 `{}` 和 `""`。为控制单条响应体积，`get_flow` 不返回 `protocol_content` 数组。
+- `connection` 是详情组装的可选连接上下文：旧 Flow 没有 `connection_id` 时不返回该字段。对象包含 `id`、`device_mac`、`protocol`、`host_source`、`host`、`started_at`、`completed_at`、`duration_ms`、可选的 `status` 与 `error`、可选的 `phases` 与 `requests`，以及裁剪前的总数与截断标记 `phase_count`、`request_count`、`phases_truncated`、`requests_truncated`。`status` 在连接未结束时省略；`completed_at` 在未结束时为零值时间；`phases` 只包含截至查询时已记录的阶段并保留最近条目，按 `sequence` 排序，连接结束后才包含关闭阶段；`requests` 是同一连接下请求的摘要，元素与 `list_flows` 的 `flows` 元素同结构，也保留最近条目。阶段与请求摘要分别受条数上限，连接上下文整体还受序列化体积预算；裁剪从最旧条目开始，裁剪后列表可能为空并在 JSON 中省略，`phase_count`/`request_count` 给出裁剪前总数，截断标记为 true 表示返回列表不完整。`phase_count` 与 `request_count` 为零时省略，读取时按 0 处理；`phases_truncated` 与 `requests_truncated` 为 false 时省略，读取时按 false 处理。每个阶段包含 `id`、`connection_id`、可选的 `request_id`、`scope`（`connection`、`request`、`response`）、`kind`、`status`（`success`、`failed`、`cancelled`、`closed`）、`sequence`、`started_at`、`completed_at`、`duration_ms`、可选的独立 `error`，以及可选的 Host、方法、路径、状态码、请求/响应字节、上游与路由。连接失败但没有请求时，连接记录仍可通过 `get_flow` 返回该对象。连接元数据、阶段和请求摘要分别持久化，后续阶段不会覆盖已有阶段。
 - `request_rewrite` 保存规则结果和请求修改前快照：`rules`（`id`、`name`、`outcome`、可选的 `message`）、可选的 `original`（`host`、`method`、`path`、`request_headers`、可选的 `request_body_sample`、`request_body_bytes`）与可选的 `body_modified`。`original` 只在存在净修改时出现，原始正文样本只在正文被修改时记录；实际转发的请求仍在常规 Flow 请求字段中。旧 Flow 缺少这些字段时按未改写处理，详见[请求修改](request-rewrite.md)。
-- `error` 在写入 flow 存储时按错误摘要上限截断；其他字段保持完整值。
-- 头部与样本的规模受 `proxy.sni_read_limit` 与 `flows.body_sample_max` 约束；前者同时限制 MITM 上游响应头。上限见 [旧版数据面配置表](capture-plugin-design.md)。这些限制沿用历史 ubus 单条消息体积预算，当前 rpcd/ubus 不提供 flow 查询。
+- `error` 在写入 flow 存储时按错误摘要上限截断，Flow、连接与阶段错误均适用。连接上下文的 `host` 在写入时按摘要字段上限截断；阶段的 `host`、`method`、`path`、`upstream` 也按摘要字段上限截断；同连接请求摘要沿用列表摘要的字段截断。其余 Flow 字段保持完整值。
+- 头部与样本的规模受 `proxy.sni_read_limit` 与 `flows.body_sample_max` 约束；前者同时限制 MITM 上游响应头。上限见 [旧版数据面配置表](capture-plugin-design.md)。连接上下文中的阶段与同连接请求摘要受条数上限，整体序列化超过预算时继续裁剪最旧条目，避免 `get_flow` 与 MCP `flows get` 的响应随连接生命周期无限增长。当前 rpcd/ubus 不提供 flow 查询。
 - 从列表取得 ID 后，若记录已过期清理或被清空，读取详情也会返回 `not_found`。
 
 ### `get_flow_content`
@@ -363,7 +366,7 @@ Web 凭据规则：
 - `text`、`attributes`、`data` 与 `truncated` 在零值或空值时可能省略；读取方按 `false`、空属性、空数据与未截断处理。
 - `protocol_content_truncated` 表示该 flow 的协议内容整体因数据预算、方向额度、元数据上限、记录上限或插件执行失败而未完整记录。
 - 协议内容的每条记录与 `protocol_content_truncated` 都算入 flow 的隐私与体积边界；管理面读取不改变捕获数据。
-- 协议内容使用 `flows.body_sample_max` 作为每个 flow 的总数据预算；WebSocket 双向大致平分数据与记录额度。`get_flow_content` 与 `get_flow` 分开返回，沿用历史 ubus 单条消息体积预算；这两个管理方法只通过 Unix socket 或已认证的独立 Web `/api/rpc` 提供。
+- 协议内容使用 `flows.body_sample_max` 作为每个 flow 的总数据预算；WebSocket 双向大致平分数据与记录额度。`get_flow_content` 与 `get_flow` 分开返回，其字段预算沿用历史 ubus 单条消息体积预算的设计依据；这两个管理方法只通过 Unix socket 或已认证的独立 Web `/api/rpc` 提供。
 
 ### `clear_flows`
 
@@ -498,7 +501,7 @@ MCP 不改变上面的 RPC 方法，也不通过 Unix socket；它是可选的�
 | `limit` | integer | list | 省略时使用 `internal/mcp` 的默认页，小于管理面 `list_flows` 的默认页；显式值必须为正，上限和归一化沿用管理面 |
 | `body_bytes` | integer | get | 请求与响应各侧返回的文本预算，同时也是全部协议内容记录合计的文本预算；省略时使用 `internal/mcp` 的默认预算；显式值必须为正 |
 
-`list` 调用 `Manager.ListFlows`，返回 `{"flows": [...]}`；元素为不含头部、正文、协议内容与 `route_id` 的摘要。没有 `next_offset`；调用方用 `offset + len(flows)` 继续。`get` 调用 `Manager.GetFlow`，返回 `{"flow": {...}}`，包含头部、路由、正文样本与 `protocol_content` 数组。`stats` 调用 `Manager.FlowStats`，返回 `{"stats": {...}}`，字段为 `count`、`failed`、`request_bytes`、`response_bytes`、`mean_ms`、`max_ms`、`statuses`，统计全部匹配记录。
+`list` 调用 `Manager.ListFlows`，返回 `{"flows": [...]}`；元素为不含头部、正文、协议内容与 `route_id` 的摘要，包含可选的 `connection_id` 与 `scope`。没有 `next_offset`；调用方用 `offset + len(flows)` 继续。`get` 调用 `Manager.GetFlow`，返回 `{"flow": {...}}`，包含头部、路由、正文样本、连接上下文与 `protocol_content` 数组。`stats` 调用 `Manager.FlowStats`，返回 `{"stats": {...}}`，字段为 `count`、`failed`、`request_bytes`、`response_bytes`、`mean_ms`、`max_ms`、`statuses`，统计全部匹配记录。
 
 只有 `list` 接受 `offset` 和 `limit`；`get` 与 `stats` 只要出现非零 `offset` 或非空 `limit` 就返回工具错误，不会悄悄忽略分页参数。过滤条件只影响所属动作，`get` 只使用 `id` 与 `body_bytes`。工具参数错误、flow 不存在或管理接口错误返回 MCP 工具错误（`isError=true`）；schema 枚举、必填项等协议级校验失败由 MCP 返回协议错误。
 
@@ -558,7 +561,7 @@ MCP 不改变上面的 RPC 方法，也不通过 Unix socket；它是可选的�
 
 ### 4.4 安全边界
 
-一个 MCP 令牌即可读取当前保留期内所有已捕获 flow 的头部与正文样本，包括可能的 Cookie、Authorization 与业务数据；还可读取设备、DHCP/ARP 客户端、插件运行指标、服务概览与诊断结果。没有按设备、域名或调用者的细粒度授权。端点不提供 TLS，Bearer 令牌与返回内容均为明文 HTTP。默认回环监听不暴露到 LAN；改为 LAN 地址或通配地址后，必须用防火墙只允许可信内网来源。令牌只写不回显；运行监听与配置一致时轮换令牌立即影响鉴权，停用 MCP 立即拒绝请求但释放监听需要重启；启用时不能清除令牌，须先停用。令牌与上游密码一样以明文保存在权限受控的配置文件中。
+一个 MCP 令牌即可读取当前保留期内所有已捕获 flow 的头部与正文样本，包括可能的 Cookie、Authorization 与业务数据；还可读取连接元数据、阶段错误、同连接请求摘要、设备、DHCP/ARP 客户端、插件运行指标、服务概览与诊断结果。没有按设备、域名或调用者的细粒度授权。端点不提供 TLS，Bearer 令牌与返回内容均为明文 HTTP。默认回环监听不暴露到 LAN；改为 LAN 地址或通配地址后，必须用防火墙只允许可信内网来源。令牌只写不回显；运行监听与配置一致时轮换令牌立即影响鉴权，停用 MCP 立即拒绝请求但释放监听需要重启；启用时不能清除令牌，须先停用。令牌与上游密码一样以明文保存在权限受控的配置文件中。
 
 ## 5. 命令行与 rpcd
 
@@ -594,5 +597,5 @@ rpcd 包装脚本 `/usr/libexec/rpcd/luci-capture-proxy`：
 - MCP 令牌不记录、不回显；错误日志不包含 Authorization 或令牌。MCP 不把请求内容写入日志，但持有令牌即可读取已捕获的头部与样本正文。
 - 证书下载凭证与生成的链接不记录；凭证只返回 CA 根证书，不能用于管理 RPC。持有有效链接的任何设备都可下载根证书，因此链接按短时凭证管理，不能当作访问令牌使用。
 - MCP 令牌与上游密码均以明文保存于 `/etc/capture-proxy/config.json`（仅 root 可读）；备份和导出时按敏感文件处理。
-- 正文采样与协议内容只存在于本机 FLOW 存储，大小受配置限制。
+- 正文采样与协议内容只存在于本机 FLOW 存储，大小受配置限制；连接元数据、已记录阶段错误与同连接请求摘要同样持久化在本地 FLOW 存储。查询详情时阶段与请求摘要受条数和序列化体积预算约束，只返回最近条目。
 - CA 根证书只在已认证的独立 Web 控制台、本机 Unix socket 或登录后签发的短时扫码链接取得，不提供无凭证的开放下载端点；CA 私钥文件权限 `0600`，目录 `0700`，不进入 RPC 或二维码响应。

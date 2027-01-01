@@ -9,9 +9,11 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mzzsfy/luci-capture-proxy/internal/config"
+	"github.com/mzzsfy/luci-capture-proxy/internal/flow"
 	"github.com/mzzsfy/luci-capture-proxy/internal/metrics"
 )
 
@@ -26,6 +28,8 @@ type Server struct {
 	total   int
 	perDev  map[string]int
 	connsWG sync.WaitGroup
+
+	connectionSequence atomic.Uint64
 }
 
 // NewServer 校验依赖并创建数据面服务。
@@ -107,6 +111,7 @@ func (s *Server) recoverConn() {
 
 func (s *Server) handleConn(ctx context.Context, mac string, raw net.Conn) {
 	defer raw.Close()
+	acceptedAt := s.now()
 	dest, err := s.opts.ResolveDestination(raw)
 	if err != nil || !dest.IsValid() || !dest.Addr().Is4() {
 		return
@@ -147,7 +152,17 @@ func (s *Server) handleConn(ctx context.Context, mac string, raw net.Conn) {
 		now:        s.now,
 		transports: make(map[transportKey]*transportEntry),
 	}
+	if recorder, ok := s.opts.Flows.(lifecycleRecorder); ok {
+		session.lifecycle = newConnectionLifecycle(recorder, s.nextConnectionID(acceptedAt), mac, acceptedAt, s.now)
+		accept := session.lifecycle.startPhaseAt(flow.PhaseScopeConnection, flow.PhaseAccept, "", acceptedAt, phaseDetails{})
+		accept.finishError(nil)
+		defer session.finishLifecycle()
+	}
 	session.run()
+}
+
+func (s *Server) nextConnectionID(startedAt time.Time) string {
+	return fmt.Sprintf("c-%x-%d", startedAt.UnixNano(), s.connectionSequence.Add(1))
 }
 
 func (s *Server) acquire(mac string, limits config.Limits) bool {

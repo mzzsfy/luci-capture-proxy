@@ -43,6 +43,8 @@ const config = {
 
 const flow = {
 	id: 'rw-demo-flow',
+	connection_id: 'c-demo-1',
+	scope: 'request',
 	device_mac: '02:11:22:33:44:55',
 	protocol: 'http1',
 	host_source: 'host',
@@ -79,6 +81,56 @@ const flow = {
 			request_body_bytes: 34
 		}
 	}
+};
+
+flow.connection = {
+	id: flow.connection_id,
+	device_mac: flow.device_mac,
+	protocol: flow.protocol,
+	host_source: flow.host_source,
+	host: flow.host,
+	started_at: '2027-01-01T01:02:03Z',
+	completed_at: '2027-01-01T01:02:03.018Z',
+	duration_ms: 18,
+	status: 'closed',
+	phases: [
+		{ id: 'c-demo-1-p1', connection_id: flow.connection_id, scope: 'connection', kind: 'accept',
+			status: 'success', sequence: 1, started_at: '2027-01-01T01:02:03Z',
+			completed_at: '2027-01-01T01:02:03.001Z', duration_ms: 1 },
+		{ id: 'c-demo-1-p2', connection_id: flow.connection_id, scope: 'connection', kind: 'classify',
+			status: 'success', sequence: 2, started_at: '2027-01-01T01:02:03.001Z',
+			completed_at: '2027-01-01T01:02:03.002Z', duration_ms: 1, host: flow.host },
+		{ id: 'c-demo-1-p3', connection_id: flow.connection_id, request_id: flow.id, scope: 'request', kind: 'request',
+			status: 'success', sequence: 3, started_at: '2027-01-01T01:02:03.002Z',
+			completed_at: '2027-01-01T01:02:03.003Z', duration_ms: 1, host: flow.host, method: flow.method, path: flow.path },
+		{ id: 'c-demo-1-p4', connection_id: flow.connection_id, request_id: flow.id, scope: 'response', kind: 'response',
+			status: 'success', sequence: 4, started_at: '2027-01-01T01:02:03.003Z',
+			completed_at: '2027-01-01T01:02:03.018Z', duration_ms: 15, host: flow.host, method: flow.method, path: flow.path,
+			status_code: flow.status, upstream: flow.upstream },
+		{ id: 'c-demo-1-p5', connection_id: flow.connection_id, scope: 'connection', kind: 'close',
+			status: 'closed', sequence: 5, started_at: '2027-01-01T01:02:03.018Z',
+			completed_at: '2027-01-01T01:02:03.018Z', duration_ms: 0 }
+	],
+	requests: [ {
+		id: flow.id,
+		connection_id: flow.connection_id,
+		scope: flow.scope,
+		device_mac: flow.device_mac,
+		protocol: flow.protocol,
+		host_source: flow.host_source,
+		host: flow.host,
+		method: flow.method,
+		path: flow.path,
+		status: flow.status,
+		duration_ms: flow.duration_ms,
+		request_bytes: flow.request_bytes,
+		response_bytes: flow.response_bytes,
+		upstream: flow.upstream,
+		upstream_kind: flow.upstream_kind,
+		started_at: flow.started_at,
+		completed_at: flow.completed_at,
+		error: flow.error
+	} ]
 };
 
 const mime = {
@@ -402,6 +454,11 @@ try {
 	await page.getByRole('button', { name: /查看详情/ }).click();
 	await page.getByText('请求修改规则', { exact: true }).waitFor();
 	await page.getByText('改写订单提交请求').first().waitFor();
+	await page.getByText('连接生命周期', { exact: true }).waitFor();
+	check(await page.locator('.cp-phase-timeline .cp-phase-item').count() === 5, '连接阶段时间线数量异常');
+	check((await page.locator('.cp-phase-item').first().textContent()).includes('#1'), '连接阶段时间线顺序异常');
+	await page.getByText('同一连接下的请求', { exact: true }).waitFor();
+	await assertNoPageOverflow(page, '桌面 Flows 连接生命周期');
 	await page.screenshot({ path: path.join(SCREENSHOT_DIR, 'flows-overview-desktop.png') });
 	await page.getByRole('tab', { name: '请求', exact: true }).click();
 	await page.getByText('请求修改差异', { exact: true }).waitFor();

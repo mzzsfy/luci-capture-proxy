@@ -7034,8 +7034,219 @@ await test('文档：扫码证书下载与 MCP 接入教程覆盖操作步骤和
 		'Flows 文档应说明记录表列与检查器验收场景');
 	assert.ok(design.indexOf('除最左侧对比勾选列外') >= 0 && readme.indexOf('除最左侧对比勾选列外') >= 0,
 		'设计文档与 README 应与记录表列定义一致');
-	assert.ok(flowDoc.indexOf('自动刷新保留当前详情') >= 0 && design.indexOf('自动刷新保留当前详情') >= 0,
-		'文档应说明自动刷新保留当前详情与手动移除关闭的边界');
+assert.ok(flowDoc.indexOf('自动刷新保留当前详情') >= 0 && design.indexOf('自动刷新保留当前详情') >= 0,
+	'文档应说明自动刷新保留当前详情与手动移除关闭的边界');
+});
+
+function connectionFlow(id, connectionId, scope) {
+	return {
+		...makeLightFlow(id),
+		connection_id: connectionId,
+		scope: scope || 'request'
+	};
+}
+
+async function connectionViewPage(flows, detailFlows) {
+	const listed = flows.map(function(flow) {
+		return makeLightFlow(flow.id);
+	}).map(function(light, index) {
+		const source = flows[index];
+		return { ...light, ...source };
+	});
+	const env = createViewEnv({
+		view: 'flows',
+		respond: rpcRespond({
+			status: function() { return { result: { revision: 1 } }; },
+			get_config: function() { return { result: { revision: 1, config: { devices: [], upstreams: [] } } }; },
+			list_flows: function() { return { result: { flows: listed } }; },
+			get_flow: function(params) {
+				const flow = detailFlows.find(item => item.id === params.id);
+				return flow ? { result: { flow } } : { error: { code: 'not_found', message: 'flow 不存在' } };
+			},
+			get_flow_content: function() { return { result: { protocol_content: [], protocol_content_truncated: false } }; }
+		})
+	});
+	const view = makeView(env, 'flows');
+	const data = await view.load();
+	const root = view.render(data);
+	env.document.body.appendChild(root);
+	return { env, view, root };
+}
+
+await test('连接视图：同一连接多条请求只展示一行并保留请求上下文', async function() {
+	const newer = connectionFlow('req-new', 'conn-group', 'request');
+	newer.path = '/new';
+	const older = connectionFlow('req-old', 'conn-group', 'request');
+	older.path = '/old';
+	const other = connectionFlow('req-other', 'conn-other', 'request');
+	const { root } = await connectionViewPage([ newer, older, other ], [ newer, older, other ]);
+	const rows = root.querySelectorAll('.cp-flow-row');
+	assert.equal(rows.length, 2, '同一连接的两条请求应合并为一行');
+	const group = root.querySelector('.cp-flow-row[data-connection-id="conn-group"]');
+	assert.ok(group, '应保留连接行标识');
+	assert.match(textOf(group), /本页 2 个请求/);
+	assert.equal(group.getAttribute('data-flow-id'), 'req-new');
+	assert.equal(root.querySelector('[data-flow-id="req-old"]'), null, '同连接请求不应再生成独立行');
+});
+
+await test('连接视图：按时间顺序展示阶段、错误与同一连接请求', async function() {
+	const flow = connectionFlow('req-main', 'conn-timeline', 'request');
+	flow.error = '上游连接失败';
+	flow.path = '/timeline';
+	flow.connection = {
+		id: 'conn-timeline',
+		status: 'failed',
+		phases: [
+			{ id: 'p2', sequence: 2, scope: 'connection', kind: 'classify', status: 'success', duration_ms: 2 },
+			{ id: 'p1', sequence: 1, scope: 'connection', kind: 'accept', status: 'success', duration_ms: 1 },
+			{ id: 'p3', sequence: 3, scope: 'connection', kind: 'connect', status: 'failed', duration_ms: 20, error: 'connection refused', upstream: 'direct' },
+			{ id: 'p4', sequence: 4, scope: 'connection', kind: 'close', status: 'closed', duration_ms: 1 }
+		],
+		requests: [
+			{ id: 'req-main', method: 'GET', host: 'example.com', path: '/timeline', status: 502 },
+			{ id: 'req-sibling', method: 'GET', host: 'example.com', path: '/other', status: 200 }
+		]
+	};
+	const sibling = connectionFlow('req-sibling', 'conn-timeline', 'request');
+	sibling.path = '/other';
+	const { view, root } = await connectionViewPage([ flow, sibling ], [ flow, sibling ]);
+	click(findDetailButtons(root)[0]);
+	await settle(3);
+	assert.equal(view.detailHost.querySelectorAll('.cp-phase-item').length, 4);
+	const order = Array.from(view.detailHost.querySelectorAll('.cp-phase-sequence')).map(node => textOf(node));
+	assert.deepEqual(order, [ '#1', '#2', '#3', '#4' ], '阶段应严格按序号展示');
+	const timeline = textOf(view.detailHost.querySelector('.cp-phase-timeline'));
+	assert.match(timeline, /首包分类/);
+	assert.match(timeline, /上游建立连接/);
+	assert.match(timeline, /connection refused/);
+	assert.match(textOf(view.detailHost.querySelector('.cp-connection-requests')), /req-sibling|GET example\.com\/other/);
+});
+
+await test('连接视图：无请求的连接失败也能在同一列表和详情中展示', async function() {
+	const flow = connectionFlow('conn-failed', 'conn-failed', 'connection');
+	flow.host = '';
+	flow.path = '';
+	flow.method = '';
+	flow.status = 0;
+	flow.error = '首部解析失败';
+	flow.connection = {
+		id: 'conn-failed',
+		status: 'failed',
+		phases: [
+			{ id: 'p1', sequence: 1, scope: 'connection', kind: 'accept', status: 'success', duration_ms: 1 },
+			{ id: 'p2', sequence: 2, scope: 'connection', kind: 'classify', status: 'failed', duration_ms: 3, error: '首部解析失败' },
+			{ id: 'p3', sequence: 3, scope: 'connection', kind: 'close', status: 'closed', duration_ms: 1 }
+		],
+		requests: []
+	};
+	const { view, root } = await connectionViewPage([ flow ], [ flow ]);
+	assert.equal(root.querySelectorAll('.cp-flow-row').length, 1);
+	assert.match(textOf(root.querySelector('.cp-flow-row')), /无请求/);
+	click(findDetailButtons(root)[0]);
+	await settle(3);
+	assert.match(textOf(view.detailHost), /连接错误/);
+	assert.match(textOf(view.detailHost.querySelector('.cp-phase-timeline')), /首包分类/);
+	assert.match(textOf(view.detailHost.querySelector('.cp-connection-requests')), /没有形成完整的 HTTP 请求/);
+});
+
+await test('连接视图：活跃连接、总数与截断摘要都有明确提示', async function() {
+	const flow = connectionFlow('req-live', 'conn-live', 'request');
+	flow.path = '/live';
+	flow.connection = {
+		id: 'conn-live',
+		phases: [
+			{ id: 'p101', sequence: 101, scope: 'connection', kind: 'accept', status: 'success', duration_ms: 1 }
+		],
+		phase_count: 101,
+		phases_truncated: true,
+		requests: [
+			{ id: 'req-live', method: 'GET', host: 'example.com', path: '/live', status: 200 }
+		],
+		request_count: 75,
+		requests_truncated: true
+	};
+	const { view, root } = await connectionViewPage([ flow ], [ flow ]);
+	click(findDetailButtons(root)[0]);
+	await settle(3);
+	const text = textOf(view.detailHost);
+	assert.match(text, /进行中/, '未结束连接应显示进行中而不是未知');
+	assert.match(text, /仅显示最近的 1 项（共 101 项）/);
+	assert.match(text, /仅显示最近的 1 条（共 75 条）/);
+	const basic = textOf(view.detailHost.querySelector('.cp-detail-kv'));
+	assert.match(basic, /连接阶段101/);
+	assert.match(basic, /连接请求75/);
+});
+
+await test('连接视图：摘要全部因展示上限省略时不误报无请求或无阶段', async function() {
+	const flow = connectionFlow('req-hidden', 'conn-hidden', 'request');
+	flow.connection = {
+		id: 'conn-hidden',
+		phases: [],
+		phase_count: 80,
+		phases_truncated: true,
+		requests: [],
+		request_count: 60,
+		requests_truncated: true
+	};
+	const { view, root } = await connectionViewPage([ flow ], [ flow ]);
+	click(findDetailButtons(root)[0]);
+	await settle(3);
+	const text = textOf(view.detailHost);
+	assert.match(text, /阶段超过详情展示上限（共 80 项）/);
+	assert.match(text, /请求摘要超过详情展示上限（共 60 条）/);
+	assert.ok(!text.includes('该连接没有形成完整的 HTTP 请求'), '截断省略请求时不应误报无请求');
+	assert.ok(!text.includes('尚未记录到阶段'), '截断省略阶段时不应误报无阶段');
+});
+
+await test('连接视图：点击同连接请求切换详情并在重绘和关闭后保持行标记与焦点', async function() {
+	const main = connectionFlow('req-main', 'conn-switch', 'request');
+	main.path = '/main';
+	const sibling = connectionFlow('req-sibling', 'conn-switch', 'request');
+	sibling.path = '/sibling';
+	const connection = {
+		id: 'conn-switch',
+		status: 'closed',
+		phases: [
+			{ id: 'p1', sequence: 1, scope: 'connection', kind: 'accept', status: 'success', duration_ms: 1 },
+			{ id: 'p2', sequence: 2, scope: 'connection', kind: 'close', status: 'closed', duration_ms: 1 }
+		],
+		requests: [
+			{ id: 'req-main', method: 'GET', host: 'example.com', path: '/main', status: 200 },
+			{ id: 'req-sibling', method: 'GET', host: 'example.com', path: '/sibling', status: 200 }
+		]
+	};
+	main.connection = connection;
+	sibling.connection = connection;
+	const { env, root, view } = await connectionViewPage([ main, sibling ], [ main, sibling ]);
+	click(findDetailButtons(root)[0]);
+	await settle(3);
+	assert.equal(view.detail?.id, 'req-main');
+	const link = findElement(view.detailHost, function(el) {
+		return el.localName === 'button' && textOf(el).indexOf('/sibling') >= 0;
+	});
+	assert.ok(link, '连接请求列表应提供可点击的其他请求');
+	click(link);
+	await settle(3);
+	assert.equal(view.detail?.id, 'req-sibling', '点击后应切换到同一连接的另一个请求');
+	assert.equal(rpcCalls(env, 'get_flow').length, 2, '切换请求应读取目标请求详情');
+	assert.match(textOf(view.detailHost.querySelector('.cp-inspector-request')), /\/sibling/);
+	let row = root.querySelector('.cp-flow-row[data-connection-id="conn-switch"]');
+	assert.ok(row.classList.contains('cp-flow-row-active'), '非主请求详情仍应高亮所属连接行');
+	assert.equal(row.getAttribute('aria-current'), 'true');
+	assert.ok(view.detailHost.querySelector('.cp-connection-request-active')?.textContent.includes('/sibling'));
+	const oldTrigger = row.querySelector('.cp-flow-detail');
+	oldTrigger.focus();
+	view.drawRecords(true);
+	await settle();
+	row = root.querySelector('.cp-flow-row[data-connection-id="conn-switch"]');
+	assert.ok(row.classList.contains('cp-flow-row-active'), '重绘后仍应高亮所属连接行');
+	assert.equal(row.getAttribute('aria-current'), 'true');
+	assert.equal(env.document.activeElement, row.querySelector('.cp-flow-detail'), '重绘后焦点应回到连接行触发按钮');
+	click(view.closeButton);
+	await settle();
+	assert.equal(view.detail, null);
+	row = root.querySelector('.cp-flow-row[data-connection-id="conn-switch"]');
+	assert.equal(env.document.activeElement, row.querySelector('.cp-flow-detail'), '关闭后焦点应回到所属连接行触发按钮');
 });
 
 if (failed) {

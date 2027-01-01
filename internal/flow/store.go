@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,15 +22,20 @@ import (
 )
 
 const (
-	flowsBucket          = "flows"
-	keyTimeBytes         = 8
-	defaultPruneInterval = time.Minute
-	writeBatchLimit      = 64
-	openTimeout          = time.Second
-	databaseFileMode     = 0o600
-	databaseDirMode      = 0o700
-	tempDatabasePattern  = "luci-capture-proxy-flows-*.db"
-	generatedIDPrefix    = "f"
+	flowsBucket                 = "flows"
+	connectionsBucket           = "connections"
+	phasesBucket                = "phases"
+	keyTimeBytes                = 8
+	defaultPruneInterval        = time.Minute
+	writeBatchLimit             = 64
+	openTimeout                 = time.Second
+	databaseFileMode            = 0o600
+	databaseDirMode             = 0o700
+	tempDatabasePattern         = "luci-capture-proxy-flows-*.db"
+	generatedIDPrefix           = "f"
+	generatedConnectionIDPrefix = "c"
+	generatedPhaseIDPrefix      = "p"
+	phaseKeySequenceBytes       = 8
 )
 
 var (
@@ -43,9 +49,20 @@ var (
 
 var errInvalidPruneInterval = errors.New("flows: 清理周期必须为正")
 
+type writeKind uint8
+
+const (
+	writeFlow writeKind = iota
+	writeConnection
+	writePhase
+)
+
 type writeRequest struct {
-	record Flow
-	clear  chan error
+	kind       writeKind
+	record     Flow
+	connection Connection
+	phase      Phase
+	clear      chan error
 }
 
 // Store 用 bbolt 持久化 flow，并经有界队列异步批量写入。
@@ -117,8 +134,10 @@ func open(path string, retention time.Duration, queueSize int, now func() time.T
 	}
 	store.retention.Store(int64(retention))
 	if err := db.Update(func(tx *bbolt.Tx) error {
-		if _, err := tx.CreateBucketIfNotExists([]byte(flowsBucket)); err != nil {
-			return err
+		for _, name := range []string{flowsBucket, connectionsBucket, phasesBucket} {
+			if _, err := tx.CreateBucketIfNotExists([]byte(name)); err != nil {
+				return err
+			}
 		}
 		return pruneTx(tx, now().Add(-retention))
 	}); err != nil {
@@ -139,7 +158,45 @@ func (s *Store) Record(flow Flow) bool {
 	}
 	prepared := s.prepare(flow)
 	select {
-	case s.queue <- writeRequest{record: prepared}:
+	case s.queue <- writeRequest{kind: writeFlow, record: prepared}:
+		return true
+	default:
+		return false
+	}
+}
+
+// RecordConnection 尝试把连接元数据放入异步写入队列；相同连接重复记录表示更新元数据。
+func (s *Store) RecordConnection(connection Connection) bool {
+	if connection.ID == "" {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return false
+	}
+	connection = s.prepareConnection(connection)
+	select {
+	case s.queue <- writeRequest{kind: writeConnection, connection: connection}:
+		return true
+	default:
+		return false
+	}
+}
+
+// RecordPhase 尝试把单个阶段追加到异步写入队列；阶段必须关联连接。
+func (s *Store) RecordPhase(phase Phase) bool {
+	if phase.ConnectionID == "" {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return false
+	}
+	phase = s.preparePhase(phase)
+	select {
+	case s.queue <- writeRequest{kind: writePhase, phase: phase}:
 		return true
 	default:
 		return false
@@ -164,7 +221,56 @@ func (s *Store) prepare(flow Flow) Flow {
 	flow.ProtocolContent = cloneProtocolContent(flow.ProtocolContent)
 	flow.RequestRewrite = cloneRequestRewrite(flow.RequestRewrite)
 	flow.Error = truncateUTF8(flow.Error, MaxErrorBytes)
+	flow.Connection = nil
 	return flow
+}
+
+func (s *Store) prepareConnection(connection Connection) Connection {
+	now := s.now()
+	if connection.ID == "" {
+		connection.ID = fmt.Sprintf("%s-%x-%d", generatedConnectionIDPrefix, now.UnixNano(), s.idSequence.Add(1))
+	}
+	if connection.StartedAt.IsZero() {
+		connection.StartedAt = now
+	}
+	connection.Host = truncateUTF8(connection.Host, summaryMaxHostBytes)
+	connection.Error = truncateUTF8(connection.Error, MaxErrorBytes)
+	connection.Phases = nil
+	connection.Requests = nil
+	connection.PhaseCount = 0
+	connection.RequestCount = 0
+	connection.PhasesTruncated = false
+	connection.RequestsTruncated = false
+	if !connection.CompletedAt.IsZero() {
+		connection.DurationMS = connection.CompletedAt.Sub(connection.StartedAt).Milliseconds()
+		if connection.DurationMS < 0 {
+			connection.DurationMS = 0
+		}
+	}
+	return connection
+}
+
+func (s *Store) preparePhase(phase Phase) Phase {
+	now := s.now()
+	if phase.ID == "" {
+		phase.ID = fmt.Sprintf("%s-%x-%d", generatedPhaseIDPrefix, now.UnixNano(), s.idSequence.Add(1))
+	}
+	if phase.CompletedAt.IsZero() {
+		phase.CompletedAt = now
+	}
+	if phase.StartedAt.IsZero() {
+		phase.StartedAt = phase.CompletedAt
+	}
+	phase.DurationMS = phase.CompletedAt.Sub(phase.StartedAt).Milliseconds()
+	if phase.DurationMS < 0 {
+		phase.DurationMS = 0
+	}
+	phase.Host = truncateUTF8(phase.Host, summaryMaxHostBytes)
+	phase.Method = truncateUTF8(phase.Method, summaryMaxMethodBytes)
+	phase.Path = truncateUTF8(phase.Path, summaryMaxPathBytes)
+	phase.Upstream = truncateUTF8(phase.Upstream, summaryMaxUpstreamBytes)
+	phase.Error = truncateUTF8(phase.Error, MaxErrorBytes)
+	return phase
 }
 
 func cloneRequestRewrite(value *RequestRewrite) *RequestRewrite {
@@ -249,6 +355,7 @@ func (s *Store) List(query Query) ([]Flow, error) {
 		return filter.matches(&Summary{
 			DeviceMAC: f.DeviceMAC, Host: f.Host, Upstream: f.Upstream,
 			Method: f.Method, Protocol: f.Protocol, Status: f.Status, Error: f.Error, Path: f.Path,
+			ConnectionID: f.ConnectionID, Scope: f.Scope,
 		})
 	})
 }
@@ -257,14 +364,17 @@ func (s *Store) List(query Query) ([]Flow, error) {
 func (s *Store) ListSummaries(query Query) ([]Summary, error) {
 	items, err := listFlowViews(s, query, (*queryFilter).matches)
 	for i := range items {
-		summary := &items[i]
-		summary.Host = truncateUTF8(summary.Host, summaryMaxHostBytes)
-		summary.Method = truncateUTF8(summary.Method, summaryMaxMethodBytes)
-		summary.Path = truncateUTF8(summary.Path, summaryMaxPathBytes)
-		summary.Upstream = truncateUTF8(summary.Upstream, summaryMaxUpstreamBytes)
-		summary.Error = truncateUTF8(summary.Error, summaryMaxErrorBytes)
+		truncateSummary(&items[i])
 	}
 	return items, err
+}
+
+func truncateSummary(summary *Summary) {
+	summary.Host = truncateUTF8(summary.Host, summaryMaxHostBytes)
+	summary.Method = truncateUTF8(summary.Method, summaryMaxMethodBytes)
+	summary.Path = truncateUTF8(summary.Path, summaryMaxPathBytes)
+	summary.Upstream = truncateUTF8(summary.Upstream, summaryMaxUpstreamBytes)
+	summary.Error = truncateUTF8(summary.Error, summaryMaxErrorBytes)
 }
 
 func listFlowViews[T any](s *Store, query Query, match func(*queryFilter, *T) bool) ([]T, error) {
@@ -356,6 +466,28 @@ func (s *Store) Get(id string) (Flow, bool, error) {
 			if flow.ID == id {
 				found = flow
 				ok = true
+				if flow.ConnectionID == "" {
+					return nil
+				}
+				connection, exists, err := loadConnectionTx(tx, flow.ConnectionID)
+				if err != nil {
+					return err
+				}
+				if !exists {
+					phases := connection.Phases
+					requests := connection.Requests
+					phaseCount, requestCount := connection.PhaseCount, connection.RequestCount
+					phasesTruncated, requestsTruncated := connection.PhasesTruncated, connection.RequestsTruncated
+					connection = connectionFromFlow(flow)
+					connection.Phases = phases
+					connection.Requests = requests
+					connection.PhaseCount = phaseCount
+					connection.RequestCount = requestCount
+					connection.PhasesTruncated = phasesTruncated
+					connection.RequestsTruncated = requestsTruncated
+					trimConnectionDetail(&connection)
+				}
+				found.Connection = &connection
 				return nil
 			}
 		}
@@ -365,6 +497,156 @@ func (s *Store) Get(id string) (Flow, bool, error) {
 		return Flow{}, false, err
 	}
 	return found, ok, nil
+}
+
+func loadConnectionTx(tx *bbolt.Tx, id string) (Connection, bool, error) {
+	if id == "" {
+		return Connection{}, false, nil
+	}
+	connection := Connection{ID: id}
+	exists := false
+	if bucket := tx.Bucket([]byte(connectionsBucket)); bucket != nil {
+		if value := bucket.Get([]byte(id)); value != nil {
+			if err := json.Unmarshal(value, &connection); err != nil {
+				return Connection{}, false, fmt.Errorf("解析 connection: %w", err)
+			}
+			exists = true
+		}
+	}
+	if bucket := tx.Bucket([]byte(phasesBucket)); bucket != nil {
+		prefix := []byte(id + "\x00")
+		cursor := bucket.Cursor()
+		for key, value := cursor.Seek(prefix); key != nil && strings.HasPrefix(string(key), string(prefix)); key, value = cursor.Next() {
+			var phase Phase
+			if err := json.Unmarshal(value, &phase); err != nil {
+				return Connection{}, false, fmt.Errorf("解析 phase: %w", err)
+			}
+			connection.Phases = append(connection.Phases, phase)
+		}
+		sortPhases(connection.Phases)
+		connection.PhaseCount = len(connection.Phases)
+		if len(connection.Phases) > connectionDetailPhaseLimit {
+			connection.Phases = connection.Phases[len(connection.Phases)-connectionDetailPhaseLimit:]
+			connection.PhasesTruncated = true
+		}
+	}
+	if bucket := tx.Bucket([]byte(flowsBucket)); bucket != nil {
+		cursor := bucket.Cursor()
+		for key, value := cursor.First(); key != nil; key, value = cursor.Next() {
+			if _, ok := startedAtFromKey(key); !ok {
+				continue
+			}
+			var flow Flow
+			if err := json.Unmarshal(value, &flow); err != nil {
+				return Connection{}, false, fmt.Errorf("解析 flow: %w", err)
+			}
+			if flow.ConnectionID != id || flow.Scope == ScopeConnection {
+				continue
+			}
+			connection.Requests = append(connection.Requests, summaryFromFlow(flow))
+		}
+		sort.Slice(connection.Requests, func(i, j int) bool {
+			if connection.Requests[i].StartedAt.Equal(connection.Requests[j].StartedAt) {
+				return connection.Requests[i].ID < connection.Requests[j].ID
+			}
+			return connection.Requests[i].StartedAt.Before(connection.Requests[j].StartedAt)
+		})
+		connection.RequestCount = len(connection.Requests)
+		if len(connection.Requests) > connectionDetailRequestLimit {
+			connection.Requests = connection.Requests[len(connection.Requests)-connectionDetailRequestLimit:]
+			connection.RequestsTruncated = true
+		}
+	}
+	trimConnectionDetail(&connection)
+	return connection, exists, nil
+}
+
+func trimConnectionDetail(connection *Connection) {
+	for len(connection.Phases) > 0 || len(connection.Requests) > 0 {
+		raw, err := json.Marshal(connection)
+		if err == nil && len(raw) <= connectionDetailMaxBytes {
+			return
+		}
+		dropPhase := false
+		switch {
+		case len(connection.Phases) == 0:
+		case len(connection.Requests) == 0:
+			dropPhase = true
+		default:
+			phaseIndex := oldestPhaseIndex(connection.Phases)
+			dropPhase = !connection.Requests[0].StartedAt.Before(connection.Phases[phaseIndex].StartedAt)
+		}
+		if dropPhase {
+			phaseIndex := oldestPhaseIndex(connection.Phases)
+			connection.Phases = append(connection.Phases[:phaseIndex], connection.Phases[phaseIndex+1:]...)
+			connection.PhasesTruncated = true
+		} else {
+			connection.Requests = connection.Requests[1:]
+			connection.RequestsTruncated = true
+		}
+	}
+}
+
+func oldestPhaseIndex(phases []Phase) int {
+	index := 0
+	for i := 1; i < len(phases); i++ {
+		if phases[i].StartedAt.Before(phases[index].StartedAt) {
+			index = i
+		}
+	}
+	return index
+}
+
+func connectionFromFlow(flow Flow) Connection {
+	return Connection{
+		ID:          flow.ConnectionID,
+		DeviceMAC:   flow.DeviceMAC,
+		Protocol:    flow.Protocol,
+		HostSource:  flow.HostSource,
+		Host:        flow.Host,
+		StartedAt:   flow.StartedAt,
+		CompletedAt: flow.CompletedAt,
+		DurationMS:  flow.DurationMS,
+		Error:       flow.Error,
+	}
+}
+
+func sortPhases(phases []Phase) {
+	sort.SliceStable(phases, func(i, j int) bool {
+		if phases[i].Sequence != phases[j].Sequence {
+			return phases[i].Sequence < phases[j].Sequence
+		}
+		if !phases[i].StartedAt.Equal(phases[j].StartedAt) {
+			return phases[i].StartedAt.Before(phases[j].StartedAt)
+		}
+		return phases[i].ID < phases[j].ID
+	})
+}
+
+func summaryFromFlow(flow Flow) Summary {
+	summary := Summary{
+		ID:            flow.ID,
+		DeviceMAC:     flow.DeviceMAC,
+		Protocol:      flow.Protocol,
+		HostSource:    flow.HostSource,
+		Host:          flow.Host,
+		Method:        flow.Method,
+		Path:          flow.Path,
+		Status:        flow.Status,
+		DurationMS:    flow.DurationMS,
+		RequestBytes:  flow.RequestBytes,
+		ResponseBytes: flow.ResponseBytes,
+		Upstream:      flow.Upstream,
+		UpstreamKind:  flow.UpstreamKind,
+		StartedAt:     flow.StartedAt,
+		CompletedAt:   flow.CompletedAt,
+		Error:         flow.Error,
+		Rewritten:     flow.Rewritten,
+		ConnectionID:  flow.ConnectionID,
+		Scope:         flow.Scope,
+	}
+	truncateSummary(&summary)
+	return summary
 }
 
 type queryFilter struct {
@@ -458,11 +740,15 @@ func (s *Store) Clear() error {
 
 func (s *Store) clearPersisted() error {
 	err := s.db.Update(func(tx *bbolt.Tx) error {
-		if err := tx.DeleteBucket([]byte(flowsBucket)); err != nil && !errors.Is(err, bbolt.ErrBucketNotFound) {
-			return err
+		for _, name := range []string{flowsBucket, connectionsBucket, phasesBucket} {
+			if err := tx.DeleteBucket([]byte(name)); err != nil && !errors.Is(err, bbolt.ErrBucketNotFound) {
+				return err
+			}
+			if _, err := tx.CreateBucket([]byte(name)); err != nil {
+				return err
+			}
 		}
-		_, err := tx.CreateBucket([]byte(flowsBucket))
-		return err
+		return nil
 	})
 	if err != nil {
 		return fmt.Errorf("清空 flows: %w", err)
@@ -506,6 +792,13 @@ func (s *Store) prune() error {
 }
 
 func pruneTx(tx *bbolt.Tx, cutoff time.Time) error {
+	if err := pruneFlowsTx(tx, cutoff); err != nil {
+		return err
+	}
+	return pruneConnectionsTx(tx, cutoff)
+}
+
+func pruneFlowsTx(tx *bbolt.Tx, cutoff time.Time) error {
 	bucket := tx.Bucket([]byte(flowsBucket))
 	if bucket == nil {
 		return nil
@@ -525,6 +818,75 @@ func pruneTx(tx *bbolt.Tx, cutoff time.Time) error {
 	for _, key := range expired {
 		if err := bucket.Delete(key); err != nil {
 			return fmt.Errorf("删除过期 flow: %w", err)
+		}
+	}
+	return nil
+}
+
+func pruneConnectionsTx(tx *bbolt.Tx, cutoff time.Time) error {
+	connections := tx.Bucket([]byte(connectionsBucket))
+	phases := tx.Bucket([]byte(phasesBucket))
+	if connections == nil && phases == nil {
+		return nil
+	}
+	referenced := make(map[string]struct{})
+	if phases != nil {
+		var expired [][]byte
+		cursor := phases.Cursor()
+		for key, value := cursor.First(); key != nil; key, value = cursor.Next() {
+			var phase Phase
+			if err := json.Unmarshal(value, &phase); err != nil {
+				return fmt.Errorf("解析 phase: %w", err)
+			}
+			if phase.StartedAt.Before(cutoff) {
+				expired = append(expired, append([]byte(nil), key...))
+				continue
+			}
+			referenced[phase.ConnectionID] = struct{}{}
+		}
+		for _, key := range expired {
+			if err := phases.Delete(key); err != nil {
+				return fmt.Errorf("删除过期 phase: %w", err)
+			}
+		}
+	}
+	if bucket := tx.Bucket([]byte(flowsBucket)); bucket != nil {
+		cursor := bucket.Cursor()
+		for key, value := cursor.First(); key != nil; key, value = cursor.Next() {
+			if _, ok := startedAtFromKey(key); !ok {
+				continue
+			}
+			var flow struct {
+				ConnectionID string `json:"connection_id"`
+			}
+			if err := json.Unmarshal(value, &flow); err != nil {
+				return fmt.Errorf("解析 flow: %w", err)
+			}
+			if flow.ConnectionID != "" {
+				referenced[flow.ConnectionID] = struct{}{}
+			}
+		}
+	}
+	if connections != nil {
+		var expired [][]byte
+		cursor := connections.Cursor()
+		for key, value := cursor.First(); key != nil; key, value = cursor.Next() {
+			var connection Connection
+			if err := json.Unmarshal(value, &connection); err != nil {
+				return fmt.Errorf("解析 connection: %w", err)
+			}
+			if !connection.StartedAt.Before(cutoff) {
+				continue
+			}
+			if _, ok := referenced[connection.ID]; ok {
+				continue
+			}
+			expired = append(expired, append([]byte(nil), key...))
+		}
+		for _, key := range expired {
+			if err := connections.Delete(key); err != nil {
+				return fmt.Errorf("删除过期 connection: %w", err)
+			}
 		}
 	}
 	return nil
@@ -580,10 +942,10 @@ func (s *Store) run(pruneInterval time.Duration) {
 }
 
 func (s *Store) processBatch(req writeRequest) {
-	batch := make([]Flow, 0, writeBatchLimit)
+	batch := make([]writeRequest, 0, writeBatchLimit)
 collect:
 	for req.clear == nil {
-		batch = append(batch, req.record)
+		batch = append(batch, req)
 		if len(batch) == writeBatchLimit {
 			break
 		}
@@ -598,7 +960,7 @@ collect:
 		}
 	}
 	if len(batch) > 0 {
-		s.reportError(s.writeBatch(batch))
+		s.reportError(s.writeRequests(batch))
 	}
 	if req.clear != nil {
 		req.clear <- s.clearPersisted()
@@ -606,24 +968,53 @@ collect:
 }
 
 func (s *Store) writeBatch(batch []Flow) error {
+	requests := make([]writeRequest, 0, len(batch))
+	for _, flow := range batch {
+		requests = append(requests, writeRequest{kind: writeFlow, record: flow})
+	}
+	return s.writeRequests(requests)
+}
+
+func (s *Store) writeRequests(batch []writeRequest) error {
 	err := s.db.Update(func(tx *bbolt.Tx) error {
-		bucket := tx.Bucket([]byte(flowsBucket))
-		if bucket == nil {
-			return errors.New("flows bucket 不存在")
+		flows := tx.Bucket([]byte(flowsBucket))
+		connections := tx.Bucket([]byte(connectionsBucket))
+		phases := tx.Bucket([]byte(phasesBucket))
+		if flows == nil || connections == nil || phases == nil {
+			return errors.New("flows 存储 bucket 不存在")
 		}
-		for _, flow := range batch {
-			value, err := json.Marshal(flow)
-			if err != nil {
-				return fmt.Errorf("序列化 flow: %w", err)
-			}
-			if err := bucket.Put(flowKey(flow), value); err != nil {
-				return fmt.Errorf("写入 flow: %w", err)
+		for _, request := range batch {
+			switch request.kind {
+			case writeFlow:
+				value, err := json.Marshal(request.record)
+				if err != nil {
+					return fmt.Errorf("序列化 flow: %w", err)
+				}
+				if err := flows.Put(flowKey(request.record), value); err != nil {
+					return fmt.Errorf("写入 flow: %w", err)
+				}
+			case writeConnection:
+				value, err := json.Marshal(request.connection)
+				if err != nil {
+					return fmt.Errorf("序列化 connection: %w", err)
+				}
+				if err := connections.Put([]byte(request.connection.ID), value); err != nil {
+					return fmt.Errorf("写入 connection: %w", err)
+				}
+			case writePhase:
+				value, err := json.Marshal(request.phase)
+				if err != nil {
+					return fmt.Errorf("序列化 phase: %w", err)
+				}
+				if err := phases.Put(phaseKey(request.phase), value); err != nil {
+					return fmt.Errorf("写入 phase: %w", err)
+				}
 			}
 		}
 		return nil
 	})
 	if err != nil {
-		return fmt.Errorf("批量写入 %d 条 flow: %w", len(batch), err)
+		return fmt.Errorf("批量写入 %d 条记录: %w", len(batch), err)
 	}
 	return nil
 }
@@ -642,6 +1033,18 @@ func flowKey(flow Flow) []byte {
 	key := make([]byte, keyTimeBytes+len(flow.ID))
 	binary.BigEndian.PutUint64(key[:keyTimeBytes], ^uint64(flow.StartedAt.UnixNano()))
 	copy(key[keyTimeBytes:], flow.ID)
+	return key
+}
+
+func phaseKey(phase Phase) []byte {
+	key := make([]byte, 0, len(phase.ConnectionID)+1+phaseKeySequenceBytes+1+len(phase.ID))
+	key = append(key, phase.ConnectionID...)
+	key = append(key, 0)
+	var sequence [phaseKeySequenceBytes]byte
+	binary.BigEndian.PutUint64(sequence[:], phase.Sequence)
+	key = append(key, sequence[:]...)
+	key = append(key, 0)
+	key = append(key, phase.ID...)
 	return key
 }
 

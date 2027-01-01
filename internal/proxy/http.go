@@ -33,6 +33,8 @@ type httpCopyBuffer [httpCopyBufferSize]byte
 var httpCopyBuffers = sync.Pool{New: func() any { return new(httpCopyBuffer) }}
 
 type flowDraft struct {
+	id             string
+	connectionID   string
 	protocol       flow.Protocol
 	host           string
 	method         string
@@ -46,22 +48,65 @@ type flowDraft struct {
 	capture        *protocolCapture
 	rewritten      bool
 	requestRewrite *flow.RequestRewrite
+	trace          *requestTrace
+	requestSpan    *phaseSpan
+	responseSpan   *phaseSpan
+	streamSpan     *phaseSpan
 }
 
 func (s *connSession) newFlowDraft(r *http.Request, host string, protocol flow.Protocol, decision config.RouteDecision) *flowDraft {
 	path := requestPath(r)
 	headers := recordableRequestHeaders(r.Header)
+	started := s.now()
 	draft := &flowDraft{
 		protocol:       protocol,
 		host:           host,
 		method:         r.Method,
 		path:           path,
 		requestHeaders: headers,
-		started:        s.now(),
+		started:        started,
 		decision:       decision,
+	}
+	if s.lifecycle != nil {
+		draft.id = s.lifecycle.nextRequestID()
+		draft.connectionID = s.lifecycle.id
+		s.lifecycle.noteRequestFlow()
+		draft.requestSpan = s.lifecycle.startPhase(flow.PhaseScopeRequest, flow.PhaseRequest, draft.id, started, phaseDetails{
+			host: host, method: r.Method, path: path,
+		})
 	}
 	draft.capture = s.newProtocolCapture()
 	return draft
+}
+
+func (s *connSession) startResponsePhase(draft *flowDraft) *phaseSpan {
+	if draft == nil {
+		return nil
+	}
+	if draft.responseSpan == nil {
+		draft.responseSpan = s.startLifecyclePhase(flow.PhaseScopeResponse, flow.PhaseResponse, draft.id, s.now(), phaseDetails{
+			host: draft.host, method: draft.method, path: draft.path, upstream: draft.upstream.name,
+		})
+	}
+	return draft.responseSpan
+}
+
+func (d *flowDraft) finishRequestError(cause error) {
+	if d == nil || d.requestSpan == nil {
+		return
+	}
+	if d.trace != nil && d.trace.setupDidFail() {
+		d.requestSpan.complete(flow.PhaseCancelled, errors.New("上游连接建立失败，请求未发送"), phaseResult{})
+		return
+	}
+	d.requestSpan.finishError(cause)
+}
+
+func (d *flowDraft) finishResponse(cause error, status int, responseBytes int64) {
+	if d == nil || d.responseSpan == nil {
+		return
+	}
+	d.responseSpan.finishResult(cause, phaseResult{statusCode: status, responseBytes: responseBytes})
 }
 
 func requestPath(r *http.Request) string {
@@ -101,6 +146,7 @@ func (s *connSession) finishFlow(
 	}
 	protocolContent, protocolContentTruncated := draft.capture.finish()
 	record := flow.Flow{
+		ID:                       draft.id,
 		DeviceMAC:                s.deviceMAC,
 		Protocol:                 draft.protocol,
 		HostSource:               s.source,
@@ -125,6 +171,11 @@ func (s *connSession) finishFlow(
 		ProtocolContentTruncated: protocolContentTruncated,
 		Rewritten:                draft.rewritten,
 		RequestRewrite:           draft.requestRewrite,
+		ConnectionID:             draft.connectionID,
+		Scope:                    flow.ScopeRequest,
+	}
+	if record.ConnectionID == "" {
+		record.Scope = ""
 	}
 	if record.DurationMS < 0 {
 		record.DurationMS = 0
@@ -213,6 +264,11 @@ func (s *connSession) handleRequest(
 		return
 	}
 
+	decision := cfg.SelectRoute(s.deviceMAC, host)
+	var draft *flowDraft
+	if policy && s.server.opts.Flows != nil {
+		draft = s.newFlowDraft(r, host, protocol, decision)
+	}
 	req := r
 	effectiveHost := host
 	rewritten := false
@@ -220,6 +276,10 @@ func (s *connSession) handleRequest(
 	if policy {
 		modified, outcome, err := cfg.RequestRewrite().Apply(r, s.deviceMAC)
 		if err != nil {
+			if draft != nil {
+				draft.finishRequestError(err)
+				s.finishFlow(draft, http.StatusBadRequest, nil, 0, nil, err.Error())
+			}
 			http.Error(w, "request body unreadable", http.StatusBadRequest)
 			return
 		}
@@ -232,21 +292,31 @@ func (s *connSession) handleRequest(
 			rewriteRecord = newRequestRewriteRecord(r, host, outcome, sampleLimit)
 		}
 	}
-	decision := cfg.SelectRoute(s.deviceMAC, effectiveHost)
-
-	var draft *flowDraft
-	if policy && s.server.opts.Flows != nil {
-		draft = s.newFlowDraft(req, effectiveHost, protocol, decision)
+	decision = cfg.SelectRoute(s.deviceMAC, effectiveHost)
+	if draft != nil {
+		draft.host = effectiveHost
+		draft.method = req.Method
+		draft.path = requestPath(req)
+		draft.requestHeaders = recordableRequestHeaders(req.Header)
+		draft.decision = decision
 		draft.rewritten = rewritten
 		draft.requestRewrite = rewriteRecord
 	}
 	out, requestBody := s.buildOutRequest(req, effectiveHost, draft != nil, sampleLimit)
 	if draft != nil {
 		draft.requestBody = requestBody
+		draft.trace = &requestTrace{lifecycle: s.lifecycle, requestID: draft.id, request: draft.requestSpan}
+		out = out.WithContext(withRequestTrace(out.Context(), draft.trace))
 	}
 	response, used, err := s.roundTrip(out, decision, effectiveHost, int(s.dest.Port()), effectiveHost != host)
 	if draft != nil {
 		draft.upstream = used
+		draft.finishRequestError(err)
+		if err != nil && !draft.trace.setupDidFail() && !draft.trace.requestWriteDidFail() {
+			draft.requestSpan.finishError(nil)
+			s.startResponsePhase(draft)
+			draft.finishResponse(err, 0, 0)
+		}
 	}
 	if err != nil {
 		s.server.metrics.Inc(metrics.UpstreamFailure)
@@ -261,20 +331,27 @@ func (s *connSession) handleRequest(
 		err = errors.New("源站返回未请求的 101")
 		s.server.metrics.Inc(metrics.UpstreamFailure)
 		if draft != nil {
+			s.startResponsePhase(draft)
+			draft.finishResponse(err, response.StatusCode, 0)
 			s.finishFlow(draft, http.StatusBadGateway, nil, 0, nil, err.Error())
 		}
 		http.Error(w, "upstream unavailable", http.StatusBadGateway)
 		return
 	}
+	if draft != nil {
+		s.startResponsePhase(draft)
+	}
 	capture := s.openResponseCapture(draft, response)
 	transfer := copyHTTPResponse(w, response, draft != nil, sampleLimit, capture)
 	if transfer.err != nil {
 		if draft != nil {
+			draft.finishResponse(transfer.err, response.StatusCode, transfer.bytes)
 			s.finishFlow(draft, response.StatusCode, response.Header, transfer.bytes, transfer.sample, transfer.err.Error())
 		}
 		panic(http.ErrAbortHandler)
 	}
 	if draft != nil {
+		draft.finishResponse(nil, response.StatusCode, transfer.bytes)
 		s.finishFlow(draft, response.StatusCode, response.Header, transfer.bytes, transfer.sample, "")
 	}
 }
@@ -523,6 +600,8 @@ func (s *connSession) handleWebSocket(
 			if cause != nil {
 				errorText = cause.Error()
 			}
+			draft.finishRequestError(cause)
+			draft.finishResponse(cause, 0, 0)
 			s.finishFlow(draft, status, nil, 0, nil, errorText)
 		}
 		http.Error(w, message, status)
@@ -530,6 +609,10 @@ func (s *connSession) handleWebSocket(
 
 	setupCtx, cancelSetup := context.WithTimeout(r.Context(), time.Duration(limits.DialTimeout))
 	defer cancelSetup()
+	if draft != nil && s.lifecycle != nil {
+		draft.trace = &requestTrace{lifecycle: s.lifecycle, requestID: draft.id, request: draft.requestSpan}
+		setupCtx = withRequestTrace(setupCtx, draft.trace)
+	}
 	raw, used, err := s.dialRawForTarget(setupCtx, decision, host, int(s.dest.Port()), false)
 	if err != nil {
 		if draft != nil {
@@ -562,8 +645,15 @@ func (s *connSession) handleWebSocket(
 	_ = conn.SetDeadline(time.Now().Add(time.Duration(limits.DialTimeout)))
 	out := buildWebSocketRequest(r)
 	if err := out.Write(conn); err != nil {
+		if draft != nil {
+			draft.requestSpan.finishError(err)
+		}
 		fail(http.StatusBadGateway, "upstream unavailable", err)
 		return
+	}
+	if draft != nil {
+		draft.requestSpan.finishError(nil)
+		s.startResponsePhase(draft)
 	}
 	upstreamReader := bufio.NewReaderSize(conn, httpCopyBufferSize)
 	response, err := http.ReadResponse(upstreamReader, out)
@@ -580,6 +670,7 @@ func (s *connSession) handleWebSocket(
 			if transfer.err != nil {
 				errorText = transfer.err.Error()
 			}
+			draft.finishResponse(transfer.err, response.StatusCode, transfer.bytes)
 			s.finishFlow(draft, response.StatusCode, response.Header, transfer.bytes, transfer.sample, errorText)
 		}
 		if transfer.err != nil {
@@ -597,18 +688,24 @@ func (s *connSession) handleWebSocket(
 	clientConn, clientRW, err := hijacker.Hijack()
 	if err != nil {
 		if draft != nil {
+			draft.finishResponse(err, http.StatusSwitchingProtocols, 0)
 			s.finishFlow(draft, http.StatusSwitchingProtocols, response.Header, 0, nil, err.Error())
 		}
 		return
 	}
 	if err := writeRawResponseHead(clientRW.Writer, response); err != nil {
 		if draft != nil {
+			draft.finishResponse(err, http.StatusSwitchingProtocols, 0)
 			s.finishFlow(draft, http.StatusSwitchingProtocols, response.Header, 0, nil, err.Error())
 		}
 		_ = clientConn.Close()
 		connClosed = true
 		_ = conn.Close()
 		return
+	}
+	if draft != nil {
+		draft.finishResponse(nil, http.StatusSwitchingProtocols, 0)
+		s.activateLifecycle(s.host, s.source, flow.ProtocolWebSocket)
 	}
 	idle := time.Duration(limits.WebSocketIdleTimeout)
 	clientCapture, serverCapture := s.openWebSocketCapture(draft, response)
@@ -620,6 +717,11 @@ func (s *connSession) handleWebSocket(
 	if serverCapture != nil {
 		upstreamSource = captureReader{source: upstreamSource, feed: serverCapture}
 	}
+	if draft != nil {
+		draft.streamSpan = s.startLifecyclePhase(flow.PhaseScopeResponse, flow.PhaseStream, draft.id, s.now(), phaseDetails{
+			host: draft.host, method: draft.method, path: draft.path, upstream: draft.upstream.name,
+		})
+	}
 	requestBytes, responseBytes := tunnelBidirectional(
 		s.ctx,
 		idle,
@@ -629,6 +731,8 @@ func (s *connSession) handleWebSocket(
 		conn,
 	)
 	if draft != nil {
+		status, cause := tunnelCompletion(s.ctx)
+		draft.streamSpan.complete(status, cause, phaseResult{requestBytes: requestBytes, responseBytes: responseBytes})
 		draft.requestBytes = requestBytes
 		s.finishFlow(draft, response.StatusCode, response.Header, responseBytes, nil, "")
 	}

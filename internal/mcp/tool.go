@@ -109,7 +109,7 @@ type protocolContentView struct {
 
 func flowToolDescription() string {
 	return fmt.Sprintf(
-		"只读分析已捕获的请求。action=list 返回最近 flow 摘要，默认 %d 条，可按设备 MAC、Host、上游、方法、协议、状态、关键字与时间过滤，并用 offset/limit 翻页；action=get 按 id 返回单条 flow 的头、路由、正文样本与协议内容（如 WebSocket/SSE），默认请求与响应各自、协议内容合计最多 %d 字节可读文本，可用 body_bytes 调整；action=stats 按相同过滤条件汇总全部匹配 flow，不分页且不接受 offset/limit。压缩或二进制正文只报告样本长度，不返回内容。该工具不会修改配置、flow 或捕获状态。",
+		"只读分析已捕获的连接与请求。action=list 返回最近 flow 摘要（含连接 ID 与记录范围），默认 %d 条，可按设备 MAC、Host、上游、方法、协议、状态、关键字与时间过滤，并用 offset/limit 翻页；action=get 按 id 返回单条 flow 的头、路由、正文样本、连接阶段与协议内容（如 WebSocket/SSE），默认请求与响应各自、协议内容合计最多 %d 字节可读文本，可用 body_bytes 调整；action=stats 按相同过滤条件汇总全部匹配 flow，不分页且不接受 offset/limit。压缩或二进制正文只报告样本长度，不返回内容。该工具不会修改配置、flow 或捕获状态。",
 		defaultFlowListLimit,
 		defaultBodyBytes,
 	)

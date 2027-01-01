@@ -9,6 +9,14 @@ var DEFAULT_LIMIT = 20;
 var LIMIT_OPTIONS = [ 10, 20, 50, 100 ];
 var PROTOCOL_LABELS = { http1: 'HTTP/1.1', h2: 'HTTP/2', websocket: 'WebSocket' };
 var HOST_SOURCE_LABELS = { fake: 'fake 映射', sni: 'TLS SNI', host: 'Host/authority', ip_san: 'IP-SAN' };
+var SCOPE_LABELS = { connection: '连接', request: '请求' };
+var PHASE_SCOPE_LABELS = { connection: '连接阶段', request: '请求阶段', response: '响应阶段' };
+var PHASE_KIND_LABELS = {
+	accept: '接受连接', classify: '首包分类', client_tls: '客户端 TLS', connect: '上游建立连接',
+	upstream_tls: '上游 TLS', request: '请求发起', response: '响应接收', stream: '双向流', close: '连接关闭'
+};
+var PHASE_STATUS_LABELS = { success: '成功', failed: '失败', cancelled: '已取消', closed: '已关闭' };
+var PHASE_STATUS_TONES = { success: 'ok', failed: 'error', cancelled: 'warn', closed: 'neutral' };
 var CONTENT_DIRECTION_LABELS = { client_to_server: '客户端→源站', server_to_client: '源站→客户端' };
 var CONTENT_KIND_LABELS = { event: '事件', text: '文本', binary: '二进制', close: '关闭' };
 const STATUS_GROUP_SIZE = 100;
@@ -84,6 +92,13 @@ function closestFlowRow(node) {
 			return current;
 	}
 	return null;
+}
+
+function flowRowContainsId(row, id) {
+	if (!row || !id)
+		return false;
+	return (row.getAttribute('data-flow-ids') || row.getAttribute('data-flow-id') || '')
+		.split(/\s+/).filter(Boolean).includes(id);
 }
 
 function copyAction(text, successMessage, label) {
@@ -445,12 +460,113 @@ function decodePunycode(input) {
 
 function flowRows(result) {
 	const numbers = ['status', 'duration_ms', 'request_bytes', 'response_bytes'];
-	const strings = ['device_mac', 'host', 'host_source', 'protocol', 'method', 'path', 'upstream', 'upstream_kind', 'started_at', 'completed_at', 'error'];
+	const strings = ['device_mac', 'host', 'host_source', 'protocol', 'method', 'path', 'upstream', 'upstream_kind', 'started_at', 'completed_at', 'error', 'connection_id', 'scope'];
 	if (!Array.isArray(result?.flows) || result.flows.some(row => !row || typeof row.id !== 'string' || !row.id ||
 		numbers.some(key => row[key] != null && !Number.isInteger(row[key])) ||
 		strings.some(key => row[key] != null && typeof row[key] !== 'string')))
 		throw new Error('list_flows 响应缺少有效的会话列表');
 	return result.flows;
+}
+
+function groupFlowEntries(flows) {
+	const entries = [];
+	const byConnection = new Map();
+	for (const flow of flows) {
+		const connectionId = flow.connection_id || '';
+		if (!connectionId) {
+			entries.push({ connectionId: '', primary: flow, flows: [flow] });
+			continue;
+		}
+		let entry = byConnection.get(connectionId);
+		if (!entry) {
+			entry = { connectionId, primary: flow, flows: [] };
+			byConnection.set(connectionId, entry);
+			entries.push(entry);
+		}
+		entry.flows.push(flow);
+		if (entry.primary.scope === 'connection' && flow.scope !== 'connection')
+			entry.primary = flow;
+	}
+	return entries;
+}
+
+function phaseStatusTone(status) {
+	return PHASE_STATUS_TONES[status] || 'neutral';
+}
+
+function connectionRequestsNode(connection, currentId, openRequest) {
+	const requests = connection?.requests || [];
+	const nodes = [];
+	if (connection?.requests_truncated) {
+		const total = Number.isInteger(connection.request_count) ? connection.request_count : requests.length;
+		nodes.push(E('p', { 'class': 'cp-muted cp-connection-truncated' }, requests.length
+			? '请求较多，仅显示最近的 ' + requests.length + ' 条（共 ' + total + ' 条）。'
+			: '请求摘要超过详情展示上限（共 ' + total + ' 条）。'));
+	}
+	if (!requests.length)
+		return nodes.concat(connection?.requests_truncated ? [] : E('div', {
+			'class': 'cp-connection-requests cp-connection-requests-empty'
+		}, [
+			E('p', { 'class': 'cp-muted' }, '该连接没有形成完整的 HTTP 请求。')
+		]));
+	return nodes.concat(E('ul', { 'class': 'cp-connection-requests' }, requests.map(function(request, index) {
+		const label = (request.method || '—') + ' ' + (request.host || '—') + (request.path || '');
+		const current = request.id === currentId;
+		return E('li', { 'class': 'cp-connection-request' + (current ? ' cp-connection-request-active' : '') }, [
+			openRequest
+				? common.button(label, { 'class': 'btn cp-connection-request-link', 'aria-current': current ? 'true' : null }, function() { openRequest(request.id); })
+				: E('span', { 'class': 'cp-code' }, label),
+			E('span', { 'class': 'cp-muted' }, '# ' + (index + 1) + ' · ' + (request.status ? request.status : '—') + ' · ' + (request.duration_ms == null ? '—' : request.duration_ms + ' ms'))
+		]);
+	})));
+}
+
+function phaseDetailsNode(phase) {
+	const parts = [];
+	if (phase.method || phase.path)
+		parts.push([ phase.method || '—', phase.host || '', phase.path || '' ].join(' '));
+	else if (phase.host)
+		parts.push(phase.host);
+	if (phase.status_code)
+		parts.push('状态码 ' + phase.status_code);
+	if (phase.upstream)
+		parts.push('上游 ' + phase.upstream);
+	if (phase.request_bytes || phase.response_bytes)
+		parts.push('↑ ' + common.formatBytes(phase.request_bytes || 0) + ' ↓ ' + common.formatBytes(phase.response_bytes || 0));
+	if (!parts.length)
+		return null;
+	return E('div', { 'class': 'cp-phase-meta' }, parts.join(' · '));
+}
+
+function phaseTimelineNode(connection) {
+	const phases = Array.isArray(connection?.phases) ? connection.phases.slice() : [];
+	phases.sort(function(left, right) { return (left.sequence || 0) - (right.sequence || 0); });
+	const nodes = [];
+	if (connection.phases_truncated) {
+		const total = Number.isInteger(connection.phase_count) ? connection.phase_count : phases.length;
+		nodes.push(E('p', { 'class': 'cp-muted cp-connection-truncated' }, phases.length
+			? '阶段较多，仅显示最近的 ' + phases.length + ' 项（共 ' + total + ' 项）。'
+			: '阶段超过详情展示上限（共 ' + total + ' 项）。'));
+	}
+	if (!phases.length) {
+		if (!connection.phases_truncated)
+			nodes.push(E('p', { 'class': 'cp-muted' }, '尚未记录到阶段。'));
+		return nodes;
+	}
+	nodes.push(E('ol', { 'class': 'cp-phase-timeline', 'aria-label': '连接生命周期阶段' }, phases.map(function(phase) {
+		return E('li', { 'class': 'cp-phase-item cp-phase-' + (phase.status || 'unknown') }, [
+			E('div', { 'class': 'cp-phase-head' }, [
+				E('span', { 'class': 'cp-phase-sequence' }, '#' + (phase.sequence ?? '—')),
+				E('strong', {}, PHASE_KIND_LABELS[phase.kind] || phase.kind || '阶段'),
+				common.badge(PHASE_STATUS_LABELS[phase.status] || phase.status || '未知', phaseStatusTone(phase.status)),
+				E('span', { 'class': 'cp-phase-scope' }, PHASE_SCOPE_LABELS[phase.scope] || phase.scope || '—'),
+				E('span', { 'class': 'cp-phase-duration' }, phase.duration_ms == null ? '—' : phase.duration_ms + ' ms')
+			]),
+			phaseDetailsNode(phase),
+			phase.error ? E('p', { 'class': 'cp-phase-error' }, phase.error) : null
+		]);
+	})));
+	return nodes;
 }
 
 function validStats(stats) {
@@ -942,6 +1058,11 @@ function detailHeadersBlock(title, headers, copyLabel) {
 }
 
 function detailRequestPanel(flow) {
+	if (flow.scope === 'connection') {
+		return [
+			E('p', { 'class': 'cp-muted' }, '该连接没有形成完整的 HTTP 请求，请求阶段与错误见概览中的生命周期时间线。')
+		];
+	}
 	const rewrite = flow.request_rewrite;
 	const original = rewrite && rewrite.original;
 	const nodes = [];
@@ -998,18 +1119,23 @@ function requestRewriteRulesNode(rewrite) {
 }
 
 function detailResponsePanel(flow) {
+	if (flow.scope === 'connection') {
+		return [
+			E('p', { 'class': 'cp-muted' }, '该连接没有形成完整的 HTTP 请求，因此没有响应内容。')
+		];
+	}
 	return [
 		detailHeadersBlock('响应头', flow.response_headers, '复制响应头'),
 		sampleBlock('响应正文样本', flow.response_body_sample)
 	];
 }
 
-function detailOverviewPanel(flow, config) {
+function detailOverviewPanel(flow, config, openRequest) {
 	const rewrite = flow.request_rewrite;
 	const rewriteStatus = rewrite
 		? (flow.rewritten ? '已改写' : '规则已执行，无净修改')
 		: (flow.rewritten ? '已改写' : '未命中');
-	const basic = common.kvTable([
+	const basicRows = [
 		[ 'Flow ID', E('span', { 'class': 'cp-code' }, [ flow.id || '—' ]) ],
 		[ '开始时间', common.formatTime(flow.started_at) ],
 		[ '完成时间', common.formatTime(flow.completed_at) ],
@@ -1027,15 +1153,45 @@ function detailOverviewPanel(flow, config) {
 		[ '路由', flow.route_id || '—' ],
 		[ '请求修改', rewriteStatus ],
 		[ '错误', flow.error ? E('span', { 'class': 'cp-warn' }, [ flow.error ]) : '—' ]
-	]);
+	];
+	const connection = flow.connection;
+	if (flow.connection_id || connection) {
+		basicRows.splice(1, 0,
+			[ '连接 ID', E('span', { 'class': 'cp-code' }, [ flow.connection_id || connection?.id || '—' ]) ],
+			[ '记录范围', SCOPE_LABELS[flow.scope] || (flow.scope === 'connection' ? '连接' : '请求') ]
+		);
+	}
+	if (connection) {
+		const phaseCount = Number.isInteger(connection.phase_count)
+			? connection.phase_count : (connection.phases || []).length;
+		const requestCount = Number.isInteger(connection.request_count)
+			? connection.request_count : (connection.requests || []).length;
+		basicRows.push(
+			[ '连接状态', connection.status
+				? common.badge(PHASE_STATUS_LABELS[connection.status] || connection.status, phaseStatusTone(connection.status))
+				: common.badge('进行中', 'neutral') ],
+			[ '连接阶段', String(phaseCount) ],
+			[ '连接请求', String(requestCount) ]
+		);
+	}
+	const basic = common.kvTable(basicRows);
 	const nodes = [ E('h4', { 'class': 'cp-sr-only' }, '基本信息') ];
 	if (flow.error) {
 		nodes.push(E('div', { 'class': 'cp-flow-error-box', role: 'alert' }, [
-			E('strong', {}, '请求错误'),
+			E('strong', {}, flow.scope === 'connection' ? '连接错误' : '请求错误'),
 			E('p', {}, flow.error)
 		]));
 	}
 	nodes.push(E('div', { 'class': 'cp-detail-kv' }, [ basic ]));
+	if (connection) {
+		nodes.push(E('div', { 'class': 'cp-detail-section cp-lifecycle-section' }, [
+			detailSectionHead('连接生命周期'),
+			E('p', { 'class': 'cp-muted' }, '按实际发生顺序展示连接、请求和响应阶段；错误保留在对应阶段。'),
+			phaseTimelineNode(connection),
+			detailSectionHead('同一连接下的请求'),
+			connectionRequestsNode(connection, flow.id, openRequest)
+		]));
+	}
 	if (rewrite) {
 		nodes.push(E('div', { 'class': 'cp-detail-section' }, [
 			detailSectionHead('请求修改规则'),
@@ -1156,7 +1312,7 @@ CP.views.define('flows', {
 			if (active.classList?.contains('cp-flow-table'))
 				return false;
 			const row = closestFlowRow(active);
-			return !(active.classList?.contains('cp-flow-detail') && row?.getAttribute('data-flow-id') === this.detail.id);
+			return !(active.classList?.contains('cp-flow-detail') && flowRowContainsId(row, this.detail.id));
 		};
 		const schedule = () => { session.timer = setTimeout(poll, FOLLOW_SECONDS * 1000); };
 		const poll = async () => {
@@ -1446,6 +1602,7 @@ CP.views.define('flows', {
 		this.downloadButton.hidden = !hasFlows;
 		this.tableBody = null;
 		this.rowNodes = [];
+		this.displayEntries = [];
 
 		if (!hasFlows) {
 			dom.content(this.pageStatsHost, []);
@@ -1486,7 +1643,15 @@ CP.views.define('flows', {
 			E('th', { 'class': 'th cp-col-action', scope: 'col' }, '操作')
 		]);
 
-		const rows = flows.map(function(flow) {
+		const entries = groupFlowEntries(flows);
+		this.displayEntries = entries;
+		const rows = entries.map(function(entry) {
+			const flow = entry.primary;
+			const requestCount = entry.flows.filter(item => item.scope !== 'connection').length;
+			const connectionLabel = entry.connectionId
+				? (requestCount ? '连接 · 本页 ' + requestCount + ' 个请求' : '连接 · 无请求')
+				: '';
+			const detailActive = !!self.detail?.id && entry.flows.some(item => item.id === self.detail.id);
 			const selectBox = common.checkbox(self.state.selected.includes(flow.id), {
 				'class': 'cp-compare-select',
 				'value': flow.id,
@@ -1508,7 +1673,9 @@ CP.views.define('flows', {
 			const hostSource = HOST_SOURCE_LABELS[flow.host_source] || flow.host_source || '—';
 			const device = deviceShortLabel(config, flow.device_mac);
 			const deviceFull = deviceLabel(config, flow.device_mac);
-			const requestLabel = [ flow.method || '—', flow.host || '', flow.path || '' ].join(' ');
+			const requestLabel = flow.scope === 'connection'
+				? [ '连接', flow.host || '' ].join(' ')
+				: [ flow.method || '—', flow.host || '', flow.path || '' ].join(' ');
 			const compact = E('div', { 'class': 'cp-flow-compact-extra', title: requestLabel }, [
 				E('span', {}, time.time || '—'),
 				time.date ? E('span', { 'class': 'cp-flow-compact-date' }, time.date) : null,
@@ -1519,10 +1686,13 @@ CP.views.define('flows', {
 			const row = E('tr', {
 				'class': 'tr cp-flow-row'
 					+ (flow.error ? ' cp-flow-row-error' : '')
-					+ (self.newFlowIds?.has(flow.id) ? ' cp-flow-row-new' : '')
-					+ (self.detail?.id === flow.id ? ' cp-flow-row-active' : ''),
+					+ (entry.connectionId ? ' cp-flow-connection-row' : '')
+					+ (entry.flows.some(item => self.newFlowIds?.has(item.id)) ? ' cp-flow-row-new' : '')
+					+ (detailActive ? ' cp-flow-row-active' : ''),
 				'data-flow-id': flow.id,
-				'aria-current': self.detail?.id === flow.id ? 'true' : null
+				'data-flow-ids': entry.flows.map(item => item.id).join(' '),
+				'data-connection-id': entry.connectionId || null,
+				'aria-current': detailActive ? 'true' : null
 			}, [
 				E('td', { 'class': 'td cp-compare-cell cp-col-check' }, [ selectBox ]),
 				E('td', { 'class': 'td cp-col-request' }, [
@@ -1535,6 +1705,7 @@ CP.views.define('flows', {
 						E('span', { title: '协议：' + protocols }, protocols),
 						E('span', { title: 'Host 来源：' + hostSource }, hostSource),
 						E('span', { title: '设备：' + deviceFull }, device),
+						connectionLabel ? E('span', { 'class': 'cp-connection-flag' }, connectionLabel) : null,
 						flow.rewritten ? E('span', {
 							'class': 'cp-rewrite-flag',
 							title: '上游收到的请求与客户端原始请求存在差异'
@@ -1588,7 +1759,10 @@ CP.views.define('flows', {
 			table.scrollLeft = scrollLeft;
 			table.scrollTop = scrollTop;
 			if (activeDetailId) {
-				const row = Array.from(this.tableBody.querySelectorAll('.cp-flow-row')).find(candidate => candidate.getAttribute('data-flow-id') === activeDetailId);
+				const row = Array.from(this.tableBody.querySelectorAll('.cp-flow-row')).find(function(candidate) {
+					const ids = (candidate.getAttribute('data-flow-ids') || candidate.getAttribute('data-flow-id') || '').split(' ');
+					return ids.includes(activeDetailId);
+				});
 				const trigger = row?.querySelector('.cp-flow-detail');
 				if (trigger && !trigger.disabled)
 					trigger.focus();
@@ -1602,11 +1776,13 @@ CP.views.define('flows', {
 	},
 
 	sortedFlowIndices: function() {
-		const flows = this.state.flows;
-		const indices = flows.map((_, index) => index);
+		const entries = this.displayEntries || this.state.flows.map(function(flow) {
+			return { connectionId: '', primary: flow, flows: [flow] };
+		});
+		const indices = entries.map((_, index) => index);
 		const key = this.state.sort;
 		if (key)
-			indices.sort((a, b) => (flows[b][key] ?? -1) - (flows[a][key] ?? -1));
+			indices.sort((a, b) => (entries[b].primary[key] ?? -1) - (entries[a].primary[key] ?? -1));
 		return indices;
 	},
 
@@ -1873,7 +2049,7 @@ CP.views.define('flows', {
 			return trigger;
 		const rows = this.records?.querySelectorAll('.cp-flow-row') || [];
 		for (const row of rows) {
-			if (row.getAttribute('data-flow-id') !== id)
+			if (!flowRowContainsId(row, id))
 				continue;
 			const button = row.querySelector('.cp-flow-detail');
 			if (button)
@@ -1963,7 +2139,8 @@ CP.views.define('flows', {
 			return;
 		const activeId = this.detail?.id;
 		this.tableBody.querySelectorAll('.cp-flow-row').forEach(row => {
-			const active = !!activeId && row.getAttribute('data-flow-id') === activeId;
+			const ids = (row.getAttribute('data-flow-ids') || row.getAttribute('data-flow-id') || '').split(' ');
+			const active = !!activeId && ids.includes(activeId);
 			if (active) {
 				row.classList.add('cp-flow-row-active');
 				row.setAttribute('aria-current', 'true');
@@ -2058,7 +2235,7 @@ CP.views.define('flows', {
 				overview: E('div', {
 					id: 'cp-flow-panel-overview', 'class': 'cp-detail-panel', role: 'tabpanel',
 					'aria-labelledby': 'cp-flow-tab-overview', tabindex: '0'
-				}, detailOverviewPanel(flow, config)),
+				}, detailOverviewPanel(flow, config, id => this.loadDetail(id, null, detail.trigger || this.detailTrigger))),
 				request: E('div', {
 					id: 'cp-flow-panel-request', 'class': 'cp-detail-panel', role: 'tabpanel',
 					'aria-labelledby': 'cp-flow-tab-request', tabindex: '0'

@@ -905,6 +905,62 @@ func TestServer_FlowsGetAlwaysIncludesProtocolContentArray(t *testing.T) {
 	}
 }
 
+func TestServer_FlowsGetReturnsConnectionContext(t *testing.T) {
+	fake := &fakeFlows{}
+	connection := flow.Connection{
+		ID:                "connection-mcp",
+		DeviceMAC:         "AA:BB:CC:DD:EE:01",
+		Host:              "example.com",
+		Status:            flow.PhaseFailed,
+		Error:             "上游连接失败",
+		PhaseCount:        66,
+		RequestCount:      51,
+		PhasesTruncated:   true,
+		RequestsTruncated: true,
+		Phases: []flow.Phase{{
+			ID: "phase-mcp", ConnectionID: "connection-mcp", Scope: flow.PhaseScopeConnection,
+			Kind: flow.PhaseConnect, Status: flow.PhaseFailed, Sequence: 66,
+			Error: "connection refused",
+		}},
+		Requests: []flow.Summary{{
+			ID: "flow-mcp", ConnectionID: "connection-mcp", Scope: flow.ScopeRequest,
+		}},
+	}
+	fake.setDetail(flow.Flow{
+		ID: "flow-mcp", ConnectionID: "connection-mcp", Scope: flow.ScopeRequest,
+		Connection: &connection,
+	})
+	server := startTestServer(t, fake)
+	session := connectTestClient(t, server, testToken)
+	result := callTool(t, session, map[string]any{"action": flowActionGet, "id": "flow-mcp"})
+	if result.IsError {
+		t.Fatalf("get 返回错误: %s", toolText(t, result))
+	}
+	var got struct {
+		Flow struct {
+			ID           string           `json:"id"`
+			ConnectionID string           `json:"connection_id"`
+			Scope        flow.Scope       `json:"scope"`
+			Connection   *flow.Connection `json:"connection"`
+		} `json:"flow"`
+	}
+	if err := json.Unmarshal([]byte(toolText(t, result)), &got); err != nil {
+		t.Fatalf("解析 get 结果: %v", err)
+	}
+	if got.Flow.ID != "flow-mcp" || got.Flow.ConnectionID != "connection-mcp" ||
+		got.Flow.Scope != flow.ScopeRequest || got.Flow.Connection == nil {
+		t.Fatalf("get 结果缺少连接上下文: %+v", got.Flow)
+	}
+	if got.Flow.Connection.PhaseCount != 66 || got.Flow.Connection.RequestCount != 51 ||
+		!got.Flow.Connection.PhasesTruncated || !got.Flow.Connection.RequestsTruncated ||
+		len(got.Flow.Connection.Phases) != 1 || got.Flow.Connection.Phases[0].Error != "connection refused" {
+		t.Fatalf("连接上下文未完整透传: %+v", got.Flow.Connection)
+	}
+	if len(got.Flow.Connection.Requests) != 1 || got.Flow.Connection.Requests[0].ID != "flow-mcp" {
+		t.Fatalf("同连接请求摘要未透传: %+v", got.Flow.Connection.Requests)
+	}
+}
+
 func TestServer_FlowsToolErrors(t *testing.T) {
 	// Given 一个可返回错误的 flow 服务和会话
 	fake := &fakeFlows{getErr: errors.New("flow 不存在: missing")}

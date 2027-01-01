@@ -66,7 +66,7 @@
 | 协议内容插件 | 只读解析命中策略流量的应用层内容、由 build tag 编入的编译期插件 |
 | 协议内容 | 协议内容插件按方向输出的结构化记录，存储在 flow 中，与请求/响应正文样本分开读取 |
 | 插件数据 | 带版本号、随包分发、由插件读取的只读数据文件 |
-| flow | 一条被记录的 HTTP 请求/响应；HTTP/2 下对应一个 stream |
+| flow | 一条被记录的 HTTP 请求/响应或没有请求的连接记录；HTTP/2 下对应一个 stream，连接记录以 `scope=connection` 区分 |
 | MCP | Model Context Protocol；本项目的只读分析端点，提供 `flows`、`status`、`devices`、`clients`、`plugins`、`diagnose` 六个只读工具 |
 | 租约 | fake IP 与设备、host 的绑定在策略失效后的残留有效期，长度与 `dns.fake_ttl` 相同 |
 
@@ -424,7 +424,7 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 - 协议内容插件以独立 Go package 实现 `plugin.CapturePlugin` 契约：`OpenStream(CaptureMeta, CaptureLimits)` 根据流类型、协议、请求/响应头与额度决定是否创建解析流；`CaptureStream.Write` 增量接收原始字节；`Finish` 在流结束时返回 `CaptureRecord` 列表。宿主不内置特定协议的匹配或解析判断，但插件在记录额度为正、数据额度为零时仍须匹配并产出元数据记录。
 - 采集只在命中策略、进入 MITM 且启用 flow 记录时建立。HTTP 响应体按 `server_to_client` 方向投喂；WebSocket 解析流只在 `101` 升级成功后分别为 `client_to_server` 与 `server_to_client` 建立。`flows.body_sample_max` 为零、没有 flow 记录器或没有已编译插件时不采集；非策略流量与原始直通不采集。
 - 预算：每个 flow 的协议内容总数据预算为 `flows.body_sample_max`，总记录预算为 `plugin.MaxCaptureRecords`；WebSocket 的两个方向大致平分数据预算与记录预算。宿主再把所有方向、所有插件的记录汇总到同一全局预算：超过剩余字节的记录只保留前缀并标记 `truncated`，任一方向或全局达到记录上限即置 flow 的 `protocol_content_truncated`（无法确认是否还有后续记录）。插件在记录额度为正而数据额度为零时必须创建解析流并产出无数据负载的记录（标记记录截断）；只有记录额度不大于零时才能以额度不足拒绝匹配。宿主对元数据执行防御性上限：`Kind`、属性数量、属性键值长度与整个 flow 的属性总字节均有上限，超限内容被截断或省略并置 flow 截断。插件自身也必须按传入额度限流。
-- 协议内容预算与请求/响应正文样本预算数值相同但分别计数，互不扣减。flow 增加 `protocol_content` 与 `protocol_content_truncated`：`get_flow` 为控制 ubus 单条消息体积不返回数组，`get_flow_content` 单独返回；MCP `flows get` 投影为文本/二进制视图；LuCI Flows 详情展示方向、类型、插件、属性、内容与截断。
+- 协议内容预算与请求/响应正文样本预算数值相同但分别计数，互不扣减。flow 增加 `protocol_content` 与 `protocol_content_truncated`：`get_flow` 为控制单条消息体积不返回数组，`get_flow_content` 单独返回；MCP `flows get` 投影为文本/二进制视图；LuCI Flows 详情展示方向、类型、插件、属性、内容与截断。
 - 只读与隔离：插件只收到转发字节的独立副本，不能改变转发内容或其他插件看到的字节；打开、写入或结束阶段的 panic 由宿主恢复并记 warning，后续插件与转发继续，缺失内容置 flow 截断。插件遇到非法流可停止解析该方向；流结束时未完成的消息或事件丢弃。插件不应自行发起网络请求或依赖外部可变状态。
 
 **官方 SSE 插件**
@@ -466,12 +466,12 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 ### 11.2 存储
 
 - 持久分区（`/etc`）：设备、策略域名、插件启用与参数、pin、上游代理与路由、设置、CA、fake 映射。
-- 易失分区（`/var`，可配置）：flows、运行时统计、采样正文。
+- 易失分区（`/var`，可配置）：flows、连接元数据、阶段、运行时统计、采样正文。
 - CA 私钥文件权限 0600，所在目录 0700；私钥永不通过 RPC/UI 返回。
 - 上游代理密码只写不读，RPC 只返回是否已设置，导出与日志默认剔除；eMudhra leaf SPKI pin 是公开校验值，属于配置并随 `get_config` 返回。
 - MCP 令牌只写入持久配置，管理面只返回 `token_set`；不以明文进入日志或状态。
 - `limits.flow_queue_size` 只影响启动时创建的异步 flow 队列，运行时保存该字段后需要重启 manager 才生效；flows 的保留期支持运行时更新。
-- flows 默认可丢弃；保留期与正文采样上限可配置，协议内容与正文样本同受保留期约束，协议内容另按 `flows.body_sample_max` 的数值使用独立的每 flow 总数据预算。
+- flows 与连接记录默认可丢弃；保留期与正文采样上限可配置，协议内容与正文样本同受保留期约束，协议内容另按 `flows.body_sample_max` 的数值使用独立的每 flow 总数据预算。flows 与 phases 按各自开始时间裁剪；连接元数据在自身开始时间过期且不再被任何保留的 flow 或 phase 引用时删除，因此长连接元数据可能晚于其 `started_at` 保留。
 
 ### 11.3 LuCI 页面
 
@@ -493,7 +493,7 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 
 - 传输：无状态 Streamable HTTP，仅 `POST /mcp` 与 JSON 响应，不提供 GET SSE；请求要求 JSON 媒体类型，非 POST 返回 405，未知路径返回 404。客户端 POST 必须带 `Accept: application/json, text/event-stream`，否则 SDK 返回 400。HTTP 超时与请求体上限在 `internal/mcp` 中以常量约束。
 - 认证：独立 `mcp.token` 通过 `Authorization: Bearer` 传入，常量时间比较；缺失、错误、关闭或监听配置不一致统一 401。令牌只写不读，长度与字符集由 `internal/config` 校验；令牌轮换和关闭立即生效，启用状态或监听地址变化后旧监听在重启前持续拒绝请求（即使配置改回原值），运行状态通过 `status.mcp` 暴露。
-- 工具面：六个只读、幂等工具。`flows` 的 `action=list` 复用 `Manager.ListFlows` 的过滤、归一化与上限，返回轻量摘要，支持设备、Host、上游、方法、协议、状态、关键字与时间过滤；`action=get` 复用 `Manager.GetFlow`，返回头部、路由、正文样本与 `protocol_content` 数组；`action=stats` 复用 `Manager.FlowStats`，返回全部匹配 flow 的汇总。`status`、`devices`、`clients`、`plugins` 提供只读概览与目录，`diagnose` 按当前配置本地模拟路径。MCP 层只负责参数校验、正文预算、时间格式与输出投影，不重复 flow 存储、设备或路由业务校验。只有 `list` 接受分页参数；显式 `limit`、`body_bytes` 必须为正数。
+- 工具面：六个只读、幂等工具。`flows` 的 `action=list` 复用 `Manager.ListFlows` 的过滤、归一化与上限，返回轻量摘要，支持设备、Host、上游、方法、协议、状态、关键字与时间过滤；`action=get` 复用 `Manager.GetFlow`，返回头部、路由、正文样本、连接上下文与 `protocol_content` 数组；`action=stats` 复用 `Manager.FlowStats`，返回全部匹配 flow 的汇总。`status`、`devices`、`clients`、`plugins` 提供只读概览与目录，`diagnose` 按当前配置本地模拟路径。MCP 层只负责参数校验、正文预算、时间格式与输出投影，不重复 flow 存储、设备或路由业务校验。只有 `list` 接受分页参数；显式 `limit`、`body_bytes` 必须为正数。
 - 正文：先按完整存储样本判定是否为压缩、有效 UTF-8 且控制字符符合阈值的文本，再按预算截断；压缩或二进制正文只报告类型、样本长度与截断标记，不返回 base64。`get` 支持 `body_bytes`，默认预算较小、可显式调大，最大不超过存储样本；存储样本本身受 `flows.body_sample_max` 限制。
 - 协议内容：`get` 始终返回 `protocol_content` 数组，每条内容把存储字节投影为与正文样本相同的文本/二进制视图，不返回 base64；协议记录文本标记为 false 或字段不符合文本阈值时按二进制报告。请求、响应各使用一份 `body_bytes` 预算，全部协议内容合计共用另一份预算，互不扣减；协议记录的数据字节数与 flow 级截断标记原样保留。
 - 访问控制：单个令牌可读取全部保留 flow，以及设备、客户端、插件指标、服务概览与诊断结果；不按设备、域名或调用者分权，也不返回令牌、密码哈希、上游凭据或 CA 私钥。端点默认仅监听回环，不自动修改防火墙；直连内网时必须显式改监听地址并自行限制来源。HTTP 明文传输，不提供 TLS。
@@ -502,11 +502,11 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 
 ### 12.1 隐私边界
 
-- 只记录策略命中且进入 MITM 的 flow；非策略请求不记录，即使在同一 h2 连接中。
-- IP-SAN 会先解密无 SNI 的连接才能得知 Host；仅对显式启用的设备生效，非策略请求也不记录但已被本地终结。
+- 请求级 Flow 只记录策略命中且进入 MITM 的请求；非策略请求即使在同一 h2 连接中也不生成请求 Flow。进入捕获记录范围的连接失败（包括尚未确认策略的分类、客户端 TLS 解析失败）可生成不含请求正文的连接级 Flow，其中可能包含已解析的 Host、阶段与错误；成功策略外直通不记录。
+- IP-SAN 会先解密无 SNI 的连接才能得知 Host；仅对显式启用的设备生效，非策略请求仍不生成请求 Flow，但已被本地终结，连接级失败按上一条规则记录。
 - 原始直通不解密、不缓存 body、不执行插件。
 - ECH 不尝试降级或 MITM。
-- MCP 只读端点返回已捕获 flow 的头部、正文样本与协议内容，以及设备、DHCP/ARP 客户端、插件运行指标、服务概览与诊断结果；持有令牌即等于读取保留期内全部策略命中请求和这些运行信息，不按设备或域名隔离。默认关闭且仅监听回环，启用前应确认内网信任边界。
+- MCP 只读端点返回已捕获 flow 的头部、正文样本、协议内容、连接元数据、阶段错误与同连接请求摘要，以及设备、DHCP/ARP 客户端、插件运行指标、服务概览与诊断结果；持有令牌即等于读取保留期内全部捕获记录和这些运行信息，不按设备或域名隔离。默认关闭且仅监听回环，启用前应确认内网信任边界。
 
 ### 12.2 安全约束
 
@@ -951,7 +951,7 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 - TLS 修复插件钩子只覆盖补链与校验后约束；客户端 TLS profile 与插件声明绕过 MITM 未实现。AIA 只接受 PEM/DER 证书容器，不支持 PKCS#7 `SignedData`，遇到时拒绝补链并保留校验失败。
 - 协议内容插件复用 `plugin.CapturePlugin` 契约与独立注册表，复用 `flows.body_sample_max` 作为每个 flow 的协议内容总数据预算，并使用 `plugin.MaxCaptureRecords` 作为记录上限；WebSocket 的两个方向大致平分数据与记录预算。协议内容预算与请求/响应正文样本预算分别计数。宿主另对 `Kind`、属性数量、属性键值长度与 flow 属性总字节设上限，共同约束 `get_flow_content` 的 ubus 响应体积。
 - 官方协议内容插件为 `protocol_ws`（`plugin_protocol_ws`）与 `protocol_sse`（`plugin_protocol_sse`）。插件只读观察、不能改写转发；打开、写入、结束阶段 panic 被恢复并记 warning；宿主对多插件、多方向汇总执行数据与记录上限。SSE 只接受未压缩且 `Content-Type` 唯一的 `text/event-stream` 响应；WebSocket 压缩负载只标记、不自动解压。
-- flow 新增 `protocol_content` 与 `protocol_content_truncated`。为保持最大配置下的 ubus 单条消息体积，`get_flow` 剥离 `protocol_content`，`get_flow_content` 单独返回内容数组与截断标记；LuCI Flow 详情联合读取两者，MCP `flows get` 始终返回协议内容视图。协议内容视图复用正文样本的文本/二进制判定与截断语义，不返回 base64，`body_bytes` 对协议内容全部记录合计一份预算。插件打开、写入、结束异常均置 flow 截断；非 `101` 的 WebSocket 升级响应按 HTTP 响应交由响应插件处理。
+- flow 新增 `protocol_content` 与 `protocol_content_truncated`。为控制单条消息体积，`get_flow` 剥离 `protocol_content`，`get_flow_content` 单独返回内容数组与截断标记，连接上下文也按独立条数上限与序列化体积预算裁剪；LuCI Flow 详情联合读取两者，MCP `flows get` 始终返回协议内容视图。协议内容视图复用正文样本的文本/二进制判定与截断语义，不返回 base64，`body_bytes` 对协议内容全部记录合计一份预算。插件打开、写入、结束异常均置 flow 截断；非 `101` 的 WebSocket 升级响应按 HTTP 响应交由响应插件处理。
 - 协议内容插件通过状态接口 `protocol_plugins` 暴露编译可用性；官方目录登记未编译项及构建标签，自定义插件至少以已编译定义出现。插件页显示协议内容插件表，并说明其没有设备级开关；协议内容不进入设备插件启用列表。
 - 审计日志只覆盖配置应用；flows 清理、上游测试等辅助操作不写审计日志。
 - DNS TCP 监听默认每设备最多并发 64 个连接、空闲 30 秒、单连接最长 10 分钟；当前不暴露为配置项，超限或超时关闭并释放资源。
@@ -962,9 +962,11 @@ IP-SAN 是设备级开关，默认关闭。启用后，该设备所有无 SNI �
 - MCP 监听在 manager 启动时按配置创建；启用状态与监听地址变化需要重启。令牌轮换和关闭通过访问快照立即生效，`status.mcp` 报告实际监听、最近错误与 `restart_required`。MCP 绑定失败只影响 MCP。
 - MCP 提供只读 `flows`、`status`、`devices`、`clients`、`plugins`、`diagnose` 六个工具；`flows` 的 list/get/stats 分别复用 `Manager.ListFlows`/`Manager.GetFlow`/`Manager.FlowStats`，其他工具复用 `Manager.Status`、`Manager.ListClients` 与 `Manager.Diagnose`。正文与协议内容只返回可读文本，压缩或二进制仅报告元数据，不输出 base64；`body_bytes` 对请求、响应各一份预算，对协议内容全部记录合计一份预算；默认预算与列表默认值由 `internal/mcp` 常量约束。
 - MCP 令牌只写不读，请求鉴权失败统一 401；单个令牌可读全部保留 flow，不按设备或域名分权，端点不提供 TLS。
-- Flows 页列表通过不含 headers、正文样本与协议内容的轻量 `list_flows` 读取，进入详情时联合 `get_flow` 与 `get_flow_content`；列表对长文本摘要截断且分页上限与默认值一致，配置校验限制头部、正文采样上限与上游名称长度；最大允许配置下的 `get_flow` 与 `get_flow_content` 各自低于 ubus 单条消息上限。
-- flow 详情按 ID 扫描全表并解码完整记录，列表摘要同样解码完整记录后再裁剪字段；大记录集下的列表与详情延迟随保留集线性增长，当前未建立独立索引或摘要分桶。
+- Flows 页列表通过不含 headers、正文样本与协议内容的轻量 `list_flows` 读取，进入详情时联合 `get_flow` 与 `get_flow_content`；列表对长文本摘要截断且分页上限与默认值一致，配置校验限制头部、正文采样上限与上游名称长度。`get_flow` 的 `connection` 阶段与同连接请求摘要分别受条数上限，连接上下文整体还受序列化体积预算，超出时从最旧条目裁剪并保留裁剪前总数与截断标记，避免详情响应随连接生命周期无限增长。
+- flow 详情按 ID 扫描全表并解码完整记录，列表摘要同样解码完整记录后再裁剪字段；连接详情还会按连接前缀读取阶段并扫描 flows 收集同连接请求摘要。大记录集下的列表与详情延迟随保留集线性增长，当前未建立独立索引或摘要分桶；连接实例在存活期间保留未完成阶段的内存引用，连接结束后释放。
 - flow 错误摘要写入时按 `flow.MaxErrorBytes` 截断；`get_flow` 的其余文本字段受请求读取上限、SNI 上限与配置上限约束。
+- 连接生命周期独立于请求记录持久化：`connections` 桶保存连接元数据与最终状态，`phases` 桶按连接 ID 与递增序号追加阶段，`flows` 桶继续保存请求和无请求的连接记录。进入捕获记录范围的连接只生成一条连接元数据，多个请求共享 `connection_id`，成功策略外直通不记录；连接关闭时只追加关闭阶段，不覆盖先前阶段，活跃连接查询只包含已完成阶段。未形成请求的分类、TLS 或上游连接失败会生成连接级 Flow，并在详情中附带截至查询时已记录的阶段与错误。旧 Flow 没有 `connection_id` 时保持原有请求列表和详情行为。
+- 连接阶段覆盖接受、首包分类、客户端 TLS、上游 `connect`、上游 TLS、请求发起、响应、升级后的双向流与关闭，其中 WebSocket 双向流归入 `response` 范围，非 HTTP TLS 桥接流归入 `connection` 范围；每个阶段独立记录成功、失败、取消、关闭及错误；请求只有在写入完成后才标记成功，`connect` 失败会把尚未发送的请求阶段标记为已取消，避免把连接错误误判为请求或响应失败。SSE、WebSocket 与 h2 仍复用原有增量转发和取消清理路径；阶段记录只在采样或存储队列允许时写入，不改变转发行为。
 - 捕获排除项在 Start/Apply 时推导，并由 reaper 周期重读接口；运行期接口变化后先成功刷新 nft 再替换运行时排除项，接口读取失败保留上一次成功排除项并限频 warning。
 - 配置应用在释放 Catalog 锁前发布新运行时状态，避免 DNS 在锁释放后读到新 revision 配旧快照；调整端口基址需先关闭冲突的旧监听器，成功前旧 nft 仍指向旧端口，设备连接可能短暂中断，绑定或 nft 失败会恢复旧监听器。
 - 请求修改位于 MITM 解密后与选路上游之前，新增 `request_modification` 配置、`internal/rewrite` 执行器与 `preview_request_rules` 只读预览；仅修改策略命中的 HTTP/1.1/HTTP/2 请求，WebSocket 握手、响应与压缩负载不改写。Host 动作保留端口、按新 Host 重算路由，直连重定位仅 IPv4；规则与限制见[请求修改](request-rewrite.md)。

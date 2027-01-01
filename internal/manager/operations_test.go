@@ -581,6 +581,80 @@ func TestManager_GetFlow_MaximumDetailStaysWithinUbusMessageLimit(t *testing.T) 
 	}
 }
 
+func TestManager_GetFlow_ConnectionDetailStaysWithinUbusMessageLimit(t *testing.T) {
+	cfg := testBaseConfig(t)
+	cfg.Proxy.SNIReadLimit = config.MaxSNIReadLimit
+	cfg.Flows.BodySampleMax = config.MaxBodySampleMax
+	env := startTestManager(t, cfg)
+	store := env.m.flowStore()
+	if store == nil {
+		t.Fatal("flow 存储未就绪")
+	}
+	connectionID := "connection-max-detail"
+	longText := strings.Repeat("<", config.MaxSNIReadLimit)
+	startedAt := time.Now().Add(-time.Minute).UTC()
+	if !store.RecordConnection(flow.Connection{
+		ID: connectionID, DeviceMAC: "AA:BB:CC:DD:EE:01", Protocol: flow.ProtocolHTTP1,
+		HostSource: flow.HostSourceHost, Host: longText, StartedAt: startedAt,
+		CompletedAt: startedAt.Add(time.Second), Status: flow.PhaseFailed,
+		Error: strings.Repeat("<", flow.MaxErrorBytes),
+	}) {
+		t.Fatal("RecordConnection 返回 false")
+	}
+	const count = 200
+	for index := 0; index < count; index++ {
+		phaseStarted := startedAt.Add(time.Duration(index) * time.Millisecond)
+		if !store.RecordPhase(flow.Phase{
+			ID: fmt.Sprintf("phase-max-%03d", index), ConnectionID: connectionID,
+			Scope: flow.PhaseScopeRequest, Kind: flow.PhaseRequest, Status: flow.PhaseSuccess,
+			Sequence: uint64(index + 1), StartedAt: phaseStarted, CompletedAt: phaseStarted,
+			Host: longText, Method: longText, Path: longText, Upstream: longText,
+			Error: strings.Repeat("<", flow.MaxErrorBytes),
+		}) {
+			t.Fatalf("RecordPhase(%d) 返回 false", index)
+		}
+	}
+	for index := 0; index < count; index++ {
+		f := flowAPITestFlow(fmt.Sprintf("request-max-%03d", index), startedAt)
+		f.ConnectionID = connectionID
+		f.Scope = flow.ScopeRequest
+		f.Path = longText
+		f.Upstream = strings.Repeat("<", config.MaxUpstreamNameBytes)
+		f.Error = strings.Repeat("<", flow.MaxErrorBytes)
+		f.RequestHeaders = http.Header{"X-Large": {longText}}
+		f.ResponseHeaders = http.Header{"X-Large": {longText}}
+		f.RequestBodySample = bytes.Repeat([]byte{0xab}, config.MaxBodySampleMax)
+		f.ResponseBodySample = bytes.Repeat([]byte{0xcd}, config.MaxBodySampleMax)
+		flowAPIRecord(t, store, f)
+	}
+	flowAPIWaitCount(t, env, count)
+
+	raw, rpcErr, code := callRPC[json.RawMessage](t, env.rpc, "get_flow", map[string]string{"id": "request-max-000"})
+	if rpcErr != nil || code != http.StatusOK {
+		t.Fatalf("get_flow code=%d err=%+v", code, rpcErr)
+	}
+	if len(raw) >= ubusMessageLimit {
+		t.Fatalf("含连接上下文的最大详情响应大小 = %d, want < %d", len(raw), ubusMessageLimit)
+	}
+	t.Logf("含连接上下文的最大详情响应 %d 字节", len(raw))
+	var got flowAPIGetResult
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("解析 get_flow 响应: %v", err)
+	}
+	connection := got.Flow.Connection
+	if connection == nil {
+		t.Fatal("get_flow 响应缺少连接上下文")
+	}
+	if connection.PhaseCount != count || len(connection.Phases) >= connection.PhaseCount || !connection.PhasesTruncated {
+		t.Fatalf("阶段未按连接详情上限截断: total=%d shown=%d truncated=%v",
+			connection.PhaseCount, len(connection.Phases), connection.PhasesTruncated)
+	}
+	if connection.RequestCount != count || len(connection.Requests) >= connection.RequestCount || !connection.RequestsTruncated {
+		t.Fatalf("请求摘要未按连接详情上限截断: total=%d shown=%d truncated=%v",
+			connection.RequestCount, len(connection.Requests), connection.RequestsTruncated)
+	}
+}
+
 func TestManager_GetFlowContent_WorstCaseMetadataStaysWithinUbusMessageLimit(t *testing.T) {
 	cfg := testBaseConfig(t)
 	cfg.Flows.BodySampleMax = config.MaxBodySampleMax

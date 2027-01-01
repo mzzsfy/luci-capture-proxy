@@ -160,7 +160,9 @@ func (s *connSession) roundTrip(
 ) (*http.Response, upstreamInfo, error) {
 	entry := s.transportFor(decision, host, port, rerouted)
 	info := upstreamInfo{name: defaultUpstreamName(decision)}
+	requestTrace := requestTraceFromContext(request.Context())
 	trace := &httptrace.ClientTrace{GotConn: func(got httptrace.GotConnInfo) {
+		requestTrace.connectionEstablished()
 		conn := got.Conn
 		if secure, ok := conn.(*tls.Conn); ok {
 			conn = secure.NetConn()
@@ -169,6 +171,11 @@ func (s *connSession) roundTrip(
 			info = routed.info
 		}
 	}}
+	if requestTrace != nil {
+		trace.WroteRequest = func(wrote httptrace.WroteRequestInfo) {
+			requestTrace.requestWritten(wrote.Err)
+		}
+	}
 	response, err := entry.transport.RoundTrip(request.WithContext(httptrace.WithClientTrace(request.Context(), trace)))
 	var failed *handshakeError
 	if err != nil && errors.As(err, &failed) {
@@ -192,7 +199,18 @@ func (s *connSession) dialRawForTarget(
 	host string,
 	port int,
 	rerouted bool,
-) (net.Conn, egress, error) {
+) (result net.Conn, used egress, resultErr error) {
+	trace := requestTraceFromContext(ctx)
+	var span *phaseSpan
+	if trace != nil {
+		span = trace.startConnect(host, decision.RouteID, defaultUpstreamName(decision))
+		defer func() {
+			if resultErr != nil {
+				trace.markSetupFailed()
+			}
+			span.finishResult(resultErr, phaseResult{upstream: used.name, routeID: decision.RouteID})
+		}()
+	}
 	cfg := s.admission.Config
 	timeout := time.Duration(cfg.Limits().DialTimeout)
 	if !decision.Matched {
@@ -290,7 +308,18 @@ func (s *connSession) upgrade(
 	verifyHost string,
 	nextProtos []string,
 	used egress,
-) (*tls.Conn, error) {
+) (result *tls.Conn, resultErr error) {
+	trace := requestTraceFromContext(ctx)
+	var span *phaseSpan
+	if trace != nil {
+		span = trace.startUpstreamTLS(verifyHost, used.name)
+		defer func() {
+			if resultErr != nil {
+				trace.markSetupFailed()
+			}
+			span.finishResult(resultErr, phaseResult{upstream: used.name})
+		}()
+	}
 	if s.admission.Upgrader == nil {
 		_ = raw.Close()
 		return nil, errors.New("缺少上游 TLS 校验器")
